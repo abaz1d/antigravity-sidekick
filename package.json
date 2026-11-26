@@ -1,0 +1,56 @@
+{
+  "name": "sidekick",
+  "version": "0.2.0",
+  "private": true,
+  "license": "MIT",
+  "author": "abaz1d <abaz.my.id@gmail.com>",
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "description": "Lightweight right-sidebar developer workbench MCP App for Antigravity Desktop.",
+  "homepage": "https://github.com/abaz1d/antigravity-sidekick#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abaz1d/antigravity-sidekick.git"
+  },
+  "bugs": {
+    "url": "https://github.com/abaz1d/antigravity-sidekick/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-app",
+    "developer-tools",
+    "workbench",
+    "sidekick"
+  ],
+  "scripts": {
+    "setup": "node scripts/install.mjs",
+    "build": "node scripts/build.mjs",
+    "reload": "node scripts/reload.mjs",
+    "test": "node --import ./test/setup.mjs --test test/*.test.mjs",
+    "bench": "node scripts/benchmark.mjs",
+    "postinstall": "node -e \"import('node:fs').then(fs=>{for(const a of ['darwin-arm64','darwin-x64']){const p='node_modules/node-pty/prebuilds/'+a+'/spawn-helper';if(fs.existsSync(p))fs.chmodSync(p,0o755)}})\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "2.0.4",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@shikijs/engine-javascript": "4.6.0",
+    "@shikijs/vscode-textmate": "10.1.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "esbuild": "^0.28.2",
+    "monaco-editor": "0.58.0",
+    "mysql2": "^3.24.6",
+    "node-pty": "^1.1.0",
+    "pg": "^8.23.1",
+    "ssh2": "^1.17.0",
+    "ssh2-sftp-client": "^12.1.1",
+    "ws": "^8.23.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0"
+  }
+}

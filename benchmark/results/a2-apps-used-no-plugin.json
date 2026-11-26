@@ -1,0 +1,43 @@
+{
+  "label": "a2-apps-used-no-plugin",
+  "at": "2026-11-23T02:47:19.571Z",
+  "samples": 60,
+  "groups": {
+    "antigravity_desktop": {
+      "mb": 1464.2,
+      "peakMB": 1692.4,
+      "procs": 13
+    },
+    "antigravity_ide": {
+      "mb": 1340.4,
+      "peakMB": 2069.6,
+      "procs": 15
+    },
+    "sidekick": {
+      "mb": 0,
+      "peakMB": 3.6,
+      "procs": 0
+    },
+    "postman": {
+      "mb": 524.6,
+      "peakMB": 725.3,
+      "procs": 6
+    },
+    "termius": {
+      "mb": 723.3,
+      "peakMB": 779.9,
+      "procs": 7
+    },
+    "wireguard": {
+      "mb": 96.3,
+      "peakMB": 104.8,
+      "procs": 2
+    },
+    "pgadmin": {
+      "mb": 1366.1,
+      "peakMB": 2268.2,
+      "procs": 5
+    }
+  },
+  "systemUsedMB": 10922
+}

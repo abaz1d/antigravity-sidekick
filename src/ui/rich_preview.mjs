@@ -1,0 +1,776 @@
+import { esc, highlightLine } from '../highlight.mjs';
+
+const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.mdx']);
+const MERMAID_EXTS = new Set(['.mmd', '.mermaid']);
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.avif', '.bmp']);
+const CSV_EXTS = new Set(['.csv', '.tsv']);
+const AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.aac', '.flac']);
+const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v']);
+
+function extOf(pathStr) {
+  const s = String(pathStr || '').toLowerCase();
+  const dot = s.lastIndexOf('.');
+  return dot === -1 ? '' : s.slice(dot);
+}
+
+export function getPreviewKind(relPath, data = null) {
+  const ext = extOf(relPath);
+  if (IMAGE_EXTS.has(ext) || data?.language === 'image' || data?.imageDataUrl) return 'image';
+  if (AUDIO_EXTS.has(ext) || data?.language === 'audio') return 'audio';
+  if (VIDEO_EXTS.has(ext) || data?.language === 'video') return 'video';
+  if (ext === '.svg') return 'svg';
+  if (MERMAID_EXTS.has(ext)) return 'mermaid';
+  if (CSV_EXTS.has(ext)) return 'csv';
+  if (MARKDOWN_EXTS.has(ext)) return 'markdown';
+  return null;
+}
+
+export function shouldDefaultToPreview(kind) {
+  return (
+    kind === 'image' ||
+    kind === 'audio' ||
+    kind === 'video' ||
+    kind === 'svg' ||
+    kind === 'mermaid' ||
+    kind === 'csv'
+  );
+}
+
+export function parseDelimitedTable(text, relPath = '', maxRows = 500) {
+  const raw = String(text || '').replace(/^\uFEFF/, '');
+  const ext = extOf(relPath);
+  const firstLine = raw.split(/\r?\n/, 1)[0] || '';
+  const delim =
+    ext === '.tsv'
+      ? '\t'
+      : !firstLine.includes(',') && firstLine.includes(';')
+        ? ';'
+        : ',';
+
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (raw[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delim) {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && raw[i + 1] === '\n') i++;
+      row.push(cell);
+      cell = '';
+      if (row.length > 1 || row[0] !== '') rows.push(row);
+      row = [];
+      if (rows.length > maxRows + 1) break;
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell !== '' || row.length > 0) {
+    row.push(cell);
+    if (row.length > 1 || row[0] !== '') rows.push(row);
+  }
+  const truncated = rows.length > maxRows + 1;
+  const limited = truncated ? rows.slice(0, maxRows + 1) : rows;
+  const headers = limited[0] || [];
+  const bodyRows = limited.slice(1);
+  const colCount = Math.max(headers.length, ...bodyRows.map((r) => r.length), 0);
+  return { delim, headers, rows: bodyRows, colCount, truncated };
+}
+
+// ---- SVG Sanitizer (defense in depth; previews are rendered via <img>, which never runs SVG scripts) ----
+
+function decodeAttrEntities(v) {
+  return String(v)
+    .replace(/&#x([0-9a-f]+);?/gi, (_, h) => String.fromCodePoint(Number.parseInt(h, 16)))
+    .replace(/&#(\d+);?/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&colon;/gi, ':')
+    .replace(/&tab;|&newline;/gi, '')
+    .replace(/[\s\u0000-\u001f]+/g, '');
+}
+
+export function sanitizeSvg(svgRaw) {
+  let s = String(svgRaw || '').trim();
+  if (!s) return '';
+  // Drop dangerous elements, including unclosed ones (everything after an unclosed tag is removed)
+  for (const tag of ['script', 'foreignObject', 'iframe', 'object', 'embed']) {
+    s = s.replace(new RegExp(`<${tag}\\b[\\s\\S]*?(?:<\\/${tag}\\s*>|$)`, 'gi'), '');
+  }
+  // Event handlers: attribute may follow whitespace, a slash, or a quote
+  s = s.replace(/([\s/"'])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '$1');
+  // URL-bearing attributes (also SMIL to/from/values) whose decoded value is a script/HTML URL
+  s = s.replace(
+    /([\s/"'])((?:xlink:)?href|src|to|from|values|by)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi,
+    (m, pre, _name, rawVal) => {
+      const val = decodeAttrEntities(rawVal.replace(/^["']|["']$/g, '')).toLowerCase();
+      return /(?:javascript|vbscript|data:text\/html|data:application)/.test(val) ? pre : m;
+    },
+  );
+  return s;
+}
+
+/** Renders SVG markup as an image URL so the browser treats it as an inert picture. */
+export function svgToImageUrl(svgRaw) {
+  const clean = sanitizeSvg(svgRaw);
+  if (!clean) return '';
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(clean)}`;
+}
+
+// ---- Offline Mermaid SVG Renderer (flowchart/graph + sequenceDiagram) ----
+// shortcut: renders flowchart/graph and sequenceDiagram natively offline without bundling multi-MB mermaid.js; swap in mermaid if ER/gantt/class diagrams are needed
+
+function parseNodeToken(raw) {
+  const t = String(raw || '').trim();
+  const patterns = [
+    { re: /^([A-Za-z0-9_.-]+)\s*\(\(\s*([\s\S]*?)\s*\)\)$/, shape: 'circle' },
+    { re: /^([A-Za-z0-9_.-]+)\s*\{\s*([\s\S]*?)\s*\}$/, shape: 'diamond' },
+    { re: /^([A-Za-z0-9_.-]+)\s*\(\s*([\s\S]*?)\s*\)$/, shape: 'round' },
+    { re: /^([A-Za-z0-9_.-]+)\s*\[\s*([\s\S]*?)\s*\]$/, shape: 'rect' },
+  ];
+  for (const p of patterns) {
+    const m = t.match(p.re);
+    if (m) {
+      const label = m[2].replace(/^["']|["']$/g, '').trim() || m[1];
+      return { id: m[1], label, shape: p.shape };
+    }
+  }
+  const bare = t.match(/^([A-Za-z0-9_.-]+)$/);
+  if (bare) return { id: bare[1], label: bare[1], shape: 'rect' };
+  return null;
+}
+
+function renderFlowchartSvg(lines, direction) {
+  const isHorizontal = direction === 'LR' || direction === 'RL';
+  const nodes = new Map();
+  const edges = [];
+
+  const ensureNode = (tok) => {
+    const parsed = parseNodeToken(tok);
+    if (!parsed) return null;
+    const existing = nodes.get(parsed.id);
+    if (!existing) {
+      nodes.set(parsed.id, parsed);
+    } else if (parsed.label !== parsed.id || parsed.shape !== 'rect') {
+      existing.label = parsed.label;
+      existing.shape = parsed.shape;
+    }
+    return parsed.id;
+  };
+
+  for (const raw of lines) {
+    const line = raw.replace(/%%.*$/, '').trim();
+    if (!line || /^(?:subgraph|end|classDef|class|style|linkStyle)\b/i.test(line)) continue;
+
+    // Edge forms: A --> B, A -->|label| B, A -.-> B, A ==> B, A --- B
+    const edgeMatch = line.match(
+      /^(.+?)\s*(-->|-\.->|==>|---)\s*(?:\|([^|]+)\|\s*)?(.+)$/,
+    );
+    if (edgeMatch) {
+      const fromId = ensureNode(edgeMatch[1]);
+      const toId = ensureNode(edgeMatch[4]);
+      if (fromId && toId) {
+        edges.push({
+          from: fromId,
+          to: toId,
+          style: edgeMatch[2],
+          label: (edgeMatch[3] || '').trim(),
+        });
+      }
+      continue;
+    }
+    ensureNode(line);
+  }
+
+  if (nodes.size === 0) return null;
+
+  // Assign topological levels via BFS
+  const inDegree = new Map();
+  const adj = new Map();
+  for (const id of nodes.keys()) {
+    inDegree.set(id, 0);
+    adj.set(id, []);
+  }
+  for (const e of edges) {
+    adj.get(e.from)?.push(e.to);
+    inDegree.set(e.to, (inDegree.get(e.to) || 0) + 1);
+  }
+
+  const level = new Map();
+  const queue = [];
+  for (const [id, deg] of inDegree.entries()) {
+    if (deg === 0) {
+      level.set(id, 0);
+      queue.push(id);
+    }
+  }
+  if (queue.length === 0) {
+    const first = nodes.keys().next().value;
+    level.set(first, 0);
+    queue.push(first);
+  }
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    const curLvl = level.get(cur) || 0;
+    for (const nxt of adj.get(cur) || []) {
+      if (!level.has(nxt) || level.get(nxt) < curLvl + 1) {
+        if ((level.get(nxt) || 0) < nodes.size) {
+          level.set(nxt, curLvl + 1);
+          queue.push(nxt);
+        }
+      }
+    }
+  }
+  for (const id of nodes.keys()) {
+    if (!level.has(id)) level.set(id, 0);
+  }
+
+  const layers = new Map();
+  for (const [id, lvl] of level.entries()) {
+    if (!layers.has(lvl)) layers.set(lvl, []);
+    layers.get(lvl).push(nodes.get(id));
+  }
+  const sortedLevels = [...layers.keys()].sort((a, b) => a - b);
+  if (direction === 'RL' || direction === 'BT') sortedLevels.reverse();
+
+  const nodeW = 152;
+  const nodeH = 42;
+  const gapX = isHorizontal ? 76 : 40;
+  const gapY = isHorizontal ? 32 : 62;
+  const pad = 24;
+
+  const pos = new Map();
+  let maxW = 0;
+  let maxH = 0;
+  sortedLevels.forEach((lvl, li) => {
+    const list = layers.get(lvl);
+    list.forEach((n, idx) => {
+      const x = isHorizontal ? pad + li * (nodeW + gapX) : pad + idx * (nodeW + gapX);
+      const y = isHorizontal ? pad + idx * (nodeH + gapY) : pad + li * (nodeH + gapY);
+      pos.set(n.id, { x, y, cx: x + nodeW / 2, cy: y + nodeH / 2 });
+      maxW = Math.max(maxW, x + nodeW + pad);
+      maxH = Math.max(maxH, y + nodeH + pad);
+    });
+  });
+
+  const edgeSvg = edges
+    .map((e) => {
+      const a = pos.get(e.from);
+      const b = pos.get(e.to);
+      if (!a || !b) return '';
+      const x1 = isHorizontal ? a.x + nodeW : a.cx;
+      const y1 = isHorizontal ? a.cy : a.y + nodeH;
+      const x2 = isHorizontal ? b.x : b.cx;
+      const y2 = isHorizontal ? b.cy : b.y;
+      const midX = (x1 + x2) / 2;
+      const midY = (y1 + y2) / 2;
+      const dash = e.style === '-.->' ? ' stroke-dasharray="5 4"' : '';
+      const sw = e.style === '==>' ? '2.4' : '1.5';
+      const marker = e.style === '---' ? '' : ' marker-end="url(#sk-mmd-arrow)"';
+      const pathD = isHorizontal
+        ? `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`
+        : `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
+      const labelEl = e.label
+        ? `<g><rect x="${midX - Math.min(72, e.label.length * 4 + 8)}" y="${midY - 10}" width="${Math.min(144, e.label.length * 8 + 16)}" height="20" rx="4" fill="var(--sk-sidebar-bg)" stroke="var(--sk-border-strong)" /><text x="${midX}" y="${midY + 4}" text-anchor="middle" font-size="11" fill="var(--sk-text-muted)">${esc(e.label)}</text></g>`
+        : '';
+      return `<path d="${pathD}" fill="none" stroke="var(--sk-text-muted)" stroke-width="${sw}"${dash}${marker} />${labelEl}`;
+    })
+    .join('');
+
+  const nodeSvg = [...nodes.values()]
+    .map((n) => {
+      const p = pos.get(n.id);
+      const label = n.label.length > 22 ? `${n.label.slice(0, 21)}…` : n.label;
+      let shapeEl;
+      if (n.shape === 'diamond') {
+        shapeEl = `<polygon points="${p.cx},${p.y - 4} ${p.x + nodeW},${p.cy} ${p.cx},${p.y + nodeH + 4} ${p.x},${p.cy}" fill="var(--sk-sidebar-bg)" stroke="var(--sk-focus)" stroke-width="1.5" />`;
+      } else if (n.shape === 'circle') {
+        shapeEl = `<rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="21" fill="var(--sk-sidebar-bg)" stroke="var(--sk-focus)" stroke-width="1.5" />`;
+      } else {
+        const rx = n.shape === 'round' ? 10 : 4;
+        shapeEl = `<rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="${rx}" fill="var(--sk-sidebar-bg)" stroke="var(--sk-border-strong)" stroke-width="1.5" />`;
+      }
+      return `<g>${shapeEl}<text x="${p.cx}" y="${p.cy + 4}" text-anchor="middle" font-size="12" fill="var(--sk-text-bright)">${esc(label)}</text></g>`;
+    })
+    .join('');
+
+  return `<svg class="mmd-svg" viewBox="0 0 ${maxW} ${maxH}" width="${maxW}" height="${maxH}" role="img" aria-label="Mermaid flowchart diagram">
+    <defs><marker id="sk-mmd-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sk-text-muted)" /></marker></defs>
+    ${edgeSvg}${nodeSvg}
+  </svg>`;
+}
+
+function renderSequenceSvg(lines) {
+  const participants = [];
+  const labelMap = new Map();
+  const messages = [];
+
+  const ensureP = (id, label = null) => {
+    if (!labelMap.has(id)) {
+      participants.push(id);
+      labelMap.set(id, label || id);
+    } else if (label) {
+      labelMap.set(id, label);
+    }
+  };
+
+  for (const raw of lines) {
+    const line = raw.replace(/%%.*$/, '').trim();
+    if (!line) continue;
+    const pMatch = line.match(/^(?:participant|actor)\s+([A-Za-z0-9_.-]+)(?:\s+as\s+(.+))?$/i);
+    if (pMatch) {
+      ensureP(pMatch[1], (pMatch[2] || pMatch[1]).trim());
+      continue;
+    }
+    const mMatch = line.match(/^([A-Za-z0-9_.-]+)\s*(-->>|->>|-->|->)\s*([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+    if (mMatch) {
+      ensureP(mMatch[1]);
+      ensureP(mMatch[3]);
+      messages.push({ from: mMatch[1], arrow: mMatch[2], to: mMatch[3], text: mMatch[4].trim() });
+    }
+  }
+
+  if (participants.length === 0) return null;
+
+  const colW = 160;
+  const pad = 24;
+  const boxH = 34;
+  const rowH = 44;
+  const width = pad * 2 + participants.length * colW;
+  const height = pad * 2 + boxH + Math.max(1, messages.length) * rowH + 24;
+
+  const xOf = (id) => pad + participants.indexOf(id) * colW + colW / 2;
+
+  const actorsSvg = participants
+    .map((id) => {
+      const cx = xOf(id);
+      const lbl = labelMap.get(id) || id;
+      return `
+        <line x1="${cx}" y1="${pad + boxH}" x2="${cx}" y2="${height - pad}" stroke="var(--sk-border-strong)" stroke-dasharray="4 4" />
+        <rect x="${cx - 60}" y="${pad}" width="120" height="${boxH}" rx="4" fill="var(--sk-sidebar-bg)" stroke="var(--sk-border-strong)" stroke-width="1.5" />
+        <text x="${cx}" y="${pad + 21}" text-anchor="middle" font-size="12" fill="var(--sk-text-bright)">${esc(lbl)}</text>
+      `;
+    })
+    .join('');
+
+  const msgsSvg = messages
+    .map((m, i) => {
+      const y = pad + boxH + 28 + i * rowH;
+      const x1 = xOf(m.from);
+      const x2 = xOf(m.to);
+      const dashed = m.arrow.startsWith('--') ? ' stroke-dasharray="5 3"' : '';
+      const midX = (x1 + x2) / 2;
+      if (x1 === x2) {
+        return `<path d="M ${x1} ${y} h 36 v 18 h -36" fill="none" stroke="var(--sk-focus)" stroke-width="1.5"${dashed} marker-end="url(#sk-seq-arrow)" /><text x="${x1 + 42}" y="${y + 12}" font-size="11" fill="var(--sk-text)">${esc(m.text)}</text>`;
+      }
+      return `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="var(--sk-focus)" stroke-width="1.5"${dashed} marker-end="url(#sk-seq-arrow)" /><text x="${midX}" y="${y - 6}" text-anchor="middle" font-size="11" fill="var(--sk-text)">${esc(m.text)}</text>`;
+    })
+    .join('');
+
+  return `<svg class="mmd-svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="Mermaid sequence diagram">
+    <defs><marker id="sk-seq-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sk-focus)" /></marker></defs>
+    ${actorsSvg}${msgsSvg}
+  </svg>`;
+}
+
+export function renderMermaidSvg(code) {
+  const lines = String(code || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('%%'));
+  if (lines.length === 0) return { supported: false, html: '<div class="preview-note">Empty Mermaid diagram.</div>' };
+
+  const head = lines[0];
+  const flowMatch = head.match(/^(?:flowchart|graph)\s+(TD|TB|LR|RL|BT)\b/i);
+  if (flowMatch) {
+    const svg = renderFlowchartSvg(lines.slice(1), flowMatch[1].toUpperCase());
+    if (svg) return { supported: true, html: `<div class="mmd-stage">${svg}</div>` };
+  }
+  if (/^sequenceDiagram\b/i.test(head)) {
+    const svg = renderSequenceSvg(lines.slice(1));
+    if (svg) return { supported: true, html: `<div class="mmd-stage">${svg}</div>` };
+  }
+
+  return {
+    supported: false,
+    html: `<div class="preview-fallback"><div class="preview-note">Offline Mermaid preview supports <code>flowchart</code> / <code>graph</code> and <code>sequenceDiagram</code>. Showing source:</div><pre class="md-pre"><code>${esc(code)}</code></pre></div>`,
+  };
+}
+
+// ---- Safe Markdown Renderer ----
+
+function renderInlineMarkdown(raw) {
+  let text = esc(raw);
+  // Inline code first so formatting inside backticks stays literal
+  const codeSlots = [];
+  text = text.replace(/`([^`]+)`/g, (_, code) => {
+    const idx = codeSlots.length;
+    codeSlots.push(`<code>${code}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  // Safe links [label](https://...)
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+    return `<a href="${url}" data-md-link="${url}" rel="noopener noreferrer">${label}</a>`;
+  });
+
+  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  text = text.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  text = text.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+
+  return text.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || '');
+}
+
+export function renderMarkdownHtml(mdText) {
+  const lines = String(mdText || '').split(/\r?\n/);
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Fenced code block
+    const fence = line.match(/^(`{3,}|~{3,})\s*([a-zA-Z0-9_-]*)/);
+    if (fence) {
+      const marker = fence[1];
+      const lang = (fence[2] || '').toLowerCase();
+      const buf = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith(marker)) {
+        buf.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const codeStr = buf.join('\n');
+      if (lang === 'mermaid') {
+        out.push(renderMermaidSvg(codeStr).html);
+      } else {
+        const highlighted = buf.map((l) => highlightLine(l, lang || 'text')).join('\n');
+        out.push(`<pre class="md-pre" data-lang="${esc(lang || 'text')}"><code>${highlighted}</code></pre>`);
+      }
+      continue;
+    }
+
+    // Blank line
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    // Heading
+    const h = line.match(/^(#{1,6})\s+(.+)$/);
+    if (h) {
+      const lvl = h[1].length;
+      out.push(`<h${lvl}>${renderInlineMarkdown(h[2].trim())}</h${lvl}>`);
+      i++;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line.trim())) {
+      out.push('<hr />');
+      i++;
+      continue;
+    }
+
+    // GFM Table
+    if (
+      line.includes('|') &&
+      i + 1 < lines.length &&
+      /^\s*\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?\s*$/.test(lines[i + 1])
+    ) {
+      const splitRow = (r) =>
+        r
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => c.trim());
+      const headers = splitRow(line);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+        bodyRows.push(splitRow(lines[i]));
+        i++;
+      }
+      const thead = `<thead><tr>${headers.map((c) => `<th>${renderInlineMarkdown(c)}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${bodyRows
+        .map((r) => `<tr>${headers.map((_, ci) => `<td>${renderInlineMarkdown(r[ci] || '')}</td>`).join('')}</tr>`)
+        .join('')}</tbody>`;
+      out.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+      continue;
+    }
+
+    // Blockquote
+    if (/^\s*>\s?/.test(line)) {
+      const qLines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      out.push(`<blockquote>${qLines.map(renderInlineMarkdown).join('<br />')}</blockquote>`);
+      continue;
+    }
+
+    // Unordered / Task List
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const content = lines[i].replace(/^\s*[-*+]\s+/, '');
+        const task = content.match(/^\[([ xX])\]\s+(.*)$/);
+        if (task) {
+          const checked = task[1].toLowerCase() === 'x';
+          items.push(
+            `<li class="md-task"><input type="checkbox" disabled ${checked ? 'checked' : ''} aria-label="Task item" /> ${renderInlineMarkdown(task[2])}</li>`,
+          );
+        } else {
+          items.push(`<li>${renderInlineMarkdown(content)}</li>`);
+        }
+        i++;
+      }
+      out.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+
+    // Ordered List
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+
+    // Paragraph
+    const pLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(#{1,6}\s+|`{3,}|~{3,}|\s*[-*+]\s+|\s*\d+\.\s+|\s*>\s?|(?:---|\*\*\*|___)\s*$)/.test(lines[i])
+    ) {
+      pLines.push(lines[i]);
+      i++;
+    }
+    out.push(`<p>${pLines.map(renderInlineMarkdown).join(' ')}</p>`);
+  }
+
+  return out.join('\n');
+}
+
+// ---- Interactive Preview Surface Renderer ----
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes)) return '';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWithSystemApp } = {}) {
+  const kind = getPreviewKind(activeTab.relPath, activeTab.data);
+  const content = activeTab.editorText ?? activeTab.data?.content ?? '';
+  if (!activeTab.previewState) {
+    activeTab.previewState = { zoom: 1, bg: 'checker' };
+  }
+  const ps = activeTab.previewState;
+
+  if (kind === 'audio' || kind === 'video') {
+    const mediaUrl = activeTab.data?.mediaUrl || '';
+    const absPath =
+      activeTab.workspace && activeTab.relPath ? `${activeTab.workspace}/${activeTab.relPath}` : '';
+    const sizeText = formatBytes(activeTab.data?.size);
+    const mimeText = activeTab.data?.mimeType || kind;
+    body.innerHTML = `
+      <div class="rich-preview-shell">
+        <div class="rich-preview-toolbar">
+          <div class="rich-preview-meta">${esc(activeTab.name)}${sizeText ? ` · ${esc(sizeText)}` : ''} · ${esc(mimeText)}</div>
+          <div class="rich-preview-controls">
+            ${absPath ? `<button type="button" class="action-chip" id="btnPreviewOpenApp">Open in Default App</button>` : ''}
+          </div>
+        </div>
+        <div class="rich-media-stage bg-dark scroller">
+          ${
+            mediaUrl
+              ? kind === 'video'
+                ? `<video id="richMediaPlayer" class="rich-video-player" controls preload="metadata" playsinline src="${esc(mediaUrl)}"></video>`
+                : `<audio id="richMediaPlayer" class="rich-audio-player" controls preload="metadata" src="${esc(mediaUrl)}"></audio>`
+              : `<div class="rich-media-fallback">Local media stream unavailable.${absPath ? ' Use Open in Default App above.' : ''}</div>`
+          }
+          <div id="richMediaErr" class="rich-media-fallback" hidden>Codec or sandbox playback unsupported in this WebView. Use Open in Default App above.</div>
+        </div>
+      </div>
+    `;
+    const openAppBtn = body.querySelector('#btnPreviewOpenApp');
+    if (openAppBtn && absPath) openAppBtn.onclick = () => openWithSystemApp?.(absPath);
+    const player = body.querySelector('#richMediaPlayer');
+    const errBox = body.querySelector('#richMediaErr');
+    if (player && errBox) {
+      player.onerror = () => {
+        player.hidden = true;
+        errBox.hidden = false;
+      };
+    }
+    return;
+  }
+
+  if (kind === 'csv') {
+    const parsed = parseDelimitedTable(content, activeTab.relPath);
+    const absPath =
+      activeTab.workspace && activeTab.relPath ? `${activeTab.workspace}/${activeTab.relPath}` : '';
+    body.innerHTML = `
+      <div class="rich-preview-shell">
+        <div class="rich-preview-toolbar">
+          <div class="rich-preview-meta">${esc(activeTab.name)} · ${parsed.rows.length}${parsed.truncated ? '+' : ''} rows × ${parsed.colCount} cols</div>
+          <div class="rich-preview-controls">
+            ${absPath ? `<button type="button" class="action-chip" id="btnPreviewOpenApp">Open in Default App</button>` : ''}
+          </div>
+        </div>
+        ${parsed.truncated ? '<div class="notice-banner">Showing first 500 rows for fast preview.</div>' : ''}
+        ${
+          parsed.colCount === 0
+            ? '<div class="sidebar-empty">Empty table file.</div>'
+            : `<div class="db-grid-wrap rich-csv-wrap scroller">
+                <table class="db-grid">
+                  <thead>
+                    <tr>
+                      <th class="db-rownum-col">#</th>
+                      ${Array.from({ length: parsed.colCount }, (_, ci) => `<th>${esc(parsed.headers[ci] ?? `Col ${ci + 1}`)}</th>`).join('')}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${parsed.rows
+                      .map(
+                        (r, ri) => `
+                      <tr>
+                        <td class="db-rownum-col">${ri + 1}</td>
+                        ${Array.from({ length: parsed.colCount }, (_, ci) => `<td class="db-cell">${esc(r[ci] ?? '')}</td>`).join('')}
+                      </tr>`,
+                      )
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>`
+        }
+      </div>
+    `;
+    const openAppBtn = body.querySelector('#btnPreviewOpenApp');
+    if (openAppBtn && absPath) openAppBtn.onclick = () => openWithSystemApp?.(absPath);
+    return;
+  }
+
+  if (kind === 'image') {
+    if (activeTab.data?.imageTooLarge || !activeTab.data?.imageDataUrl) {
+      body.innerHTML = `
+        <div class="sidebar-empty">
+          <div>Image preview skipped (${formatBytes(activeTab.data?.size)} exceeds 512 KB IPC preview cap).</div>
+          <div style="margin-top:6px;color:var(--sk-text-muted)">Use "Open Tab" above to view the full image natively.</div>
+        </div>`;
+      return;
+    }
+    body.innerHTML = `
+      <div class="rich-preview-shell">
+        <div class="rich-preview-toolbar">
+          <div class="rich-preview-meta" id="imgMeta">${esc(activeTab.name)} · ${formatBytes(activeTab.data.size)}</div>
+          <div class="rich-preview-controls">
+            <button type="button" class="action-chip" data-prev-zoom="out" aria-label="Zoom out">-</button>
+            <button type="button" class="action-chip" data-prev-zoom="fit">${Math.round(ps.zoom * 100)}%</button>
+            <button type="button" class="action-chip" data-prev-zoom="in" aria-label="Zoom in">+</button>
+            <button type="button" class="action-chip ${ps.bg === 'checker' ? 'primary' : ''}" data-prev-bg="checker">Grid</button>
+            <button type="button" class="action-chip ${ps.bg === 'dark' ? 'primary' : ''}" data-prev-bg="dark">Dark</button>
+            <button type="button" class="action-chip ${ps.bg === 'light' ? 'primary' : ''}" data-prev-bg="light">Light</button>
+          </div>
+        </div>
+        <div class="rich-media-stage bg-${esc(ps.bg)} scroller">
+          <img id="richPreviewImg" src="${activeTab.data.imageDataUrl}" alt="${esc(activeTab.name)}" style="transform:scale(${ps.zoom});transform-origin:center center" />
+        </div>
+      </div>
+    `;
+    const img = body.querySelector('#richPreviewImg');
+    const meta = body.querySelector('#imgMeta');
+    if (img && meta) {
+      img.onload = () => {
+        meta.textContent = `${activeTab.name} · ${img.naturalWidth} × ${img.naturalHeight} · ${formatBytes(activeTab.data.size)}`;
+      };
+    }
+    bindMediaToolbar(body, activeTab, () => renderRichPreviewBody(activeTab, body, { openExternalUrl }));
+    return;
+  }
+
+  if (kind === 'svg') {
+    const svgUrl = svgToImageUrl(content);
+    body.innerHTML = `
+      <div class="rich-preview-shell">
+        <div class="rich-preview-toolbar">
+          <div class="rich-preview-meta">${esc(activeTab.name)} · SVG Preview</div>
+          <div class="rich-preview-controls">
+            <button type="button" class="action-chip" data-prev-zoom="out" aria-label="Zoom out">-</button>
+            <button type="button" class="action-chip" data-prev-zoom="fit">${Math.round(ps.zoom * 100)}%</button>
+            <button type="button" class="action-chip" data-prev-zoom="in" aria-label="Zoom in">+</button>
+            <button type="button" class="action-chip ${ps.bg === 'checker' ? 'primary' : ''}" data-prev-bg="checker">Grid</button>
+            <button type="button" class="action-chip ${ps.bg === 'dark' ? 'primary' : ''}" data-prev-bg="dark">Dark</button>
+            <button type="button" class="action-chip ${ps.bg === 'light' ? 'primary' : ''}" data-prev-bg="light">Light</button>
+          </div>
+        </div>
+        <div class="rich-media-stage bg-${esc(ps.bg)} scroller">
+          <div class="rich-svg-box" style="transform:scale(${ps.zoom});transform-origin:center center">${svgUrl ? `<img class="rich-svg-img" src="${svgUrl}" alt="${esc(activeTab.name)}" />` : '<span class="preview-note">Empty SVG file.</span>'}</div>
+        </div>
+      </div>
+    `;
+    bindMediaToolbar(body, activeTab, () => renderRichPreviewBody(activeTab, body, { openExternalUrl }));
+    return;
+  }
+
+  if (kind === 'mermaid') {
+    const rendered = renderMermaidSvg(content);
+    body.innerHTML = `<div class="rich-doc-shell scroller"><div class="md-doc">${rendered.html}</div></div>`;
+    return;
+  }
+
+  if (kind === 'markdown') {
+    body.innerHTML = `<article class="rich-doc-shell scroller"><div class="md-doc">${renderMarkdownHtml(content)}</div></article>`;
+    body.onclick = (e) => {
+      const link = e.target.closest('a[data-md-link]');
+      if (link) {
+        e.preventDefault();
+        openExternalUrl?.(link.dataset.mdLink);
+      }
+    };
+  }
+}
+
+function bindMediaToolbar(body, activeTab, rerender) {
+  body.onclick = (e) => {
+    const zBtn = e.target.closest('[data-prev-zoom]');
+    if (zBtn) {
+      const mode = zBtn.dataset.prevZoom;
+      if (mode === 'in') activeTab.previewState.zoom = Math.min(4, +(activeTab.previewState.zoom + 0.25).toFixed(2));
+      else if (mode === 'out') activeTab.previewState.zoom = Math.max(0.25, +(activeTab.previewState.zoom - 0.25).toFixed(2));
+      else activeTab.previewState.zoom = 1;
+      rerender();
+      return;
+    }
+    const bgBtn = e.target.closest('[data-prev-bg]');
+    if (bgBtn) {
+      activeTab.previewState.bg = bgBtn.dataset.prevBg;
+      rerender();
+    }
+  };
+}

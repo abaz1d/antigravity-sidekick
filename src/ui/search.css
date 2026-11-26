@@ -1,0 +1,291 @@
+/* ==========================================================================
+   Search view: progress bar, auto-growing query boxes, virtualized results,
+   message line, Search Editor and the editor's search-match highlights.
+   ========================================================================== */
+
+:root {
+  --sk-progress: #0078d4;
+  --sk-find-match-bg: rgba(234, 92, 0, 0.33);
+  --sk-find-match-border: transparent;
+}
+
+:root[data-theme="light"] {
+  --sk-progress: #005fb8;
+  --sk-find-match-bg: rgba(234, 92, 0, 0.25);
+}
+
+.search-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+/* VS Code progress bar: a thin sliding chunk under the title */
+.search-progress {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.search-progress.active::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 2%;
+  height: 2px;
+  background: var(--sk-progress);
+  animation: sk-progress 4s linear infinite;
+}
+
+@keyframes sk-progress {
+  from {
+    transform: translateX(0) scaleX(1);
+  }
+  50% {
+    transform: translateX(2500%) scaleX(3);
+  }
+  to {
+    transform: translateX(4900%) scaleX(1);
+  }
+}
+
+/* Query / replace boxes grow with multi-line input (⌃↩) */
+.search-input-wrap {
+  height: auto;
+  min-height: 28px;
+  align-items: flex-start;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.search-input-wrap textarea {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  max-height: 186px;
+  padding: 2px 0;
+  border: 0;
+  outline: none;
+  resize: none;
+  overflow-y: auto;
+  background: transparent;
+  color: var(--sk-text-bright);
+  font: inherit;
+  font-size: 13px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.search-input-wrap .toggle-pill {
+  margin-top: 0;
+}
+
+.search-message {
+  padding: 4px 12px 6px 20px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--sk-desc-fg);
+  word-break: break-word;
+}
+
+.search-message:empty {
+  display: none;
+}
+
+.search-message a {
+  color: var(--sk-link-fg);
+  text-decoration: none;
+}
+
+.search-message a:hover {
+  text-decoration: underline;
+}
+
+.search-message .search-error {
+  color: var(--sk-error-fg);
+}
+
+.search-truncated {
+  margin-top: 4px;
+  color: var(--sk-warning-fg);
+}
+
+/* ---- Virtualized result list --------------------------------------------- */
+.search-view .search-results {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  position: relative;
+  outline: none;
+}
+
+.search-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.search-window {
+  position: absolute;
+  inset: 0;
+}
+
+.search-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  height: 26px;
+  padding-right: 10px;
+  font-size: 13px;
+  line-height: 26px;
+  color: var(--sk-text);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.search-row:hover {
+  background: var(--sk-hover);
+}
+
+.search-results:focus .search-row.focused {
+  background: var(--sk-list-active-bg);
+  color: var(--sk-list-active-fg);
+  outline: 1px solid var(--sk-list-focus-outline);
+  outline-offset: -1px;
+}
+
+.search-row.focused {
+  background: var(--sk-list-inactive-bg);
+}
+
+.search-row .tree-chevron {
+  margin-right: 6px;
+}
+
+.search-row .tree-icon {
+  margin-right: 6px;
+}
+
+.search-row .tree-name {
+  flex: 0 1 auto;
+}
+
+.search-row .tree-dir-hint {
+  margin-left: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.search-row .section-count {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.search-row .row-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  padding-left: 6px;
+  flex-shrink: 0;
+}
+
+.search-row:hover .row-actions,
+.search-row.focused .row-actions {
+  display: inline-flex;
+}
+
+.search-row:hover .row-actions + .section-count,
+.search-row.focused .row-actions + .section-count {
+  display: none;
+}
+
+.search-row.search-match-row,
+.search-row.search-file-row,
+.search-row.search-folder-row {
+  min-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  font-family: inherit;
+  font-size: 13px;
+  user-select: none;
+}
+
+.search-match-row .search-match-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- Search Editor ---------------------------------------------------------- */
+.search-editor {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.search-editor-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--sk-border);
+}
+
+.search-editor-hint {
+  font-size: 12px;
+  color: var(--sk-desc-fg);
+}
+
+.search-editor-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 0 24px;
+  font-family: var(--sk-font-mono);
+  font-size: var(--sk-code-font-size, 13px);
+  line-height: var(--sk-code-line-height, 20px);
+  white-space: pre;
+}
+
+.se-line {
+  padding: 0 16px;
+}
+
+.se-meta {
+  color: var(--sk-syn-com);
+}
+
+.se-file {
+  color: var(--sk-text-bright);
+  font-weight: 600;
+}
+
+.se-result {
+  cursor: pointer;
+}
+
+.se-result:hover {
+  background: var(--sk-hover);
+}
+
+/* ---- Search matches highlighted in the editor (findMatchHighlight) ----------- */
+.sk-search-match {
+  background: var(--sk-find-match-bg);
+  border-radius: 2px;
+}

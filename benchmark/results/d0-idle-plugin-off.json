@@ -1,0 +1,43 @@
+{
+  "label": "d0-idle-plugin-off",
+  "at": "2026-11-23T03:08:10.319Z",
+  "samples": 12,
+  "groups": {
+    "antigravity_desktop": {
+      "mb": 1884.7,
+      "peakMB": 2021.9,
+      "procs": 13
+    },
+    "antigravity_ide": {
+      "mb": 0,
+      "peakMB": 0,
+      "procs": 0
+    },
+    "sidekick": {
+      "mb": 0,
+      "peakMB": 0,
+      "procs": 0
+    },
+    "postman": {
+      "mb": 0,
+      "peakMB": 0,
+      "procs": 0
+    },
+    "termius": {
+      "mb": 0,
+      "peakMB": 0,
+      "procs": 0
+    },
+    "wireguard": {
+      "mb": 24.7,
+      "peakMB": 24.7,
+      "procs": 1
+    },
+    "pgadmin": {
+      "mb": 0,
+      "peakMB": 0,
+      "procs": 0
+    }
+  },
+  "systemUsedMB": 8144
+}

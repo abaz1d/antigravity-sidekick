@@ -1,0 +1,678 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import WebSocket, { WebSocketServer } from 'ws';
+import {
+  WsClientManager,
+  deleteRequestFromWorkspace,
+  executeApiRequest,
+  importIntoWorkspace,
+  interpolateVars,
+  listWorkspaceCollections,
+  parseBru,
+  parseBruEnv,
+  parseCurl,
+  parseDotEnv,
+  parsePostmanCollection,
+  saveRequestToWorkspace,
+  serializeBru,
+  toCurl,
+} from '../src/api_client.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = resolve(__dirname, '..');
+
+function startEchoServer() {
+  return new Promise((resolveSrv) => {
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        if (req.url === '/large') {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('A'.repeat(300 * 1024));
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'X-Echo-Server': 'sidekick',
+        });
+        res.end(
+          JSON.stringify({
+            method: req.method,
+            url: req.url,
+            auth: req.headers.authorization || null,
+            custom: req.headers['x-custom'] || null,
+            body,
+          }),
+        );
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolveSrv({
+        url: `http://127.0.0.1:${addr.port}`,
+        close: () => new Promise((r) => server.close(r)),
+      });
+    });
+  });
+}
+
+test('parseBru and serializeBru roundtrip nested JSON body, params, headers, and auth', () => {
+  const original = {
+    name: 'Create Order',
+    method: 'POST',
+    url: '{{BASE_URL}}/orders',
+    seq: 2,
+    params: [
+      { key: 'dryRun', value: 'true', enabled: true },
+      { key: 'debug', value: '1', enabled: false },
+    ],
+    headers: [
+      { key: 'Content-Type', value: 'application/json', enabled: true },
+      { key: 'X-Skip', value: 'nope', enabled: false },
+    ],
+    auth: { type: 'bearer', token: '{{API_TOKEN}}' },
+    body: {
+      mode: 'json',
+      raw: JSON.stringify({ order: { id: 42, items: [{ sku: 'A-1' }] } }, null, 2),
+      form: [],
+    },
+  };
+
+  const bru = serializeBru(original);
+  assert.ok(bru.includes('meta {'));
+  assert.ok(bru.includes('post {'));
+  assert.ok(bru.includes('~debug: 1'));
+  assert.ok(bru.includes('auth:bearer {'));
+  assert.ok(bru.includes('body:json {'));
+
+  const parsed = parseBru(bru, 'orders/create-order.bru');
+  assert.equal(parsed.name, 'Create Order');
+  assert.equal(parsed.method, 'POST');
+  assert.equal(parsed.url, '{{BASE_URL}}/orders');
+  assert.equal(parsed.seq, 2);
+  assert.equal(parsed.params.length, 2);
+  assert.equal(parsed.params[1].enabled, false);
+  assert.equal(parsed.headers.length, 2);
+  assert.equal(parsed.headers[1].enabled, false);
+  assert.equal(parsed.auth.type, 'bearer');
+  assert.equal(parsed.auth.token, '{{API_TOKEN}}');
+  assert.equal(parsed.body.mode, 'json');
+  assert.deepEqual(JSON.parse(parsed.body.raw), { order: { id: 42, items: [{ sku: 'A-1' }] } });
+});
+
+test('parseBruEnv, parseDotEnv, and interpolateVars work cleanly', () => {
+  const bruEnv = `vars {
+  BASE_URL: https://api.example.com
+}
+
+vars:secret [
+  API_KEY,
+  JWT_TOKEN
+]
+`;
+  const env = parseBruEnv(bruEnv);
+  assert.equal(env.vars.BASE_URL, 'https://api.example.com');
+  assert.deepEqual(env.secretKeys, ['API_KEY', 'JWT_TOKEN']);
+
+  const dotEnv = parseDotEnv(`# Comment
+export BASE_URL="http://localhost:8080"
+TOKEN='abc=123'
+EMPTY=
+`);
+  assert.equal(dotEnv.BASE_URL, 'http://localhost:8080');
+  assert.equal(dotEnv.TOKEN, 'abc=123');
+  assert.equal(dotEnv.EMPTY, '');
+
+  assert.equal(
+    interpolateVars('{{BASE_URL}}/v1?key={{TOKEN}}&miss={{UNKNOWN}}', dotEnv),
+    'http://localhost:8080/v1?key=abc=123&miss={{UNKNOWN}}',
+  );
+});
+
+test('parseCurl and toCurl handle multiline flags, bearer auth, basic auth, and JSON payload', () => {
+  const cmd = `curl -X POST \\
+    'https://api.example.com/v1/users?active=true' \\
+    -H 'Authorization: Bearer tok_123' \\
+    -H "Content-Type: application/json" \\
+    -d '{"name":"Ada","role":"admin"}'`;
+
+  const req = parseCurl(cmd);
+  assert.equal(req.method, 'POST');
+  assert.equal(req.url, 'https://api.example.com/v1/users');
+  assert.deepEqual(req.params, [{ key: 'active', value: 'true', enabled: true }]);
+  assert.equal(req.auth.type, 'bearer');
+  assert.equal(req.auth.token, 'tok_123');
+  assert.equal(req.body.mode, 'json');
+  assert.deepEqual(JSON.parse(req.body.raw), { name: 'Ada', role: 'admin' });
+
+  const exported = toCurl(req);
+  assert.ok(exported.includes('curl -X POST'));
+  assert.ok(exported.includes("'https://api.example.com/v1/users?active=true'"));
+  assert.ok(exported.includes('Authorization: Bearer tok_123'));
+  assert.ok(exported.includes('--data-raw'));
+
+  const basicReq = parseCurl(`curl -u admin:s3cr3t https://example.com/status`);
+  assert.equal(basicReq.auth.type, 'basic');
+  assert.equal(basicReq.auth.username, 'admin');
+  assert.equal(basicReq.auth.password, 's3cr3t');
+});
+
+test('parsePostmanCollection parses nested v2.1 folders and Postman environments', () => {
+  const collection = {
+    info: {
+      name: 'Billing API',
+      schema: 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json',
+    },
+    item: [
+      {
+        name: 'Invoices',
+        item: [
+          {
+            name: 'List Invoices',
+            request: {
+              method: 'GET',
+              url: {
+                raw: '{{HOST}}/invoices?limit=10',
+                query: [{ key: 'limit', value: '10' }],
+              },
+              auth: {
+                type: 'bearer',
+                bearer: [{ key: 'token', value: '{{TOKEN}}' }],
+              },
+              header: [{ key: 'Accept', value: 'application/json' }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const parsedCol = parsePostmanCollection(JSON.stringify(collection));
+  assert.equal(parsedCol.kind, 'collection');
+  assert.equal(parsedCol.requests.length, 1);
+  assert.deepEqual(parsedCol.requests[0].folderParts, ['Billing API', 'Invoices']);
+  assert.equal(parsedCol.requests[0].request.auth.type, 'bearer');
+  assert.equal(parsedCol.requests[0].request.auth.token, '{{TOKEN}}');
+  assert.equal(parsedCol.requests[0].request.url, '{{HOST}}/invoices');
+
+  const postmanEnv = {
+    name: 'Staging',
+    _postman_variable_scope: 'environment',
+    values: [
+      { key: 'HOST', value: 'https://staging.example.com', enabled: true },
+      { key: 'API_SECRET', value: 'topsecret', type: 'secret', enabled: true },
+    ],
+  };
+  const parsedEnv = parsePostmanCollection(JSON.stringify(postmanEnv));
+  assert.equal(parsedEnv.kind, 'environment');
+  assert.equal(parsedEnv.vars.HOST, 'https://staging.example.com');
+  assert.ok(parsedEnv.secretKeys.includes('API_SECRET'));
+});
+
+test('workspace collection CRUD masks secrets and blocks path traversal', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-ws-'));
+  try {
+    writeFileSync(join(ws, '.env'), 'API_BASE=http://127.0.0.1:9999\nSECRET_TOKEN=super-secret-value\n');
+
+    const saved = saveRequestToWorkspace(
+      ws,
+      {
+        name: 'Get Health',
+        method: 'GET',
+        url: '{{API_BASE}}/health',
+      },
+      { folder: 'Core' },
+    );
+    assert.equal(saved.relPath, '.sidekick/api/Core/Get Health.bru');
+    const rawOnDisk = readFileSync(join(ws, saved.relPath), 'utf8');
+    assert.ok(rawOnDisk.includes('Get Health'));
+
+    const listed = listWorkspaceCollections(ws);
+    assert.equal(listed.requests.length, 1);
+    assert.equal(listed.environments.length, 1);
+    const preview = listed.environments[0].preview;
+    const secretItem = preview.find((p) => p.key === 'SECRET_TOKEN');
+    assert.ok(secretItem);
+    assert.equal(secretItem.secret, true);
+    assert.equal(secretItem.value, '••••');
+    assert.ok(!JSON.stringify(listed).includes('super-secret-value'));
+
+    // Path traversal must throw
+    assert.throws(
+      () => deleteRequestFromWorkspace(ws, '../../etc/passwd'),
+      /escapes workspace|\.bru/,
+    );
+    assert.throws(
+      () => saveRequestToWorkspace(ws, { name: 'Bad', method: 'GET', url: 'http://x' }, { targetRelPath: '../escape.bru' }),
+      /escapes workspace/,
+    );
+
+    // Symlink escape on .bru save/delete must throw and leave outside dir untouched
+    const outside = mkdtempSync(join(tmpdir(), 'sidekick-api-out-'));
+    try {
+      symlinkSync(outside, join(ws, 'sym-out'));
+      assert.throws(
+        () => saveRequestToWorkspace(ws, { name: 'Bad', method: 'GET', url: 'http://x' }, { targetRelPath: 'sym-out/evil.bru' }),
+        /Symlink escapes workspace/,
+      );
+      assert.equal(existsSync(join(outside, 'evil.bru')), false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+
+    // parseDotEnv must strip inline comments and expand ${VAR} consistently with db.mjs
+    const dot = parseDotEnv('HOST=api.local # comment\nBASE=https://${HOST}/v1\n');
+    assert.equal(dot.HOST, 'api.local');
+    assert.equal(dot.BASE, 'https://api.local/v1');
+
+    const imp = importIntoWorkspace(ws, {
+      format: 'curl',
+      rawText: `curl -X POST https://example.com/items -d '{"x":1}'`,
+    });
+    assert.equal(imp.imported, 1);
+
+    deleteRequestFromWorkspace(ws, saved.relPath);
+    const afterDel = listWorkspaceCollections(ws);
+    assert.equal(afterDel.requests.length, 1);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('executeApiRequest runs HTTP requests with .env interpolation, auth, scheme check, and 256 KB cap', async () => {
+  const srv = await startEchoServer();
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-run-'));
+  try {
+    writeFileSync(join(ws, '.env'), `BASE_URL=${srv.url}\nAUTH_TOK=my-live-token\n`);
+
+    const res = await executeApiRequest(
+      {
+        name: 'Echo Post',
+        method: 'POST',
+        url: '{{BASE_URL}}/echo',
+        params: [{ key: 'tag', value: 'v1', enabled: true }],
+        headers: [{ key: 'X-Custom', value: 'sidekick-ok', enabled: true }],
+        auth: { type: 'bearer', token: '{{AUTH_TOK}}' },
+        body: { mode: 'json', raw: '{"hello":"world"}' },
+      },
+      { workspace: ws, envId: 'dotenv' },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.isJson, true);
+    assert.equal(res.truncated, false);
+    assert.equal(res.headers.find((h) => h.key === 'x-echo-server')?.value, 'sidekick');
+    const echoed = JSON.parse(res.bodyText);
+    assert.equal(echoed.method, 'POST');
+    assert.equal(echoed.url, '/echo?tag=v1');
+    assert.equal(echoed.auth, 'Bearer my-live-token');
+    assert.equal(echoed.custom, 'sidekick-ok');
+    assert.equal(echoed.body, '{"hello":"world"}');
+
+    // Large payload must be capped at 256 KB
+    const largeRes = await executeApiRequest({ method: 'GET', url: `${srv.url}/large` });
+    assert.equal(largeRes.status, 200);
+    assert.equal(largeRes.truncated, true);
+    assert.ok(largeRes.sizeBytes >= 300 * 1024);
+    assert.ok(Buffer.byteLength(largeRes.bodyText, 'utf8') <= 256 * 1024);
+
+    // Non-HTTP(S) scheme rejected
+    await assert.rejects(
+      () => executeApiRequest({ method: 'GET', url: 'file:///etc/passwd' }),
+      /Only http and https are allowed/,
+    );
+  } finally {
+    await srv.close();
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('MCP stdio sidekick_api supports import, list, parse_curl, to_curl, send, and delete', async () => {
+  const srv = await startEchoServer();
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-mcp-'));
+  const dataDir = mkdtempSync(join(tmpdir(), 'sidekick-api-data-'));
+  mkdirSync(join(ws, 'src'), { recursive: true });
+
+  const child = spawn(process.execPath, [join(PROJECT_ROOT, 'src', 'server.mjs'), '--data-dir', dataDir], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let buf = '';
+  const pending = new Map();
+  child.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+  let nextId = 1;
+  const rpc = (method, params = {}) =>
+    new Promise((resolveMsg, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method}`)), 5000);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolveMsg(msg);
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'api-test', version: '0.1.0' },
+    });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+    const parsed = await rpc('tools/call', {
+      name: 'sidekick_api',
+      arguments: {
+        action: 'parse_curl',
+        rawText: `curl -X GET '${srv.url}/ping?ok=1' -H 'X-Custom: mcp'`,
+      },
+    });
+    assert.ok(!parsed.result.isError);
+    assert.equal(parsed.result.structuredContent.request.method, 'GET');
+
+    const sent = await rpc('tools/call', {
+      name: 'sidekick_api',
+      arguments: {
+        action: 'send',
+        workspace: ws,
+        request: parsed.result.structuredContent.request,
+      },
+    });
+    assert.ok(!sent.result.isError);
+    assert.equal(sent.result.structuredContent.status, 200);
+    assert.equal(JSON.parse(sent.result.structuredContent.bodyText).custom, 'mcp');
+
+    const saved = await rpc('tools/call', {
+      name: 'sidekick_api',
+      arguments: {
+        action: 'save',
+        workspace: ws,
+        request: { ...parsed.result.structuredContent.request, name: 'Ping MCP' },
+      },
+    });
+    assert.ok(!saved.result.isError);
+    const relPath = saved.result.structuredContent.relPath;
+    assert.equal(saved.result.structuredContent.requests.length, 1);
+
+    const exported = await rpc('tools/call', {
+      name: 'sidekick_api',
+      arguments: {
+        action: 'to_curl',
+        request: parsed.result.structuredContent.request,
+      },
+    });
+    assert.ok(!exported.result.isError);
+    assert.ok(exported.result.structuredContent.curl.includes('/ping?ok=1'));
+
+    const deleted = await rpc('tools/call', {
+      name: 'sidekick_api',
+      arguments: {
+        action: 'delete',
+        workspace: ws,
+        relPath,
+      },
+    });
+    assert.ok(!deleted.result.isError);
+    assert.equal(deleted.result.structuredContent.requests.length, 0);
+  } finally {
+    child.kill();
+    await srv.close();
+    rmSync(ws, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+function startWsEchoServer() {
+  return new Promise((resolveSrv) => {
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    wss.on('connection', (sock, req) => {
+      sock.send(
+        JSON.stringify({
+          hello: true,
+          url: req.url,
+          auth: req.headers.authorization || null,
+          custom: req.headers['x-ws-client'] || null,
+        }),
+      );
+      sock.on('message', (data, isBinary) => {
+        if (isBinary) {
+          sock.send(data, { binary: true });
+        } else {
+          const text = data.toString('utf-8');
+          if (text === 'BINARY') {
+            sock.send(Buffer.from([0xde, 0xad, 0xbe, 0xef]), { binary: true });
+          } else {
+            sock.send(JSON.stringify({ echo: text }));
+          }
+        }
+      });
+    });
+    wss.once('listening', () => {
+      const addr = wss.address();
+      resolveSrv({
+        url: `ws://127.0.0.1:${addr.port}`,
+        close: () =>
+          new Promise((r) => {
+            for (const c of wss.clients) c.terminate();
+            wss.close(r);
+          }),
+      });
+    });
+  });
+}
+
+test('parseBru/serializeBru and WsClientManager support WS requests with .env, headers, auth, JSON, binary, and protocol guards', async () => {
+  const bru = serializeBru({
+    name: 'Live Feed',
+    method: 'WS',
+    url: '{{WS_HOST}}/stream',
+    params: [{ key: 'room', value: 'alpha', enabled: true }],
+    headers: [{ key: 'X-Ws-Client', value: 'sidekick', enabled: true }],
+    auth: { type: 'bearer', token: '{{WS_TOKEN}}' },
+    body: { mode: 'json', raw: '{"op":"sub","token":"{{WS_TOKEN}}"}', form: [] },
+  });
+  assert.ok(bru.includes('type: ws'));
+  assert.ok(bru.includes('ws {'));
+
+  const parsed = parseBru(bru, 'live-feed.bru');
+  assert.equal(parsed.method, 'WS');
+  assert.equal(parsed.url, '{{WS_HOST}}/stream');
+  assert.equal(parsed.auth.type, 'bearer');
+  assert.equal(parsed.body.mode, 'json');
+
+  const wsSrv = await startWsEchoServer();
+  const tmpWs = mkdtempSync(join(tmpdir(), 'sidekick-ws-test-'));
+  const mgr = new WsClientManager();
+  try {
+    writeFileSync(join(tmpWs, '.env'), `WS_HOST=${wsSrv.url}\nWS_TOKEN=sec-ws-99\n`, 'utf-8');
+
+    // Rejects non-ws schemes and HTTP executeApiRequest on WS method
+    await assert.rejects(() => mgr.connect({ method: 'WS', url: 'http://127.0.0.1:1' }), /Only ws and wss/);
+    await assert.rejects(() => mgr.connect({ method: 'WS', url: 'file:///etc/passwd' }), /Only ws and wss/);
+    await assert.rejects(() => executeApiRequest({ method: 'WS', url: wsSrv.url }), /Connect/);
+
+    const conn = await mgr.connect(parsed, { workspace: tmpWs, envId: 'dotenv' });
+    assert.ok(conn.sessionId);
+    assert.equal(conn.url, '{{WS_HOST}}/stream');
+
+    // Wait for open + initial server greeting
+    const waitFor = async (pred) => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        const p = mgr.poll(conn.sessionId, 0);
+        if (pred(p)) return p;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error('Timed out waiting for WS condition');
+    };
+
+    const afterOpen = await waitFor((p) => p.status === 'open' && p.events.some((e) => e.dir === 'in'));
+    const greeting = JSON.parse(afterOpen.events.find((e) => e.dir === 'in').data);
+    assert.equal(greeting.url, '/stream?room=alpha');
+    assert.equal(greeting.auth, 'Bearer sec-ws-99');
+    assert.equal(greeting.custom, 'sidekick');
+
+    // Outgoing send interpolates {{WS_TOKEN}} and receives JSON echo
+    const sent = mgr.send(conn.sessionId, parsed.body.raw);
+    assert.equal(sent.ok, true);
+    assert.equal(sent.event.isJson, true);
+    assert.ok(sent.event.data.includes('sec-ws-99'));
+
+    const afterEcho = await waitFor((p) => p.events.filter((e) => e.dir === 'in').length >= 2);
+    const echoEv = afterEcho.events.filter((e) => e.dir === 'in')[1];
+    assert.equal(echoEv.isJson, true);
+    assert.ok(JSON.parse(echoEv.data).echo.includes('sec-ws-99'));
+
+    // Binary incoming frame preview
+    mgr.send(conn.sessionId, 'BINARY');
+    const afterBin = await waitFor((p) => p.events.some((e) => e.kind === 'binary'));
+    const binEv = afterBin.events.find((e) => e.kind === 'binary');
+    assert.equal(binEv.bytes, 4);
+    assert.ok(binEv.data.includes('deadbeef'));
+
+    const disc = mgr.disconnect(conn.sessionId);
+    assert.equal(disc.closed, true);
+    assert.equal(mgr.sessions.size, 0);
+  } finally {
+    mgr.disposeAll();
+    await wsSrv.close();
+    rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('MCP stdio sidekick_api supports ws_connect, authenticated /ws-api bridge stream, ws_send, and ws_disconnect', async () => {
+  const wsSrv = await startWsEchoServer();
+  const tmpWs = mkdtempSync(join(tmpdir(), 'sidekick-ws-mcp-'));
+  const dataDir = mkdtempSync(join(tmpdir(), 'sidekick-ws-data-'));
+
+  const child = spawn(process.execPath, [join(PROJECT_ROOT, 'src', 'server.mjs'), '--data-dir', dataDir], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let buf = '';
+  const pending = new Map();
+  child.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+  let nextId = 1;
+  const rpc = (method, params = {}) =>
+    new Promise((resolveMsg, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method}`)), 5000);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolveMsg(msg);
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  let bridge = null;
+  try {
+    await rpc('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'ws-test', version: '0.1.0' },
+    });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+    const conn = await rpc('tools/call', {
+      name: 'sidekick_api',
+      arguments: {
+        action: 'ws_connect',
+        workspace: tmpWs,
+        request: { method: 'WS', url: `${wsSrv.url}/mcp` },
+      },
+    });
+    assert.ok(!conn.result.isError);
+    const { sessionId, wsUrl } = conn.result.structuredContent;
+    assert.ok(sessionId);
+    assert.ok(wsUrl && wsUrl.includes('/ws-api?'));
+
+    // Bad token on /ws-api bridge is rejected with 401
+    const badUrl = wsUrl.replace(/token=[^&]+/, 'token=badtoken');
+    await assert.rejects(
+      () =>
+        new Promise((res, rej) => {
+          const bad = new WebSocket(badUrl);
+          bad.once('open', () => {
+            bad.close();
+            res();
+          });
+          bad.once('error', rej);
+        }),
+    );
+
+    // Valid token receives live events over /ws-api bridge
+    const received = [];
+    bridge = new WebSocket(wsUrl);
+    const waitBridge = (pred) =>
+      new Promise((res, rej) => {
+        const timer = setTimeout(() => rej(new Error('Bridge timeout')), 3000);
+        const check = () => {
+          if (pred(received)) {
+            clearTimeout(timer);
+            res();
+          }
+        };
+        bridge.on('message', (raw) => {
+          const m = JSON.parse(raw.toString('utf-8'));
+          if (m.type === 'snapshot' && Array.isArray(m.events)) received.push(...m.events);
+          else if (m.type === 'event' && m.event) received.push(m.event);
+          check();
+        });
+        check();
+      });
+
+    await waitBridge((evs) => evs.some((e) => e.dir === 'in'));
+
+    const sent = await rpc('tools/call', {
+      name: 'sidekick_api',
+      arguments: { action: 'ws_send', sessionId, payload: 'hello-ws' },
+    });
+    assert.ok(!sent.result.isError);
+
+    await waitBridge((evs) => evs.some((e) => e.dir === 'in' && String(e.data).includes('hello-ws')));
+
+    const disc = await rpc('tools/call', {
+      name: 'sidekick_api',
+      arguments: { action: 'ws_disconnect', sessionId },
+    });
+    assert.ok(!disc.result.isError);
+    assert.equal(disc.result.structuredContent.closed, true);
+  } finally {
+    if (bridge) try { bridge.close(); } catch {}
+    child.kill();
+    await wsSrv.close();
+    rmSync(tmpWs, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

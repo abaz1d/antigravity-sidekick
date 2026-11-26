@@ -1,0 +1,3872 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createReadStream, existsSync, readFileSync, realpathSync, statSync, watch, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-apps/server';
+import { z } from 'zod';
+import {
+  WorkspaceStateStore,
+  browseDirectories,
+  discoverGitRepos,
+  expandHome,
+  extractWorkspacesFromMeta,
+  buildAgentCommitContext,
+  detectLanguage,
+  generateCommitMessage,
+  generateCommitPlan,
+  generateGroupMessage,
+  getGitDiff,
+  getGitStatus,
+  getWorkspaceGitMap,
+  gitCheckoutBranch,
+  gitCloneRepository,
+  gitCommit,
+  gitCommitGroups,
+  gitDiscard,
+  gitListBranches,
+  gitLog,
+  gitShowCommit,
+  gitStage,
+  gitSyncAction,
+  gitUnstage,
+  inferWorkspacesFromArtifactsDir,
+  listAllFiles,
+  listDirectory,
+  replaceInWorkspace,
+  resolveConfiguredProjectWorkspaces,
+  resolveConversationProjectWorkspaces,
+  resolveInsideWorkspace,
+  resolveWorkspaceRoot,
+  searchWorkspace,
+} from './workspace.mjs';
+
+const SIDEKICK_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf-8')).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
+const execFileAsync = promisify(execFile);
+
+function runWithInput(cmd, args, input, timeout = 5000) {
+  return new Promise((resolvePromise, reject) => {
+    const child = execFile(cmd, args, { timeout }, (err) => (err ? reject(err) : resolvePromise()));
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+  });
+}
+
+/** Writes text to the OS clipboard (pbcopy / PowerShell Set-Clipboard / wl-copy, xclip, xsel). */
+export async function writeSystemClipboard(text, { platform = process.platform, run = runWithInput } = {}) {
+  const value = String(text ?? '');
+  if (platform === 'darwin') {
+    await run('/usr/bin/pbcopy', [], value);
+    return 'pbcopy';
+  }
+  if (platform === 'win32') {
+    await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '$t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t'], value);
+    return 'Set-Clipboard';
+  }
+  const candidates = [
+    ['wl-copy', []],
+    ['xclip', ['-selection', 'clipboard']],
+    ['xsel', ['--clipboard', '--input']],
+  ];
+  for (const [cmd, args] of candidates) {
+    try {
+      await run(cmd, args, value);
+      return cmd;
+    } catch {
+      // try the next tool
+    }
+  }
+  throw new Error('No clipboard tool found (install wl-clipboard, xclip or xsel).');
+}
+import { HostStore, SnippetStore, exportHosts, getHostPassword, listLocalSshKeys, parseQuickConnect } from './ssh_hosts.mjs';
+import { PortForwardManager } from './port_forward.mjs';
+import { defaultKnownHostsFile, listKnownHosts, removeKnownHostLine } from './known_hosts.mjs';
+import { generateSshKey, importSshKey } from './ssh_keys.mjs';
+import { TerminalManager, resolveTerminalDefaultCwd } from './terminal.mjs';
+import { SftpManager } from './sftp.mjs';
+import { ReplaceUndoStore, SearchJobs } from './search_engine.mjs';
+import {
+  gitApplyPatch,
+  gitCommitDetails,
+  gitCommitFiles,
+  gitFileSides,
+  gitLogPage,
+  gitOperation,
+  gitRemoteUrl,
+  gitStashList,
+} from './git_extra.mjs';
+import {
+  DEFAULT_FILES_EXCLUDE,
+  annotateListing,
+  checkProblems,
+  commitFileDiff,
+  compareSides,
+  copyEntries,
+  deleteEntriesPermanently,
+  fileTimeline,
+  importExternalPaths,
+  moveEntries,
+  restoreEntries,
+  trashEntries,
+  writeUploadChunk,
+} from './file_ops.mjs';
+import { sanitizeSettings } from './ui/settings_view.mjs';
+import {
+  TunnelStore,
+  listSystemScutilServices,
+  openMacOsControlCenterSettings,
+  removeWgRootHelper,
+  setMenuBarVpnVisible,
+  stopMenuBarHelperSync,
+} from './vpn.mjs';
+import {
+  WsClientManager,
+  deleteRequestFromWorkspace,
+  executeApiRequest,
+  importIntoWorkspace,
+  listWorkspaceCollections,
+  parseCurl,
+  saveRequestToWorkspace,
+  toCurl,
+} from './api_client.mjs';
+import {
+  MEDIA_MIME_BY_EXT,
+  createWorkspaceEntry,
+  deleteWorkspaceEntry,
+  duplicateWorkspaceFile,
+  getGitFileBlame,
+  readWorkspaceFile,
+  renameWorkspaceEntry,
+  writeWorkspaceFile,
+} from './file_editor.mjs';
+import { DbConnectionStore, DbManager } from './db.mjs';
+import {
+  dockerContainerAction,
+  getDockerLogs,
+  killPortProcess,
+  listDockerContainers,
+  listListeningPorts,
+  listWorkspaceTasks,
+} from './services.mjs';
+import {
+  canRefreshMcpServer,
+  rebuildPluginUi,
+  refreshMcpServer,
+} from './plugin_reload.mjs';
+import { DEFAULT_DATA_DIR, checkPlatformDependencies, friendlyCliError } from './shared.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const APP_URI = 'ui://sidekick/app.html';
+const APP_ONLY_META = { ui: { visibility: ['app'] } };
+
+// Host fields accepted from the UI. Every field the terminal/SFTP/tunnels read must be listed here,
+// because zod drops unknown keys (that once silently removed ProxyJump from Quick Connect).
+const portForwardRuleSchema = z.object({
+  type: z.enum(['local', 'remote', 'dynamic']),
+  bindAddress: z.string().optional(),
+  bindPort: z.number().int(),
+  destHost: z.string().optional(),
+  destPort: z.number().int().optional(),
+  label: z.string().optional(),
+});
+const hostOptionFields = {
+  tags: z.array(z.string()).optional(),
+  proxyJump: z.string().optional(),
+  protocol: z.enum(['ssh', 'mosh', 'telnet', 'serial']).optional(),
+  baudRate: z.number().int().optional(),
+  portForwards: z.array(portForwardRuleSchema).optional(),
+  keepAliveInterval: z.number().int().optional(),
+  agentForwarding: z.boolean().optional(),
+  startupCommand: z.string().optional(),
+  sessionLog: z.boolean().optional(),
+  autoReconnect: z.boolean().optional(),
+};
+const sshHostInputSchema = z.object({
+  id: z.string().nullable().optional(),
+  label: z.string().optional(),
+  sshAlias: z.string().optional(),
+  hostname: z.string(),
+  port: z.number().int().optional(),
+  username: z.string().optional(),
+  identityFile: z.string().optional(),
+  hasPassword: z.boolean().optional(),
+  source: z.string().optional(),
+  group: z.string().optional(),
+  sshOptions: z.array(z.string()).optional(),
+  ...hostOptionFields,
+});
+// Commit messages written by the agent (sidekick_set_commit_message), picked up by the UI
+const pendingAgentCommitMessages = new Map();
+// Changes on every process start; the UI polls it to know a restarted server is ready.
+const SERVER_INSTANCE_ID = randomUUID();
+
+function parseDataDir(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--data-dir' && argv[i + 1]) return argv[i + 1];
+    if (arg.startsWith('--data-dir=')) return arg.slice('--data-dir='.length);
+  }
+  return DEFAULT_DATA_DIR;
+}
+
+function resolveAppHtmlPath() {
+  if (process.env.SIDEKICK_APP_HTML && existsSync(process.env.SIDEKICK_APP_HTML)) {
+    return process.env.SIDEKICK_APP_HTML;
+  }
+  const sibling = join(__dirname, 'app.html');
+  if (existsSync(sibling)) return sibling;
+  return resolve(__dirname, '..', 'dist', 'app.html');
+}
+
+function loadAppHtml() {
+  const htmlPath = resolveAppHtmlPath();
+  if (!existsSync(htmlPath)) {
+    throw new Error(`Sidekick UI bundle not found at ${htmlPath}. Run "npm run build" first.`);
+  }
+  return readFileSync(htmlPath, 'utf-8');
+}
+
+function isUsableDir(p) {
+  if (!p) return false;
+  try {
+    return existsSync(p) && statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function getClientRoots(mcpServer) {
+  try {
+    const caps = mcpServer.server.getClientCapabilities?.();
+    if (!caps?.roots) return [];
+    let rootsTimer;
+    const res = await Promise.race([
+      mcpServer.server.listRoots(),
+      new Promise((_, reject) => {
+        rootsTimer = setTimeout(() => reject(new Error('roots timeout')), 1500);
+      }),
+    ]).finally(() => clearTimeout(rootsTimer));
+    const roots = [];
+    for (const r of res?.roots || []) {
+      if (typeof r?.uri !== 'string' || !r.uri.startsWith('file://')) continue;
+      try {
+        const fsPath = fileURLToPath(r.uri);
+        if (isUsableDir(fsPath)) {
+          roots.push({
+            path: resolveWorkspaceRoot(fsPath),
+            name: r.name || basename(fsPath),
+          });
+        }
+      } catch {
+        // Skip invalid root URI
+      }
+    }
+    return roots;
+  } catch {
+    return [];
+  }
+}
+
+function getConversationMeta(extra) {
+  const meta = extra?._meta;
+  if (!meta || typeof meta !== 'object') return { conversationId: null, artifactsDir: null, meta: null };
+  const conversationId =
+    (typeof meta['antigravity.google/conversation_id'] === 'string' && meta['antigravity.google/conversation_id']) ||
+    (typeof meta['antigravity.google/root_conversation_id'] === 'string' &&
+      meta['antigravity.google/root_conversation_id']) ||
+    null;
+  const artifactsDir =
+    (typeof meta['antigravity.google/artifacts_dir'] === 'string' && meta['antigravity.google/artifacts_dir']) ||
+    (conversationId && /^[0-9a-f-]{8,}$/i.test(conversationId)
+      ? join(homedir(), '.gemini', 'antigravity', 'brain', conversationId)
+      : null);
+  return { conversationId, artifactsDir, meta };
+}
+
+function normalizeRootList(paths) {
+  const seen = new Set();
+  const out = [];
+  for (const p of paths) {
+    if (!isUsableDir(p)) continue;
+    const real = resolveWorkspaceRoot(p);
+    if (!seen.has(real)) {
+      seen.add(real);
+      out.push(real);
+    }
+  }
+  return out;
+}
+
+async function resolveDefaultWorkspaces(
+  mcpServer,
+  stateStore,
+  explicitPath,
+  extra,
+  { persist = true, allowEmptyGlobal = false, liftExplicit = false } = {},
+) {
+  const { conversationId, artifactsDir, meta } = getConversationMeta(extra);
+  const clientRoots = await getClientRoots(mcpServer);
+  const home = realpathSync(homedir());
+  const metaWorkspaces = normalizeRootList(extractWorkspacesFromMeta(meta));
+  const nonHomeRoots = clientRoots.filter((r) => r.path !== home).map((r) => r.path);
+  let convProjectRoots = [];
+  if (conversationId && metaWorkspaces.length === 0) {
+    convProjectRoots = normalizeRootList(await resolveConversationProjectWorkspaces(conversationId));
+  }
+  const configuredRoots =
+    metaWorkspaces.length > 0
+      ? metaWorkspaces
+      : convProjectRoots.length > 0
+        ? convProjectRoots
+        : nonHomeRoots;
+
+  const pack = (workspaces, workspaceSource, extraFields = {}) => ({
+    workspaces,
+    workspace: workspaces[0] || '',
+    clientRoots,
+    configuredRoots,
+    workspaceSource,
+    terminalDefaultCwd: resolveTerminalDefaultCwd({
+      workspaces,
+      configuredRoots,
+      workspaceSource,
+    }),
+    conversationId,
+    ...extraFields,
+  });
+
+  if (explicitPath) {
+    const rawList = Array.isArray(explicitPath) ? explicitPath : [explicitPath];
+    const resolved = rawList.map((p) => resolveWorkspaceRoot(p));
+    let roots = resolved;
+    if (liftExplicit) {
+      if (
+        convProjectRoots.length > 0 &&
+        resolved.every((r) => convProjectRoots.some((pf) => r === pf || r.startsWith(pf + sep)))
+      ) {
+        roots = convProjectRoots;
+      } else {
+        roots = normalizeRootList(resolveConfiguredProjectWorkspaces(resolved, { configuredRoots }));
+      }
+    }
+    const finalRoots = roots.length > 0 ? roots : resolved;
+    const sameAsConvProject =
+      convProjectRoots.length > 0 &&
+      finalRoots.length === convProjectRoots.length &&
+      finalRoots.every((r, i) => r === convProjectRoots[i]);
+    if (persist) {
+      stateStore.recordWorkspace(finalRoots, conversationId, { pinned: !sameAsConvProject });
+    }
+    return pack(finalRoots, 'explicit');
+  }
+
+  // Check user-pinned conversation workspace(s) BEFORE host metadata so 2s sync never reverts manual selection
+  const saved = stateStore.load();
+  if (conversationId && saved.conversationRoots[conversationId]?.length) {
+    const pinnedRoots = normalizeRootList(saved.conversationRoots[conversationId]);
+    if (pinnedRoots.length > 0) {
+      return pack(pinnedRoots, 'pinned');
+    }
+  }
+
+  if (metaWorkspaces.length > 0) {
+    if (persist) stateStore.recordWorkspace(metaWorkspaces, conversationId, { pinned: false });
+    return pack(metaWorkspaces, 'meta');
+  }
+
+  // Global left-sidebar launch has no conversation context: start empty like a code editor
+  if (allowEmptyGlobal && !conversationId) {
+    return pack([], 'empty', { conversationId: null, empty: true });
+  }
+
+  // Honor the conversation's Antigravity Project Folders (`Manage project folders and settings -> Folders`)
+  if (convProjectRoots.length > 0) {
+    if (persist) stateStore.recordWorkspace(convProjectRoots, conversationId, { pinned: false });
+    return pack(convProjectRoots, 'project');
+  }
+
+  // Honor host Project Settings Folders (nonHomeRoots) before transcript inference
+  if (nonHomeRoots.length > 0) {
+    if (persist) stateStore.recordWorkspace(nonHomeRoots, conversationId, { pinned: false });
+    return pack(nonHomeRoots, 'clientRoots');
+  }
+
+  const rawInferred = normalizeRootList(inferWorkspacesFromArtifactsDir(artifactsDir));
+  const inferred = normalizeRootList(resolveConfiguredProjectWorkspaces(rawInferred, { configuredRoots }));
+  if (inferred.length > 0) {
+    if (persist) stateStore.recordWorkspace(inferred, conversationId, { pinned: false });
+    return pack(inferred, 'inferred');
+  }
+
+  if (clientRoots.length > 0) {
+    return pack([clientRoots[0].path], 'clientRoots');
+  }
+
+  if (saved.activeWorkspace && isUsableDir(saved.activeWorkspace)) {
+    const active = resolveWorkspaceRoot(saved.activeWorkspace);
+    const multi = normalizeRootList(saved.activeWorkspaces || []);
+    return pack(multi.length > 0 ? multi : [active], 'saved');
+  }
+
+  const cwd = process.cwd();
+  const pluginRoot = realpathSync(resolve(__dirname, '..'));
+  if (cwd && cwd !== '/' && isUsableDir(cwd)) {
+    const realCwd = realpathSync(cwd);
+    if (realCwd !== pluginRoot && realCwd !== home) {
+      if (persist) stateStore.recordWorkspace([realCwd], conversationId, { pinned: false });
+      return pack([realCwd], 'cwd');
+    }
+  }
+
+  return pack([home], 'home');
+}
+
+function toPublicGit(git) {
+  return {
+    isRepo: git.isRepo,
+    branch: git.branch,
+    upstream: git.upstream,
+    ahead: git.ahead,
+    behind: git.behind,
+    hasCommits: Boolean(git.hasCommits),
+    totalChanges: git.totalChanges,
+    staged: git.staged,
+    unstaged: git.unstaged,
+    merged: git.merged || [],
+  };
+}
+
+// Explorer listing options (files.exclude) come from the persisted UI settings
+let explorerListingOptions = () => ({ filesExclude: DEFAULT_FILES_EXCLUDE });
+
+async function listDirectoryAnnotated(root, relPath, gitMap) {
+  const data = listDirectory(root, relPath, gitMap);
+  data.entries = await annotateListing(root, data.entries, explorerListingOptions());
+  return data;
+}
+
+async function buildRootEntry(workspacePath) {
+  const { git, gitMap } = await getWorkspaceGitMap(workspacePath);
+  const listing = await listDirectoryAnnotated(workspacePath, '', gitMap);
+  return {
+    workspace: workspacePath,
+    name: basename(workspacePath) || workspacePath,
+    entries: listing.entries,
+    git: toPublicGit(git),
+  };
+}
+
+const EMPTY_GIT = {
+  isRepo: false,
+  branch: '',
+  upstream: '',
+  ahead: 0,
+  behind: 0,
+  hasCommits: false,
+  totalChanges: 0,
+  staged: [],
+  unstaged: [],
+  merged: [],
+};
+
+function formatParentDisplay(p, home) {
+  const parent = dirname(p);
+  if (parent === home) return '~';
+  if (parent.startsWith(`${home}/`)) return `~/${parent.slice(home.length + 1)}`;
+  return parent;
+}
+
+async function buildWorkspaceSnapshot(workspaceOrList, stateStore, clientRoots, extras = {}) {
+  const list = Array.isArray(workspaceOrList)
+    ? workspaceOrList.filter(Boolean)
+    : workspaceOrList
+      ? [workspaceOrList]
+      : [];
+  const state = stateStore.load();
+  const home = realpathSync(homedir());
+  const recentWorkspaces = state.recentWorkspaces.map((p) => ({
+    path: p,
+    name: basename(p) || p,
+    parentDisplay: formatParentDisplay(p, home),
+  }));
+  const enrichedClientRoots = (clientRoots || []).map((r) => ({
+    ...r,
+    parentDisplay: r.parentDisplay || formatParentDisplay(r.path, home),
+  }));
+
+  if (list.length === 0) {
+    return {
+      workspace: '',
+      name: '',
+      entries: [],
+      git: { ...EMPTY_GIT },
+      roots: [],
+      gitRepos: [],
+      recentWorkspaces,
+      clientRoots: enrichedClientRoots,
+      uiSession: null,
+      settings: stateStore.getSettings(),
+      empty: true,
+      ...extras,
+    };
+  }
+
+  const roots = await Promise.all(list.map((w) => buildRootEntry(w)));
+  const rootGitMap = new Map(roots.map((r) => [r.workspace, r.git]));
+  const discoveredPaths = [];
+  const seenRepo = new Set();
+  for (const w of list) {
+    for (const repoPath of discoverGitRepos(w, { maxDepth: 2, maxRepos: 24 })) {
+      if (!seenRepo.has(repoPath)) {
+        seenRepo.add(repoPath);
+        discoveredPaths.push(repoPath);
+      }
+    }
+  }
+  const gitRepos = await Promise.all(
+    discoveredPaths.map(async (repoPath) => {
+      const existingGit = rootGitMap.get(repoPath);
+      const git = existingGit?.isRepo ? existingGit : toPublicGit(await getGitStatus(repoPath));
+      return {
+        workspace: repoPath,
+        name: basename(repoPath) || repoPath,
+        git,
+      };
+    }),
+  );
+
+  const primary = roots[0];
+  return {
+    workspace: primary.workspace,
+    name: primary.name,
+    entries: primary.entries,
+    git: primary.git,
+    roots,
+    gitRepos,
+    recentWorkspaces,
+    clientRoots: enrichedClientRoots,
+    uiSession: stateStore.getUiSession?.(primary.workspace) || null,
+    uiSessionRev: stateStore.getUiSessionState?.(primary.workspace)?.rev || 0,
+    settings: stateStore.getSettings(),
+    empty: false,
+    ...extras,
+  };
+}
+
+function okResult(text, structuredContent) {
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent,
+  };
+}
+
+function modelResult(summary, data) {
+  let json = JSON.stringify(data, null, 2);
+  if (json.length > 48000) {
+    json = `${json.slice(0, 48000)}\n... (truncated)`;
+  }
+  return {
+    content: [{ type: 'text', text: `${summary}\n\n${json}` }],
+    structuredContent: data,
+  };
+}
+
+function errorResult(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return {
+    isError: true,
+    content: [{ type: 'text', text: msg }],
+    structuredContent: { error: msg },
+  };
+}
+
+export function computeRootsSignature(roots, gitRepos = []) {
+  if (!Array.isArray(roots) || !roots.length) return '';
+  const rootSet = new Set(roots.map((r) => r.workspace));
+  const rootSig = roots
+    .map((r) => {
+      const g = r.git || {};
+      const entrySig = (r.entries || [])
+        .map((e) => `${e.name}:${e.type}:${e.gitStatus || ''}:${e.gitDirty ? 1 : 0}`)
+        .join(',');
+      return `${r.workspace}#${g.isRepo ? 1 : 0}:${g.branch || ''}:${g.ahead || 0}:${g.behind || 0}:${g.staged?.length || 0}:${g.unstaged?.length || 0}:${g.merged?.length || 0}#${entrySig}`;
+    })
+    .join('|');
+  const extraRepos = Array.isArray(gitRepos)
+    ? gitRepos.filter((r) => r?.workspace && !rootSet.has(r.workspace))
+    : [];
+  if (!extraRepos.length) return rootSig;
+  const repoSig = extraRepos
+    .map((r) => {
+      const g = r.git || {};
+      return `${r.workspace}#${g.branch || ''}:${g.ahead || 0}:${g.behind || 0}:${g.staged?.length || 0}:${g.unstaged?.length || 0}:${g.merged?.length || 0}`;
+    })
+    .join('|');
+  return `${rootSig}||${repoSig}`;
+}
+
+export class WorkspaceWatchPool {
+  constructor({ fallbackMs = 30000 } = {}) {
+    this.fallbackMs = fallbackMs;
+    this.entries = new Map();
+    this.lastRootsKey = '';
+    this.lastSignature = '';
+  }
+
+  _ignoreEvent(filename) {
+    if (!filename) return false;
+    const norm = String(filename).replace(/\\/g, '/');
+    return (
+      norm === '.DS_Store' ||
+      norm.endsWith('/.DS_Store') ||
+      norm === 'node_modules' ||
+      norm.startsWith('node_modules/') ||
+      norm.includes('/node_modules/') ||
+      norm.startsWith('.git/objects/') ||
+      norm.includes('/.git/objects/') ||
+      norm.startsWith('.git/logs/') ||
+      norm.includes('/.git/logs/')
+    );
+  }
+
+  _ensure(root) {
+    let entry = this.entries.get(root);
+    if (entry) return entry;
+    entry = { watchers: [], dirty: true, lastSnapshotAt: 0, watched: false, scanning: false, selfWriteUntil: 0 };
+    const markDirty = (_event, filename) => {
+      if (this._ignoreEvent(filename)) return;
+      // Our own `git status` may refresh .git/index; that is not a change, and re-arming on it would
+      // make every idle poll rescan forever. Index writes from outside (git add in a terminal) still count.
+      if ((entry.scanning || Date.now() < entry.selfWriteUntil) && /^(\.git[\\/])?index(\.lock)?$/.test(String(filename || ''))) return;
+      entry.dirty = true;
+    };
+    const onError = () => {
+      entry.watched = false;
+      entry.dirty = true;
+    };
+    try {
+      // shortcut: Linux fs.watch is non-recursive here, so deep subdir edits fall back to fallbackMs (30s) or focus sync; upgrade with recursive inotify if Linux deep live-sync is needed
+      const recursive = process.platform === 'darwin' || process.platform === 'win32';
+      const w = watch(root, { recursive, persistent: false }, markDirty);
+      w.on('error', onError);
+      entry.watchers.push(w);
+      if (!recursive && existsSync(join(root, '.git'))) {
+        try {
+          const gw = watch(join(root, '.git'), { persistent: false }, markDirty);
+          gw.on('error', () => {});
+          entry.watchers.push(gw);
+        } catch {
+          // Ignore optional .git watcher failure
+        }
+      }
+      entry.watched = true;
+    } catch {
+      entry.watched = false;
+    }
+    this.entries.set(root, entry);
+    return entry;
+  }
+
+  syncWatchedRoots(roots) {
+    const keep = new Set(roots);
+    for (const [root, entry] of this.entries) {
+      if (!keep.has(root)) {
+        for (const w of entry.watchers) {
+          try {
+            w.close();
+          } catch {}
+        }
+        this.entries.delete(root);
+      }
+    }
+    for (const root of roots) this._ensure(root);
+  }
+
+  isClean(roots, currentSignature, now = Date.now()) {
+    if (!roots.length || !currentSignature) return false;
+    for (const root of roots) {
+      const entry = this.entries.get(root);
+      if (!entry || !entry.watched || entry.dirty) return false;
+      if (now - entry.lastSnapshotAt >= this.fallbackMs) return false;
+    }
+    return this.lastRootsKey === roots.join('\0') && this.lastSignature === currentSignature;
+  }
+
+  beginSnapshot(roots) {
+    this.syncWatchedRoots(roots);
+    // Clear dirty before scanning so edits arriving mid-scan re-arm dirty
+    for (const root of roots) {
+      const entry = this.entries.get(root);
+      if (entry) {
+        entry.dirty = false;
+        entry.scanning = true;
+      }
+    }
+  }
+
+  finishSnapshot(roots, signature, now = Date.now()) {
+    this.lastRootsKey = roots.join('\0');
+    this.lastSignature = signature;
+    for (const root of roots) {
+      const entry = this.entries.get(root);
+      if (entry) {
+        entry.lastSnapshotAt = now;
+        entry.scanning = false;
+        // fs events are delivered asynchronously: keep ignoring our own index refresh briefly
+        entry.selfWriteUntil = Date.now() + 400;
+      }
+    }
+  }
+
+  dispose() {
+    for (const entry of this.entries.values()) {
+      for (const w of entry.watchers) {
+        try {
+          w.close();
+        } catch {}
+      }
+    }
+    this.entries.clear();
+  }
+}
+
+export function createSidekickServer(dataDir, { terminalManager: extTermManager = null } = {}) {
+  const stateStore = new WorkspaceStateStore(dataDir);
+  const searchJobs = new SearchJobs();
+  const replaceUndo = new ReplaceUndoStore();
+  explorerListingOptions = () => {
+    const raw = stateStore.getSettings()?.filesExclude;
+    return { filesExclude: typeof raw === 'string' ? raw : DEFAULT_FILES_EXCLUDE };
+  };
+  const hostStore = new HostStore(dataDir);
+  const snippetStore = new SnippetStore(dataDir);
+  const tunnelStore = new TunnelStore(dataDir);
+  const dbStore = new DbConnectionStore(dataDir);
+  const dbManager = new DbManager(dbStore);
+  const termManager = extTermManager || new TerminalManager();
+  const wsApiManager = new WsClientManager();
+  termManager.registerUpgradeHandler('/ws-api', (url, wss, req, socket, head) => {
+    const sessionId = url.searchParams.get('sessionId') || '';
+    const since = Number(url.searchParams.get('since') || 0);
+    if (!wsApiManager.sessions.has(sessionId)) {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wsApiManager.attachBridgeClient(sessionId, ws, Number.isFinite(since) ? since : 0);
+    });
+  });
+  // Plain file download for dragging Explorer files out to Finder / the desktop (DownloadURL)
+  termManager.registerHttpHandler('/download', (url, req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+    try {
+      const ws = resolveWorkspaceRoot(url.searchParams.get('workspace') || '');
+      const target = resolveInsideWorkspace(ws, url.searchParams.get('relPath') || '');
+      const st = statSync(target);
+      if (!st.isFile()) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const name = basename(target);
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': st.size,
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+        'Cache-Control': 'no-store',
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const rs = createReadStream(target);
+      rs.on('error', () => {
+        if (!res.headersSent) res.writeHead(404);
+        res.destroy();
+      });
+      rs.pipe(res);
+    } catch {
+      if (!res.headersSent) res.writeHead(404);
+      res.end();
+    }
+  });
+  termManager.registerHttpHandler('/media', (url, req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+    try {
+      const ws = resolveWorkspaceRoot(url.searchParams.get('workspace') || '');
+      const relPath = url.searchParams.get('relPath') || '';
+      const target = resolveInsideWorkspace(ws, relPath);
+      const extMatch = /\.[^.]+$/.exec(target.toLowerCase())?.[0] || '';
+      const mediaInfo = MEDIA_MIME_BY_EXT[extMatch];
+      if (!mediaInfo) {
+        res.writeHead(415);
+        res.end();
+        return;
+      }
+      const st = statSync(target);
+      if (!st.isFile()) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const baseHeaders = {
+        'Content-Type': mediaInfo.mime,
+        'Accept-Ranges': 'bytes',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-store',
+      };
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && st.size > 0) {
+        const m = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+        if (!m) {
+          res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${st.size}` });
+          res.end();
+          return;
+        }
+        let start = m[1] ? Number.parseInt(m[1], 10) : 0;
+        let end = m[2] ? Number.parseInt(m[2], 10) : st.size - 1;
+        if (!m[1] && m[2]) {
+          start = Math.max(0, st.size - Number.parseInt(m[2], 10));
+          end = st.size - 1;
+        }
+        if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= st.size || end < start) {
+          res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${st.size}` });
+          res.end();
+          return;
+        }
+        end = Math.min(end, st.size - 1);
+        res.writeHead(206, {
+          ...baseHeaders,
+          'Content-Range': `bytes ${start}-${end}/${st.size}`,
+          'Content-Length': end - start + 1,
+        });
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const rsRange = createReadStream(target, { start, end });
+        rsRange.on('error', () => {
+          if (!res.headersSent) res.writeHead(404);
+          res.destroy();
+        });
+        rsRange.pipe(res);
+        return;
+      }
+      res.writeHead(200, { ...baseHeaders, 'Content-Length': st.size });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const rs = createReadStream(target);
+      rs.on('error', () => {
+        if (!res.headersSent) res.writeHead(404);
+        res.destroy();
+      });
+      rs.pipe(res);
+    } catch {
+      if (!res.headersSent) res.writeHead(404);
+      res.end();
+    }
+  });
+  const sftpManager = new SftpManager();
+  const portForwards = new PortForwardManager();
+  termManager.sessionLogDir = join(dataDir, 'session-logs');
+  const watchPool = new WorkspaceWatchPool();
+  const buildTrackedSnapshot = async (workspaceOrList, clientRoots, extras = {}) => {
+    const list = Array.isArray(workspaceOrList)
+      ? workspaceOrList.filter(Boolean)
+      : workspaceOrList
+        ? [workspaceOrList]
+        : [];
+    watchPool.beginSnapshot(list);
+    let snapshot;
+    try {
+      snapshot = await buildWorkspaceSnapshot(list, stateStore, clientRoots, extras);
+    } catch (err) {
+      for (const root of list) {
+        const entry = watchPool.entries.get(root);
+        if (entry) {
+          entry.scanning = false;
+          entry.dirty = true;
+        }
+      }
+      throw err;
+    }
+    watchPool.finishSnapshot(
+      snapshot.roots.map((r) => r.workspace),
+      computeRootsSignature(snapshot.roots, snapshot.gitRepos),
+    );
+    return snapshot;
+  };
+  const server = new McpServer(
+    { name: 'sidekick', version: SIDEKICK_VERSION },
+    { capabilities: { tools: {}, resources: {} } },
+  );
+
+  const staticWsOrigin = termManager.getWsOrigin();
+  const buildUiMeta = (origin) => {
+    const httpOrigin = origin ? origin.replace(/^ws:/, 'http:') : null;
+    return {
+      ui: {
+        prefersBorder: false,
+        ...(origin ? { csp: { connectDomains: [origin], resourceDomains: [httpOrigin] } } : {}),
+      },
+    };
+  };
+
+  registerAppResource(
+    server,
+    'Sidekick UI',
+    APP_URI,
+    {
+      description: 'Lightweight right-sidebar Project Explorer, Code Search, Source Control, SSH/SFTP, and Terminal UI.',
+      _meta: buildUiMeta(staticWsOrigin),
+    },
+    async () => {
+      let origin = termManager.getWsOrigin();
+      if (!origin) {
+        try {
+          const info = await termManager.ensureWsServer();
+          origin = info?.origin || null;
+        } catch {
+          // Terminal falls back to MCP IPC polling if local WS cannot bind
+        }
+      }
+      return {
+        contents: [
+          {
+            uri: APP_URI,
+            mimeType: 'text/html;profile=mcp-app',
+            text: loadAppHtml(),
+            _meta: buildUiMeta(origin),
+          },
+        ],
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'open_sidekick',
+    {
+      title: 'Sidekick',
+      description:
+        'Open the Sidekick project workbench in the side panel (File Explorer & Rich Preview, Code Search, Source Control, SSH Hosts & SFTP, WireGuard VPN, API Client, Database Monitor, Services/Ports/Docker/Tasks, and Terminal). Pass workspace_path to point Sidekick at the current project directory.',
+      inputSchema: {
+        workspace_path: z
+          .string()
+          .optional()
+          .describe('Absolute path to the project workspace directory to inspect.'),
+        workspace_paths: z
+          .array(z.string())
+          .optional()
+          .describe('Optional list of absolute folder paths for multi-folder projects.'),
+        view: z
+          .enum(['explorer', 'search', 'git', 'hosts', 'vpn', 'api', 'db', 'services'])
+          .optional()
+          .describe('Sidebar view to focus (explorer, search, git, hosts, vpn, api, db, or services). Omit to restore the last view used in this project.'),
+        file: z
+          .string()
+          .optional()
+          .describe('Relative file path to open immediately. Only pass it when the user explicitly asked to open that specific file (never auto-pass AGENTS.md / agent.md); omit it to keep the user\'s open tabs.'),
+        query: z
+          .string()
+          .optional()
+          .describe('Optional initial code search query when opening the search view.'),
+      },
+      _meta: {
+        ui: { resourceUri: APP_URI },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'aux_pane', title: 'Sidekick' },
+            { type: 'global', title: 'Sidekick' },
+          ],
+        },
+      },
+    },
+    async (args = {}, extra) => {
+      try {
+        const explicit = args?.workspace_paths?.length
+          ? args.workspace_paths
+          : args?.workspace_path;
+        const { workspaces, clientRoots, conversationId, terminalDefaultCwd } =
+          await resolveDefaultWorkspaces(
+            server,
+            stateStore,
+            explicit,
+            extra,
+            { persist: true, allowEmptyGlobal: true, liftExplicit: true },
+          );
+        const rawInitialFile = typeof args?.file === 'string' ? args.file.trim() : '';
+        const initialFile =
+          rawInitialFile && !/^(?:.*[/\\])?agents?\.md$/i.test(rawInitialFile)
+            ? rawInitialFile
+            : null;
+        const snapshot = await buildTrackedSnapshot(workspaces, clientRoots, {
+          conversationId,
+          terminalDefaultCwd,
+          // No view/file/query = restore the project's shared layout instead of forcing Explorer
+          initialView: args?.view || (args?.query ? 'search' : null),
+          initialFile,
+          initialQuery: args?.query || '',
+        });
+        const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+        const missingDeps = checkPlatformDependencies({
+          hasBuiltinSqlite: nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 5),
+        })
+          .filter((d) => !d.available)
+          .map(({ id, feature, required, message }) => ({ id, feature, required, message }));
+        if (missingDeps.length > 0) snapshot.missingDeps = missingDeps;
+        if (snapshot.empty) {
+          return okResult('Sidekick opened (no folder opened).', snapshot);
+        }
+        const branchNote = snapshot.git.isRepo
+          ? ` (git: ${snapshot.git.branch}, ${snapshot.git.totalChanges} changes)`
+          : snapshot.gitRepos?.length
+            ? ` (${snapshot.gitRepos.length} git repo${snapshot.gitRepos.length > 1 ? 's' : ''} detected)`
+            : '';
+        return okResult(
+          `Sidekick opened for ${snapshot.roots.map((r) => r.name).join(', ')} (${snapshot.workspace})${branchNote} — ${snapshot.entries.length} top-level items.`,
+          snapshot,
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_list_dir',
+    {
+      title: 'List Directory',
+      description: 'List entries in a workspace directory (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+        relPath: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ workspace, relPath = '' }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace);
+        const { gitMap } = await getWorkspaceGitMap(root, relPath);
+        const data = await listDirectoryAnnotated(root, relPath, gitMap);
+        return okResult(`Listed ${data.entries.length} items in ${data.relPath || '.'}`, data);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_read_file',
+    {
+      title: 'Read File Preview',
+      description: 'Read a text file inside the workspace (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+        relPath: z.string(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ workspace, relPath }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace);
+        const data = readWorkspaceFile(root, relPath);
+        if (data.language === 'audio' || data.language === 'video') {
+          try {
+            const srv = await termManager.ensureWsServer();
+            if (srv?.origin) {
+              const httpOrigin = srv.origin.replace(/^ws:/, 'http:');
+              data.mediaUrl = `${httpOrigin}/media?token=${encodeURIComponent(srv.token)}&workspace=${encodeURIComponent(data.workspace)}&relPath=${encodeURIComponent(data.relPath)}`;
+            }
+          } catch {
+            // Leave mediaUrl unset if local server cannot bind
+          }
+        }
+        return okResult(`Read ${data.relPath} (${data.lineCount} lines)`, data);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_fs_mutation',
+    {
+      title: 'Workspace File Editor & GitLens Blame',
+      description:
+        'Write/save file with mtime conflict check, create file/folder, rename, duplicate, delete, or read GitLens line blame inside workspace (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+        action: z.enum([
+          'write',
+          'create_file',
+          'create_dir',
+          'rename',
+          'delete',
+          'duplicate',
+          'blame',
+        ]),
+        relPath: z.string(),
+        newRelPath: z.string().optional(),
+        content: z.string().optional(),
+        expectedMtimeMs: z.number().optional(),
+        force: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({
+      workspace,
+      action,
+      relPath,
+      newRelPath,
+      content = '',
+      expectedMtimeMs,
+      force = false,
+    }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace);
+        if (action === 'blame') {
+          const blame = await getGitFileBlame(root, relPath);
+          return okResult(`Blame for ${blame.relPath}`, blame);
+        }
+
+        let res;
+        if (action === 'write') {
+          res = writeWorkspaceFile(root, {
+            relPath,
+            content,
+            expectedMtimeMs: expectedMtimeMs ?? null,
+            force,
+          });
+          if (res.conflict) {
+            return okResult(res.message, res);
+          }
+        } else if (action === 'create_file') {
+          res = createWorkspaceEntry(root, { relPath, kind: 'file', content });
+        } else if (action === 'create_dir') {
+          res = createWorkspaceEntry(root, { relPath, kind: 'dir' });
+        } else if (action === 'rename') {
+          res = renameWorkspaceEntry(root, { oldRelPath: relPath, newRelPath: newRelPath || '' });
+        } else if (action === 'delete') {
+          res = deleteWorkspaceEntry(root, { relPath });
+        } else if (action === 'duplicate') {
+          res = duplicateWorkspaceFile(root, { relPath, targetRelPath: newRelPath || null });
+        } else {
+          throw new Error(`Unknown fs action: ${action}`);
+        }
+
+        const git = await getGitStatus(root);
+        return okResult(`Completed ${action} on ${res.relPath || res.newRelPath || relPath}`, {
+          ...res,
+          git: toPublicGit(git),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // The app iframe is usually not allowed to write the clipboard; copy through the OS instead
+  server.registerTool(
+    'sidekick_clipboard',
+    {
+      title: 'Copy Text to Clipboard',
+      description: 'Write plain text to the system clipboard (UI internal helper).',
+      inputSchema: { text: z.string().max(1024 * 1024) },
+      _meta: APP_ONLY_META,
+    },
+    async ({ text }) => {
+      try {
+        await writeSystemClipboard(text);
+        return okResult('Copied', { ok: true });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_explorer',
+    {
+      title: 'Explorer File Operations',
+      description:
+        'Explorer operations: trash/restore/delete, move, copy, import local paths, chunked upload, syntax problems, file timeline, compare (UI internal helper).',
+      inputSchema: {
+        action: z.enum([
+          'trash',
+          'restore',
+          'delete_permanently',
+          'move',
+          'copy',
+          'import_paths',
+          'upload',
+          'problems',
+          'timeline',
+          'timeline_diff',
+          'compare',
+          'file_server',
+        ]),
+        workspace: z.string().optional(),
+        targetWorkspace: z.string().optional(),
+        relPaths: z.array(z.string()).optional(),
+        items: z
+          .array(
+            z.object({
+              relPath: z.string(),
+              newRelPath: z.string().optional(),
+              trashPath: z.string().nullable().optional(),
+              backupId: z.string().nullable().optional(),
+            }),
+          )
+          .optional(),
+        targetDirRel: z.string().optional(),
+        absPaths: z.array(z.string()).optional(),
+        relPath: z.string().optional(),
+        base64: z.string().optional(),
+        append: z.boolean().optional(),
+        isDir: z.boolean().optional(),
+        overwrite: z.boolean().optional(),
+        limit: z.number().int().optional(),
+        hash: z.string().optional(),
+        repoRoot: z.string().optional(),
+        left: z.record(z.string(), z.any()).optional(),
+        right: z.record(z.string(), z.any()).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const ws = args.workspace || '';
+        switch (args.action) {
+          case 'trash':
+            return okResult('Moved to Trash', await trashEntries(ws, args.relPaths || [], { dataDir }));
+          case 'restore':
+            return okResult('Restored', restoreEntries(ws, args.items || [], { dataDir }));
+          case 'delete_permanently':
+            return okResult('Deleted', deleteEntriesPermanently(ws, args.relPaths || []));
+          case 'move':
+            return okResult(
+              'Moved',
+              moveEntries(ws, args.items || [], {
+                targetWorkspace: args.targetWorkspace || null,
+                overwrite: Boolean(args.overwrite),
+              }),
+            );
+          case 'copy':
+            return okResult(
+              'Copied',
+              copyEntries(ws, args.relPaths || [], {
+                targetWorkspace: args.targetWorkspace || null,
+                targetDirRel: args.targetDirRel || '',
+              }),
+            );
+          case 'import_paths':
+            return okResult(
+              'Imported',
+              importExternalPaths(ws, args.absPaths || [], { targetDirRel: args.targetDirRel || '' }),
+            );
+          case 'upload':
+            return okResult(
+              'Uploaded chunk',
+              writeUploadChunk(ws, {
+                relPath: args.relPath || '',
+                base64: args.base64 || '',
+                append: Boolean(args.append),
+                isDir: Boolean(args.isDir),
+              }),
+            );
+          case 'problems': {
+            const data = await checkProblems(ws, args.relPaths || []);
+            return okResult(`Checked ${data.checked} file(s)`, data);
+          }
+          case 'timeline': {
+            const data = await fileTimeline(ws, args.relPath || '', { limit: args.limit });
+            return okResult(`${data.entries.length} timeline item(s)`, data);
+          }
+          case 'timeline_diff': {
+            const repo = resolveWorkspaceRoot(args.repoRoot || ws);
+            return okResult('Commit diff', await commitFileDiff(repo, args.hash || '', args.relPath || ''));
+          }
+          case 'compare':
+            return okResult('Compared', await compareSides(args.left || {}, args.right || {}));
+          case 'file_server': {
+            const info = await termManager.ensureWsServer();
+            return okResult('File server', {
+              origin: info?.origin ? info.origin.replace(/^ws:/, 'http:') : null,
+              token: info?.token || null,
+            });
+          }
+          default:
+            throw new Error(`Unsupported explorer action: ${args.action}`);
+        }
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_search',
+    {
+      title: 'Search Code',
+      description: 'Search text or regex across files in the workspace (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+        workspaces: z.array(z.string()).optional(),
+        query: z.string(),
+        caseSensitive: z.boolean().optional(),
+        wholeWord: z.boolean().optional(),
+        isRegex: z.boolean().optional(),
+        includeGlob: z.string().optional(),
+        excludeGlob: z.string().optional(),
+        useIgnoreFiles: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({
+      workspace,
+      workspaces,
+      query,
+      caseSensitive = false,
+      wholeWord = false,
+      isRegex = false,
+      includeGlob = '',
+      excludeGlob = '',
+      useIgnoreFiles = true,
+    }) => {
+      try {
+        const rootList = (workspaces?.length ? workspaces : [workspace]).map((w) =>
+          resolveWorkspaceRoot(w),
+        );
+        const searchOpts = {
+          query,
+          caseSensitive,
+          wholeWord,
+          isRegex,
+          includeGlob,
+          excludeGlob,
+          useIgnoreFiles,
+        };
+        if (rootList.length === 1) {
+          const data = searchWorkspace(rootList[0], searchOpts);
+          return okResult(
+            `Found ${data.totalMatches} matches in ${data.fileCount} files for "${query}"`,
+            data,
+          );
+        }
+        const combinedFiles = [];
+        let totalMatches = 0;
+        let truncated = false;
+        for (const root of rootList) {
+          const rName = basename(root) || root;
+          const sub = searchWorkspace(root, searchOpts);
+          totalMatches += sub.totalMatches;
+          if (sub.truncated) truncated = true;
+          for (const f of sub.files) {
+            combinedFiles.push({
+              ...f,
+              workspace: root,
+              workspaceName: rName,
+              dir: f.dir ? `${rName}/${f.dir}` : rName,
+            });
+          }
+        }
+        return okResult(
+          `Found ${totalMatches} matches in ${combinedFiles.length} files across ${rootList.length} folders`,
+          {
+            workspace: rootList[0],
+            query,
+            totalMatches,
+            fileCount: combinedFiles.length,
+            truncated,
+            files: combinedFiles,
+          },
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // Streaming search (ripgrep when available): start a job, then poll for files as they arrive
+  server.registerTool(
+    'sidekick_search_job',
+    {
+      title: 'Search Job',
+      description: 'Start, poll or cancel a workspace search; preview or undo replacements (UI internal helper).',
+      inputSchema: {
+        action: z.enum(['start', 'poll', 'cancel', 'replace_preview', 'undo_replace', 'engine']),
+        jobId: z.string().optional(),
+        cursor: z.number().int().optional(),
+        workspaces: z.array(z.string()).optional(),
+        query: z.string().optional(),
+        caseSensitive: z.boolean().optional(),
+        wholeWord: z.boolean().optional(),
+        isRegex: z.boolean().optional(),
+        includeGlob: z.string().optional(),
+        excludeGlob: z.string().optional(),
+        useIgnoreFiles: z.boolean().optional(),
+        onlyFilesByWorkspace: z.record(z.string(), z.array(z.string())).optional(),
+        workspace: z.string().optional(),
+        relPath: z.string().optional(),
+        replaceText: z.string().optional(),
+        preserveCase: z.boolean().optional(),
+        undoId: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        if (args.action === 'start') {
+          if (args.jobId) searchJobs.cancel(args.jobId);
+          const roots = (args.workspaces || []).map((w) => {
+            const root = resolveWorkspaceRoot(w);
+            const only = args.onlyFilesByWorkspace ? args.onlyFilesByWorkspace[w] || args.onlyFilesByWorkspace[root] || [] : null;
+            return { root, name: basename(root) || root, ...(only ? { files: only } : {}) };
+          });
+          const raw = stateStore.getSettings()?.filesExclude;
+          const res = searchJobs.start(roots, {
+            query: args.query || '',
+            caseSensitive: Boolean(args.caseSensitive),
+            wholeWord: Boolean(args.wholeWord),
+            isRegex: Boolean(args.isRegex),
+            includeGlob: args.includeGlob || '',
+            excludeGlob: args.excludeGlob || '',
+            useIgnoreFiles: args.useIgnoreFiles !== false,
+            filesExclude: typeof raw === 'string' ? raw : DEFAULT_FILES_EXCLUDE,
+          });
+          return okResult(`Search started (${res.engine})`, res);
+        }
+        if (args.action === 'poll') {
+          return okResult('Search progress', searchJobs.poll(args.jobId || '', args.cursor || 0));
+        }
+        if (args.action === 'cancel') {
+          return okResult('Search cancelled', { cancelled: searchJobs.cancel(args.jobId || '') });
+        }
+        if (args.action === 'engine') {
+          const { findRipgrep } = await import('./search_engine.mjs');
+          const rg = findRipgrep();
+          return okResult(rg ? 'ripgrep' : 'builtin', { engine: rg ? 'ripgrep' : 'builtin', path: rg });
+        }
+        if (args.action === 'replace_preview') {
+          const root = resolveWorkspaceRoot(args.workspace || '');
+          const res = replaceInWorkspace(root, {
+            query: args.query || '',
+            replaceText: args.replaceText || '',
+            caseSensitive: Boolean(args.caseSensitive),
+            wholeWord: Boolean(args.wholeWord),
+            isRegex: Boolean(args.isRegex),
+            preserveCase: Boolean(args.preserveCase),
+            relPath: args.relPath || '',
+            dryRun: true,
+          });
+          const p = res.previews?.[0];
+          if (!p) return okResult('No matches', { relPath: args.relPath, diff: 'No matches left in this file.' });
+          const diff = await compareSides(
+            { workspace: root, relPath: p.relPath },
+            { content: p.after, label: `${basename(p.relPath)} (Replace Preview)` },
+          );
+          return okResult('Replace preview', { relPath: p.relPath, replacedCount: res.replacedCount, ...diff });
+        }
+        if (args.action === 'undo_replace') {
+          const res = replaceUndo.undo(args.undoId || '', {
+            readFile: (abs) => readFileSync(abs, 'utf-8'),
+            writeFile: (abs, text) => writeFileSync(abs, text, 'utf-8'),
+          });
+          return okResult(`Restored ${res.restored.length} file(s)`, res);
+        }
+        throw new Error(`Unsupported search action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_replace',
+    {
+      title: 'Replace in Workspace',
+      description: 'Replace a single match, a file, or all matches across workspace(s) (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+        workspaces: z.array(z.string()).optional(),
+        query: z.string(),
+        replaceText: z.string().optional(),
+        caseSensitive: z.boolean().optional(),
+        wholeWord: z.boolean().optional(),
+        isRegex: z.boolean().optional(),
+        preserveCase: z.boolean().optional(),
+        includeGlob: z.string().optional(),
+        excludeGlob: z.string().optional(),
+        useIgnoreFiles: z.boolean().optional(),
+        relPath: z.string().optional(),
+        onlyFilesByWorkspace: z.record(z.string(), z.array(z.string())).optional(),
+        line: z.number().int().optional(),
+        rawCol: z.number().int().optional(),
+        matchLen: z.number().int().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({
+      workspace,
+      workspaces,
+      query,
+      replaceText = '',
+      caseSensitive = false,
+      wholeWord = false,
+      isRegex = false,
+      preserveCase = false,
+      includeGlob = '',
+      excludeGlob = '',
+      useIgnoreFiles = true,
+      relPath,
+      onlyFilesByWorkspace,
+      line,
+      rawCol,
+      matchLen,
+    }) => {
+      try {
+        const commonOpts = {
+          query,
+          replaceText,
+          caseSensitive,
+          wholeWord,
+          isRegex,
+          preserveCase,
+          includeGlob,
+          excludeGlob,
+          useIgnoreFiles,
+        };
+        const writes = [];
+        commonOpts.onWrite = (abs, before, after) => writes.push({ abs, before, after });
+        if (relPath) {
+          const root = resolveWorkspaceRoot(workspace);
+          const data = replaceInWorkspace(root, {
+            ...commonOpts,
+            relPath,
+            line: line ?? null,
+            rawCol: rawCol ?? null,
+            matchLen: matchLen ?? null,
+          });
+          return okResult(
+            `Replaced ${data.replacedCount} occurrence(s) in ${data.filesModified} file(s)`,
+            { ...data, undoId: replaceUndo.record(writes) },
+          );
+        }
+        const rootList = (workspaces?.length ? workspaces : [workspace]).map((w) =>
+          resolveWorkspaceRoot(w),
+        );
+        let replacedCount = 0;
+        let filesModified = 0;
+        const modifiedPaths = [];
+        for (const root of rootList) {
+          const onlyFiles = onlyFilesByWorkspace?.[root] || null;
+          if (onlyFilesByWorkspace && (!onlyFiles || onlyFiles.length === 0)) continue;
+          const res = replaceInWorkspace(root, { ...commonOpts, onlyFiles });
+          replacedCount += res.replacedCount;
+          filesModified += res.filesModified;
+          for (const p of res.modifiedPaths) modifiedPaths.push({ workspace: root, relPath: p });
+        }
+        return okResult(
+          `Replaced ${replacedCount} occurrence(s) across ${filesModified} file(s)`,
+          { replacedCount, filesModified, modifiedPaths, undoId: replaceUndo.record(writes) },
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_git_status',
+    {
+      title: 'Git Status',
+      description: 'Get Git branch and changed files for the workspace (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ workspace }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace);
+        const git = await getGitStatus(root);
+        const { map: _omitMap, ...publicGit } = git;
+        return okResult(
+          git.isRepo
+            ? `Branch ${git.branch}: ${git.totalChanges} changes`
+            : 'Not a git repository',
+          publicGit,
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_git_diff',
+    {
+      title: 'Git Diff',
+      description: 'Get unified diff for a changed or untracked file (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+        relPath: z.string(),
+        staged: z.boolean().optional(),
+        untracked: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ workspace, relPath, staged = false, untracked = false }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace);
+        const data = await getGitDiff(root, relPath, { staged, untracked });
+        return okResult(`Diff for ${data.relPath}`, data);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_git_action',
+    {
+      title: 'Git Action',
+      description:
+        'Execute a Source Control action (stage, unstage, discard, commit, pull, push, sync, fetch, publish, stash, checkout, create_branch) and return updated git status (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+        action: z.enum([
+          'stage',
+          'unstage',
+          'discard',
+          'commit',
+          'commit_push',
+          'commit_sync',
+          'commit_groups',
+          'pull',
+          'push',
+          'sync',
+          'fetch',
+          'publish',
+          'stash',
+          'stash_pop',
+          'undo_last_commit',
+          'checkout',
+          'create_branch',
+          'apply_patch',
+          'op',
+        ]),
+        patch: z.string().optional(),
+        patchTarget: z.enum(['index', 'index-reverse', 'worktree-reverse']).optional(),
+        op: z.string().optional(),
+        opArgs: z.record(z.string(), z.any()).optional(),
+        relPaths: z.array(z.string()).optional(),
+        items: z
+          .array(z.object({ relPath: z.string(), untracked: z.boolean().optional() }))
+          .optional(),
+        all: z.boolean().optional(),
+        message: z.string().optional(),
+        amend: z.boolean().optional(),
+        stageAll: z.boolean().optional(),
+        branch: z.string().optional(),
+        groups: z
+          .array(
+            z.object({
+              message: z.string(),
+              relPaths: z.array(z.string()),
+              hunks: z.array(z.object({ relPath: z.string(), ids: z.array(z.string()) })).optional(),
+            }),
+          )
+          .optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({
+      workspace,
+      action,
+      relPaths,
+      items,
+      all = false,
+      message = '',
+      amend = false,
+      stageAll = false,
+      branch = '',
+      groups = [],
+      patch = '',
+      patchTarget,
+      op = '',
+      opArgs = {},
+    }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace);
+        let res;
+        if (action === 'apply_patch') {
+          res = await gitApplyPatch(root, { patch, target: patchTarget });
+        } else if (action === 'op') {
+          res = await gitOperation(root, op, opArgs || {});
+        } else if (action === 'stage') {
+          res = await gitStage(root, { relPaths, all });
+        } else if (action === 'unstage') {
+          res = await gitUnstage(root, { relPaths, all });
+        } else if (action === 'discard') {
+          res = await gitDiscard(root, { items, all });
+        } else if (action === 'commit') {
+          res = await gitCommit(root, { message, amend, stageAll });
+        } else if (action === 'commit_push') {
+          const c = await gitCommit(root, { message, amend, stageAll });
+          const p = await gitSyncAction(root, 'push');
+          res = { ok: true, output: `${c.output} · ${p.output}` };
+        } else if (action === 'commit_sync') {
+          const c = await gitCommit(root, { message, amend, stageAll });
+          const s = await gitSyncAction(root, 'sync');
+          res = { ok: true, output: `${c.output} · ${s.output}` };
+        } else if (action === 'commit_groups') {
+          res = await gitCommitGroups(root, { groups });
+        } else if (action === 'checkout') {
+          res = await gitCheckoutBranch(root, { branch, create: false });
+        } else if (action === 'create_branch') {
+          res = await gitCheckoutBranch(root, { branch, create: true });
+        } else {
+          res = await gitSyncAction(root, action);
+        }
+
+        const git = await getGitStatus(root);
+        return okResult(res.output, {
+          workspace: root,
+          action,
+          ok: true,
+          output: res.output,
+          ...(res.committed ? { committed: res.committed } : {}),
+          git: toPublicGit(git),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_git_info',
+    {
+      title: 'Git Info',
+      description: 'Read Git branches, recent commit graph log, or commit diff (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+        kind: z.enum(['branches', 'log', 'show', 'log_page', 'commit_files', 'commit_details', 'file_sides', 'stashes', 'remote_url']),
+        limit: z.number().int().optional(),
+        skip: z.number().int().optional(),
+        search: z.string().optional(),
+        hash: z.string().optional(),
+        relPath: z.string().optional(),
+        oldRelPath: z.string().optional(),
+        mode: z.enum(['unstaged', 'staged', 'untracked', 'commit', 'base', 'revision']).optional(),
+        ref: z.string().optional(),
+        target: z.enum(['file', 'commit', 'branch', 'repo']).optional(),
+        line: z.number().int().optional(),
+        endLine: z.number().int().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ workspace, kind, limit = 20, hash, skip = 0, search = '', relPath = '', oldRelPath = '', mode, ref = '', target, line = 0, endLine = 0 }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace);
+        if (kind === 'log_page') {
+          const data = await gitLogPage(root, { skip, limit, search });
+          return okResult(`Loaded ${data.commits.length} commits`, data);
+        }
+        if (kind === 'commit_files') {
+          const data = await gitCommitFiles(root, hash || '');
+          return okResult(`${data.files.length} file(s) changed in ${data.shortHash}`, data);
+        }
+        if (kind === 'commit_details') {
+          const data = await gitCommitDetails(root, hash || '');
+          return okResult(data.message.split('\n')[0] || data.shortHash, data);
+        }
+        if (kind === 'file_sides') {
+          resolveInsideWorkspace(root, relPath, { allowMissing: true });
+          const data = await gitFileSides(root, { relPath, mode: mode || 'unstaged', hash, oldRelPath, ref });
+          data.language = detectLanguage(basename(data.relPath));
+          return okResult(`Sides for ${data.relPath}`, data);
+        }
+        if (kind === 'stashes') {
+          const data = await gitStashList(root);
+          return okResult(`${data.stashes.length} stash(es)`, data);
+        }
+        if (kind === 'remote_url') {
+          const data = await gitRemoteUrl(root, { kind: target || 'file', relPath, line, endLine, hash });
+          return okResult(data.url, data);
+        }
+        if (kind === 'branches') {
+          const data = await gitListBranches(root);
+          return okResult(`Listed ${data.local.length} local branches`, data);
+        }
+        if (kind === 'log') {
+          const data = await gitLog(root, { limit });
+          return okResult(`Loaded ${data.commits.length} recent commits`, data);
+        }
+        if (kind === 'show') {
+          const data = await gitShowCommit(root, hash || '');
+          return okResult(`Commit ${data.relPath}`, data);
+        }
+        throw new Error(`Unsupported git info kind: ${kind}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_git_generate_commit_msg',
+    {
+      title: 'Generate Commit Message',
+      description: 'Generate a single commit message or a feature-grouped split commit plan from staged or working tree git changes (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+        mode: z.enum(['single', 'split', 'pending', 'group']).optional(),
+        batchId: z.string().optional(),
+        prefix: z.string().max(80).optional(),
+        relPaths: z.array(z.string()).optional(),
+        hunks: z.array(z.object({ relPath: z.string(), ids: z.array(z.string()) })).optional(),
+        trailer: z.string().max(200).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ workspace, mode = 'single', batchId, prefix = '', relPaths = [], hunks = [], trailer = '' }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace);
+        const settings = stateStore.getSettings() || {};
+        const language = settings.commitLanguage || 'auto';
+        if (mode === 'pending') {
+          const pending = pendingAgentCommitMessages.get(root) || null;
+          if (pending) pendingAgentCommitMessages.delete(root);
+          return okResult(pending ? 'Agent commit message ready' : 'No agent message yet', { workspace: root, pending });
+        }
+        if (mode === 'group') {
+          const data = await generateGroupMessage(root, { relPaths, hunks, mcpServer: server, language, trailer });
+          return okResult(data.message, data);
+        }
+        if (mode === 'split') {
+          const data = await generateCommitPlan(root, {
+            mcpServer: server,
+            batchId,
+            batchTrailer: Boolean(settings.commitBatchTrailer),
+            language,
+          });
+          return okResult(`Planned ${data.groups.length} commit group(s)`, data);
+        }
+        const data = await generateCommitMessage(root, { mcpServer: server, language, prefix });
+        return okResult(data.message, data);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_set_workspace',
+    {
+      title: 'Switch Workspace',
+      description: 'Switch, add, or remove workspace folder(s) and return snapshot (UI internal helper).',
+      inputSchema: {
+        path: z.string().optional(),
+        paths: z.array(z.string()).optional(),
+        mode: z.enum(['replace', 'add', 'remove', 'clear']).optional(),
+        currentWorkspaces: z.array(z.string()).optional(),
+        conversationId: z.string().optional(),
+        pinned: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (
+      {
+        path: nextPath,
+        paths: nextPaths,
+        mode = 'replace',
+        currentWorkspaces = [],
+        conversationId,
+        pinned = true,
+      },
+      extra,
+    ) => {
+      try {
+        const convId = conversationId || getConversationMeta(extra).conversationId;
+        let targetList = [];
+
+        if (mode === 'clear') {
+          targetList = [];
+        } else if (nextPaths?.length) {
+          targetList = nextPaths.map((p) => resolveWorkspaceRoot(p));
+        } else if (nextPath) {
+          const resolved = resolveWorkspaceRoot(nextPath);
+          const currentResolved = normalizeRootList(currentWorkspaces);
+          if (mode === 'add') {
+            targetList = currentResolved.includes(resolved)
+              ? currentResolved
+              : [...currentResolved, resolved];
+          } else if (mode === 'remove') {
+            targetList = currentResolved.filter((p) => p !== resolved);
+          } else {
+            targetList = [resolved];
+          }
+        } else {
+          throw new Error('Workspace path is required.');
+        }
+
+        if (targetList.length > 0) {
+          stateStore.recordWorkspace(targetList, convId, { pinned });
+        }
+        const clientRoots = await getClientRoots(server);
+        const home = realpathSync(homedir());
+        const metaConfigured = normalizeRootList(extractWorkspacesFromMeta(extra?._meta));
+        const configuredRoots =
+          metaConfigured.length > 0
+            ? metaConfigured
+            : clientRoots.filter((r) => r.path !== home).map((r) => r.path);
+        const snapshot = await buildTrackedSnapshot(targetList, clientRoots, {
+          conversationId: convId,
+          terminalDefaultCwd: resolveTerminalDefaultCwd({
+            workspaces: targetList,
+            configuredRoots,
+            workspaceSource: pinned ? 'pinned' : 'explicit',
+          }),
+        });
+        return okResult(
+          snapshot.empty
+            ? 'Closed Sidekick workspace'
+            : `Switched Sidekick workspace to ${snapshot.roots.map((r) => r.name).join(', ')}`,
+          snapshot,
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // One live UI session per project folder: every Sidekick panel (one per conversation) saves its
+  // changes here and pulls the others', so switching conversations shows the same workbench.
+  server.registerTool(
+    'sidekick_ui_session',
+    {
+      title: 'Shared UI Session',
+      description: 'Save or pull the per-project Sidekick UI session shared by all conversations (UI internal helper).',
+      inputSchema: {
+        action: z.enum(['save', 'pull']),
+        workspace: z.string(),
+        instanceId: z.string().optional(),
+        knownRev: z.number().int().optional(),
+        session: z.any().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ action, workspace, instanceId = null, knownRev = 0, session } = {}) => {
+      try {
+        if (action === 'save') {
+          const res = stateStore.saveUiSession(workspace, session, { writer: instanceId });
+          return okResult(res.changed ? 'Session saved' : 'Session unchanged', res);
+        }
+        const cur = stateStore.getUiSessionState(workspace);
+        const newer = cur.rev > (Number(knownRev) || 0) && cur.writer !== instanceId;
+        return okResult(newer ? 'Session updated elsewhere' : 'Session current', {
+          rev: cur.rev,
+          writer: cur.writer,
+          session: newer ? cur.session : null,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_sync',
+    {
+      title: 'Sync Active Conversation Workspace',
+      description: 'Resolve and sync the workspace for the currently active conversation (UI internal helper).',
+      inputSchema: {
+        currentConversationId: z.string().optional(),
+        currentWorkspace: z.string().optional(),
+        currentWorkspaces: z.array(z.string()).optional(),
+        currentSignature: z.string().optional(),
+        uiSession: z.any().optional(),
+        saveOnly: z.boolean().optional(),
+        force: z.boolean().optional(),
+        allowFallback: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (
+      {
+        currentConversationId,
+        currentWorkspace,
+        currentWorkspaces,
+        currentSignature,
+        uiSession,
+        saveOnly = false,
+        force = false,
+        allowFallback = false,
+      } = {},
+      extra,
+    ) => {
+      try {
+        if (uiSession && currentWorkspace) {
+          stateStore.saveUiSession(currentWorkspace, uiSession);
+        }
+        if (saveOnly) {
+          return okResult('Session saved', { saved: true });
+        }
+        const prevList = currentWorkspaces?.length
+          ? currentWorkspaces
+          : currentWorkspace
+            ? [currentWorkspace]
+            : [];
+        const { conversationId: metaConvId } = getConversationMeta(extra);
+        // Global view (no conversation): stay empty until user picks a folder, and keep user's open folder(s)
+        if (!metaConvId && prevList.length === 0 && !allowFallback) {
+          return okResult('Workspace empty', {
+            unchanged: true,
+            empty: true,
+            workspace: '',
+            workspaces: [],
+            conversationId: null,
+            settings: stateStore.getSettings(),
+          });
+        }
+        const explicitForGlobal = !metaConvId && prevList.length > 0 ? prevList : undefined;
+        const { workspaces, workspace, clientRoots, conversationId, terminalDefaultCwd } =
+          await resolveDefaultWorkspaces(server, stateStore, explicitForGlobal, extra, {
+            persist: false,
+            allowEmptyGlobal: !allowFallback,
+          });
+        const sameRoots =
+          prevList.length === workspaces.length &&
+          prevList.every((p, idx) => p === workspaces[idx]);
+
+        if (
+          !force &&
+          sameRoots &&
+          (!conversationId || conversationId === currentConversationId)
+        ) {
+          if (!currentSignature || workspaces.length === 0) {
+            return okResult('Workspace unchanged', {
+              unchanged: true,
+              empty: workspaces.length === 0,
+              workspace,
+              workspaces,
+              terminalDefaultCwd,
+              conversationId,
+              settings: stateStore.getSettings(),
+            });
+          }
+          if (watchPool.isClean(workspaces, currentSignature)) {
+            return okResult('Workspace unchanged', {
+              unchanged: true,
+              workspace,
+              workspaces,
+              terminalDefaultCwd,
+              conversationId,
+              settings: stateStore.getSettings(),
+            });
+          }
+          const snapshot = await buildTrackedSnapshot(workspaces, clientRoots, {
+            conversationId,
+            terminalDefaultCwd,
+            gitOrFsChanged: true,
+          });
+          if (computeRootsSignature(snapshot.roots, snapshot.gitRepos) === currentSignature) {
+            return okResult('Workspace unchanged', {
+              unchanged: true,
+              workspace,
+              workspaces,
+              terminalDefaultCwd,
+              conversationId,
+              settings: stateStore.getSettings(),
+            });
+          }
+          return okResult(`Synced git/files for ${snapshot.roots.map((r) => r.name).join(', ')}`, snapshot);
+        }
+        if (workspaces.length > 0) {
+          stateStore.recordWorkspace(workspaces, conversationId, { pinned: false });
+        }
+        const snapshot = await buildTrackedSnapshot(workspaces, clientRoots, {
+          conversationId,
+          terminalDefaultCwd,
+        });
+        return okResult(
+          snapshot.empty
+            ? 'Synced empty Sidekick workspace'
+            : `Synced Sidekick to ${snapshot.roots.map((r) => r.name).join(', ')}`,
+          snapshot,
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_settings',
+    {
+      title: 'Sidekick Settings',
+      description: 'Read or persist Sidekick UI preferences in dataDir (UI internal helper).',
+      inputSchema: {
+        action: z.enum(['get', 'save']),
+        settings: z.record(z.string(), z.unknown()).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ action, settings } = {}) => {
+      try {
+        if (action === 'save') {
+          const clean = sanitizeSettings({ ...stateStore.getSettings(), ...(settings || {}) });
+          stateStore.saveSettings(clean);
+          return okResult('Saved Sidekick settings', { settings: clean });
+        }
+        return okResult('Loaded Sidekick settings', {
+          settings: stateStore.getSettings(),
+          instanceId: SERVER_INSTANCE_ID,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_reload_plugin',
+    {
+      title: 'Reload Sidekick Plugin',
+      description:
+        'Rebuild Sidekick UI bundle (if in source checkout), refresh workspace state, and optionally schedule an MCP server restart (UI internal helper).',
+      inputSchema: {
+        currentWorkspace: z.string().optional(),
+        currentWorkspaces: z.array(z.string()).optional(),
+        uiSession: z.any().optional(),
+        rebuild: z.boolean().optional(),
+        restartServer: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (
+      {
+        currentWorkspace,
+        currentWorkspaces,
+        uiSession,
+        rebuild = true,
+        restartServer = false,
+      } = {},
+      extra,
+    ) => {
+      try {
+        if (uiSession && currentWorkspace) {
+          stateStore.saveUiSession(currentWorkspace, uiSession);
+        }
+        const pluginRoot = resolve(__dirname, '..');
+        const buildRes = rebuild
+          ? await rebuildPluginUi(pluginRoot)
+          : { rebuilt: false, reason: 'Rebuild skipped' };
+        const restartSupported = canRefreshMcpServer();
+        const restartScheduled = Boolean(restartServer && restartSupported);
+        // When the process is about to be replaced, skip the (slow) snapshot: the UI reloads
+        // itself from the new server anyway. Answer first, restart a moment later.
+        let snapshot = null;
+        if (!restartScheduled) {
+          const explicit = currentWorkspaces?.length ? currentWorkspaces : currentWorkspace;
+          const { workspaces, clientRoots, conversationId, terminalDefaultCwd } =
+            await resolveDefaultWorkspaces(
+              server,
+              stateStore,
+              explicit,
+              extra,
+              { persist: false, allowEmptyGlobal: true },
+            );
+          snapshot = await buildTrackedSnapshot(workspaces, clientRoots, {
+            conversationId,
+            terminalDefaultCwd,
+          });
+        }
+        if (restartScheduled) {
+          const timer = setTimeout(() => {
+            refreshMcpServer({ serverName: 'sidekick_sidekick' }).catch(() => {});
+          }, 400);
+          timer.unref?.();
+        }
+        return okResult(
+          buildRes.rebuilt ? 'Sidekick UI rebuilt and plugin reloaded' : 'Sidekick plugin reloaded',
+          {
+            ...buildRes,
+            restartSupported,
+            restartScheduled,
+            instanceId: SERVER_INSTANCE_ID,
+            snapshot,
+          },
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_ui_bundle',
+    {
+      title: 'Sidekick UI Bundle',
+      description: 'Return the current Sidekick UI HTML bundle for in-place view reload (UI internal helper).',
+      inputSchema: {},
+      _meta: APP_ONLY_META,
+    },
+    async () => {
+      try {
+        const html = loadAppHtml();
+        return {
+          content: [{ type: 'text', text: `Sidekick UI bundle (${html.length} chars)` }],
+          structuredContent: { html, instanceId: SERVER_INSTANCE_ID },
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_git_clone',
+    {
+      title: 'Clone Git Repository',
+      description: 'Clone a Git repository URL into a chosen local parent directory (UI internal helper).',
+      inputSchema: {
+        url: z.string(),
+        parentDir: z.string(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ url, parentDir }) => {
+      try {
+        const res = await gitCloneRepository(url, parentDir);
+        return okResult(`Cloned ${res.repoName} into ${res.targetDir}`, res);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_browse_fs',
+    {
+      title: 'Browse Directories',
+      description:
+        'Browse local directories, open native OS folder picker, reveal a path in the OS file manager, or open with default app (UI internal helper).',
+      inputSchema: {
+        path: z.string().optional(),
+        action: z.enum(['list', 'reveal', 'open', 'pick_folder']).optional(),
+        prompt: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ path: startPath, action = 'list', prompt = 'Open Folder' }) => {
+      try {
+        if (action === 'pick_folder') {
+          const expanded = expandHome(startPath || '');
+          const defaultDir =
+            expanded && isUsableDir(resolve(expanded)) ? realpathSync(resolve(expanded)) : homedir();
+          const promptText = String(prompt || 'Open Folder').slice(0, 120);
+
+          if (process.platform === 'darwin') {
+            try {
+              const { stdout } = await execFileAsync(
+                '/usr/bin/osascript',
+                [
+                  '-e',
+                  'on run argv',
+                  '-e',
+                  'set defLoc to POSIX file (item 1 of argv)',
+                  '-e',
+                  'set promptText to item 2 of argv',
+                  '-e',
+                  'activate',
+                  '-e',
+                  'set chosen to choose folder with prompt promptText default location defLoc',
+                  '-e',
+                  'return POSIX path of chosen',
+                  '-e',
+                  'end run',
+                  defaultDir,
+                  promptText,
+                ],
+                { timeout: 120000 },
+              );
+              const picked = stdout.trim().replace(/\/+$/, '') || '/';
+              return okResult(`Selected ${picked}`, {
+                ok: true,
+                supported: true,
+                cancelled: false,
+                path: picked,
+              });
+            } catch (err) {
+              const msg = `${err?.stderr || ''} ${err?.message || ''}`;
+              if (msg.includes('-128') || /user canceled/i.test(msg)) {
+                return okResult('Folder selection cancelled', {
+                  ok: true,
+                  supported: true,
+                  cancelled: true,
+                  path: null,
+                });
+              }
+              throw err;
+            }
+          }
+
+          if (process.platform === 'win32') {
+            const ps = [
+              'Add-Type -AssemblyName System.Windows.Forms;',
+              '$d = New-Object System.Windows.Forms.FolderBrowserDialog;',
+              '$d.Description = $env:SK_PICK_PROMPT;',
+              '$d.SelectedPath = $env:SK_PICK_DEFAULT;',
+              'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }',
+            ].join(' ');
+            const { stdout } = await execFileAsync(
+              'powershell.exe',
+              ['-NoProfile', '-STA', '-Command', ps],
+              {
+                timeout: 120000,
+                env: { ...process.env, SK_PICK_PROMPT: promptText, SK_PICK_DEFAULT: defaultDir },
+              },
+            );
+            const picked = stdout.trim();
+            return okResult(picked ? `Selected ${picked}` : 'Folder selection cancelled', {
+              ok: true,
+              supported: true,
+              cancelled: !picked,
+              path: picked || null,
+            });
+          }
+
+          if (process.platform === 'linux') {
+            try {
+              const { stdout } = await execFileAsync(
+                'zenity',
+                ['--file-selection', '--directory', `--title=${promptText}`, `--filename=${defaultDir}/`],
+                { timeout: 120000 },
+              );
+              const picked = stdout.trim().replace(/\/+$/, '') || '/';
+              return okResult(`Selected ${picked}`, {
+                ok: true,
+                supported: true,
+                cancelled: false,
+                path: picked,
+              });
+            } catch (err) {
+              if (err?.code === 1) {
+                return okResult('Folder selection cancelled', {
+                  ok: true,
+                  supported: true,
+                  cancelled: true,
+                  path: null,
+                });
+              }
+              return okResult('Native folder picker unavailable', {
+                ok: false,
+                supported: false,
+                cancelled: false,
+                path: null,
+                ...(err?.code === 'ENOENT'
+                  ? { reason: 'Install zenity for native Linux folder dialogs (using built-in picker).' }
+                  : {}),
+              });
+            }
+          }
+
+          return okResult('Native folder picker unavailable', {
+            ok: false,
+            supported: false,
+            cancelled: false,
+            path: null,
+          });
+        }
+
+        if (action === 'reveal' || action === 'open') {
+          const expanded = expandHome(startPath || '');
+          if (!expanded) throw new Error('Target path is required.');
+          const target = resolve(expanded);
+          if (!existsSync(target)) throw new Error(`Path does not exist: ${target}`);
+          if (process.platform === 'darwin') {
+            const openArgs = action === 'reveal' ? ['-R', target] : [target];
+            await execFileAsync('/usr/bin/open', openArgs, { timeout: 5000 });
+          } else if (process.platform === 'linux') {
+            const linuxTarget =
+              action === 'reveal' && !statSync(target).isDirectory() ? dirname(target) : target;
+            try {
+              await execFileAsync('xdg-open', [linuxTarget], { timeout: 5000 });
+            } catch (err) {
+              throw friendlyCliError(err, 'xdg-open', 'Install xdg-utils to open or reveal files on Linux.');
+            }
+          } else if (process.platform === 'win32') {
+            if (action === 'reveal') {
+              // explorer.exe often exits with code 1 even when opening succeeds
+              await execFileAsync('explorer.exe', [`/select,${target}`], { timeout: 5000 }).catch(
+                (e) => {
+                  if (e?.code !== 1) throw e;
+                },
+              );
+            } else {
+              await execFileAsync('cmd.exe', ['/c', 'start', '', target], { timeout: 5000 });
+            }
+          } else {
+            throw new Error(`System ${action} is not supported on ${process.platform}.`);
+          }
+          return okResult(
+            action === 'reveal' ? `Revealed ${target}` : `Opened ${target}`,
+            { ok: true, action, path: target },
+          );
+        }
+        const data = browseDirectories(startPath);
+        return okResult(`Browsing ${data.current} (${data.dirs.length} folders)`, data);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_quick_files',
+    {
+      title: 'Quick Open File List',
+      description: 'List project files for Cmd+P quick open (UI internal helper).',
+      inputSchema: {
+        workspace: z.string(),
+        workspaces: z.array(z.string()).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ workspace, workspaces }) => {
+      try {
+        const rootList = (workspaces?.length ? workspaces : [workspace]).map((w) =>
+          resolveWorkspaceRoot(w),
+        );
+        if (rootList.length === 1) {
+          const { files, truncated } = listAllFiles(rootList[0]);
+          return okResult(`Indexed ${files.length} files`, {
+            workspace: rootList[0],
+            files,
+            truncated,
+          });
+        }
+        const allFiles = [];
+        let truncated = false;
+        const perRootMax = Math.max(300, Math.floor(1500 / rootList.length));
+        for (const root of rootList) {
+          const rName = basename(root) || root;
+          const res = listAllFiles(root, { maxFiles: perRootMax });
+          if (res.truncated) truncated = true;
+          for (const f of res.files) {
+            allFiles.push({
+              ...f,
+              workspace: root,
+              workspaceName: rName,
+              dir: f.dir ? `${rName}/${f.dir}` : rName,
+            });
+          }
+        }
+        return okResult(`Indexed ${allFiles.length} files across ${rootList.length} folders`, {
+          workspace: rootList[0],
+          files: allFiles,
+          truncated,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_ssh_hosts',
+    {
+      title: 'SSH Hosts & Snippets Manager',
+      description: 'List, save, delete, import SSH hosts and manage terminal command snippets (UI internal helper).',
+      inputSchema: {
+        action: z.enum([
+          'list',
+          'save',
+          'delete',
+          'import',
+          'parse_quick',
+          'snippet_list',
+          'snippet_save',
+          'snippet_delete',
+          'known_list',
+          'known_remove',
+          'key_list',
+          'key_generate',
+          'key_import',
+          'export',
+        ]),
+        id: z.string().optional(),
+        label: z.string().optional(),
+        ...hostOptionFields,
+        lineNo: z.number().int().optional(),
+        line: z.string().optional(),
+        keyName: z.string().optional(),
+        keyType: z.enum(['ed25519', 'rsa']).optional(),
+        comment: z.string().optional(),
+        passphrase: z.string().optional(),
+        privateKeyText: z.string().optional(),
+        hostname: z.string().optional(),
+        port: z.number().int().optional(),
+        username: z.string().optional(),
+        identityFile: z.string().optional(),
+        group: z.string().optional(),
+        password: z.string().optional(),
+        clearPassword: z.boolean().optional(),
+        format: z.enum(['ssh_config', 'json', 'csv', 'putty', 'mobaxterm']).optional(),
+        saveToDownloads: z.boolean().optional(),
+        rawText: z.string().optional(),
+        quickInput: z.string().optional(),
+        title: z.string().optional(),
+        command: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        if (args.action === 'list') {
+          const data = hostStore.listAll();
+          const snippets = snippetStore.list();
+          return okResult(`Loaded ${data.hosts.length} SSH host(s) and ${snippets.length} snippet(s)`, {
+            ...data,
+            snippets,
+          });
+        }
+        if (args.action === 'save') {
+          const before = args.id ? hostStore.findById(args.id) : null;
+          const saved = hostStore.saveHost(args);
+          // Restart nothing silently: stop tunnels whose rule was edited or removed
+          const oldRules = before?.portForwards || [];
+          oldRules.forEach((rule, idx) => {
+            if (JSON.stringify(rule) !== JSON.stringify(saved.portForwards?.[idx])) portForwards.stop(saved.id, idx);
+          });
+          const data = hostStore.listAll();
+          return okResult(`Saved host ${saved.label}`, { saved, ...data });
+        }
+        if (args.action === 'delete') {
+          if (!args.id) throw new Error('Host id is required.');
+          portForwards.pruneForHost(args.id, 0);
+          const res = hostStore.deleteHost(args.id);
+          const data = hostStore.listAll();
+          return okResult(`Deleted host ${args.id}`, { ...res, ...data });
+        }
+        if (args.action === 'import') {
+          if (!args.format) throw new Error('Import format is required.');
+          const res = hostStore.importMany(args.format, args.rawText || '');
+          const data = hostStore.listAll();
+          return okResult(`Imported ${res.imported} host(s)`, { ...res, ...data });
+        }
+        if (args.action === 'parse_quick') {
+          const parsed = parseQuickConnect(args.quickInput || '', hostStore.listAll().hosts);
+          return okResult(`Parsed ${parsed.label}`, { host: parsed });
+        }
+        if (args.action === 'export') {
+          const format = ['ssh_config', 'json', 'csv'].includes(args.format) ? args.format : 'json';
+          const saved = hostStore.loadSaved();
+          const text = exportHosts(saved, format);
+          let savedPath = null;
+          if (args.saveToDownloads) {
+            const dir = join(homedir(), 'Downloads');
+            const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
+            const ext = format === 'ssh_config' ? 'conf' : format;
+            savedPath = join(dir, `sidekick-hosts-${stamp}.${ext}`);
+            // wx: never overwrite; 0600: the file lists hostnames and usernames
+            writeFileSync(savedPath, text, { flag: 'wx', mode: 0o600 });
+          }
+          return okResult(savedPath ? `Saved ${savedPath}` : `Exported ${saved.length} host(s)`, {
+            format,
+            text,
+            count: saved.length,
+            savedPath,
+          });
+        }
+        if (args.action === 'known_list') {
+          const entries = listKnownHosts();
+          return okResult(`Loaded ${entries.length} known host key(s)`, { file: defaultKnownHostsFile(), entries });
+        }
+        if (args.action === 'known_remove') {
+          const res = removeKnownHostLine({ lineNo: args.lineNo, line: args.line });
+          return okResult('Removed known host key', res);
+        }
+        if (args.action === 'key_list') {
+          const keys = listLocalSshKeys();
+          return okResult(`Found ${keys.length} key(s) in ~/.ssh`, { keys });
+        }
+        if (args.action === 'key_generate') {
+          const res = await generateSshKey({
+            name: args.keyName,
+            type: args.keyType || 'ed25519',
+            comment: args.comment || '',
+          });
+          return okResult(`Generated ${res.path}`, res);
+        }
+        if (args.action === 'key_import') {
+          const res = await importSshKey({ name: args.keyName, privateKeyText: args.privateKeyText || '' });
+          return okResult(`Imported ${res.path}`, res);
+        }
+        if (args.action === 'snippet_list') {
+          const snippets = snippetStore.list();
+          return okResult(`Loaded ${snippets.length} snippet(s)`, { snippets });
+        }
+        if (args.action === 'snippet_save') {
+          const saved = snippetStore.save(args);
+          const snippets = snippetStore.list();
+          return okResult(`Saved snippet ${saved.title}`, { saved, snippets });
+        }
+        if (args.action === 'snippet_delete') {
+          if (!args.id) throw new Error('Snippet id is required.');
+          const res = snippetStore.delete(args.id);
+          const snippets = snippetStore.list();
+          return okResult(`Deleted snippet ${args.id}`, { ...res, snippets });
+        }
+        throw new Error(`Unsupported ssh_hosts action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_term_open',
+    {
+      title: 'Open Terminal Session',
+      description: 'Open a local shell or SSH terminal session backed by node-pty and local WebSocket (UI internal helper).',
+      inputSchema: {
+        kind: z.enum(['local', 'ssh']).optional(),
+        sessionId: z.string().optional(),
+        cwd: z.string().optional(),
+        projectRoot: z.string().optional(),
+        projectRoots: z.array(z.string()).optional(),
+        forceNew: z.boolean().optional(),
+        cols: z.number().int().optional(),
+        rows: z.number().int().optional(),
+        hostId: z.string().optional(),
+        quickInput: z.string().optional(),
+        host: sshHostInputSchema.optional(),
+        title: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({
+      kind = 'local',
+      sessionId,
+      cwd,
+      projectRoot,
+      projectRoots,
+      forceNew = false,
+      cols = 100,
+      rows = 24,
+      hostId,
+      quickInput,
+      host,
+      title,
+    }) => {
+      try {
+        let resolvedHost = host || null;
+        if (kind === 'ssh' && !resolvedHost) {
+          if (hostId) {
+            resolvedHost = hostStore.findById(hostId);
+            if (!resolvedHost) throw new Error('SSH host not found.');
+          } else if (quickInput) {
+            resolvedHost = parseQuickConnect(quickInput, hostStore.listAll().hosts);
+          }
+        }
+        const data = await termManager.openSession({
+          kind,
+          sessionId,
+          cwd,
+          projectRoot,
+          projectRoots,
+          forceNew,
+          cols,
+          rows,
+          host: resolvedHost,
+          title,
+        });
+        if (resolvedHost && resolvedHost.id) hostStore.markUsed(resolvedHost.id);
+        return okResult(`Opened terminal ${data.title}`, data);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_term_io',
+    {
+      title: 'Terminal Session IO',
+      description: 'List, poll, write, resize, or close terminal sessions (UI internal helper + IPC fallback).',
+      inputSchema: {
+        action: z.enum(['list', 'poll', 'write', 'resize', 'close', 'inject_host_password']),
+        sessionId: z.string().optional(),
+        hostId: z.string().optional(),
+        cursor: z.number().int().optional(),
+        data: z.string().optional(),
+        cols: z.number().int().optional(),
+        rows: z.number().int().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ action, sessionId, hostId, cursor = 0, data = '', cols, rows }) => {
+      try {
+        if (action === 'list') {
+          const sessions = termManager.listSessions();
+          return okResult(`Active terminals: ${sessions.length}`, { sessions });
+        }
+        if (!sessionId) throw new Error('sessionId is required.');
+        if (action === 'poll') {
+          const res = termManager.pollSession(sessionId, cursor);
+          return okResult('Polled terminal', res);
+        }
+        if (action === 'write') {
+          const res = termManager.writeSession(sessionId, data);
+          return okResult('Wrote terminal input', res);
+        }
+        if (action === 'inject_host_password') {
+          const session = termManager.sessions.get(sessionId);
+          const resolvedHostId = hostId || session?.hostId || '';
+          if (!resolvedHostId) throw new Error('No saved host ID associated with this SSH session.');
+          const pw = getHostPassword(resolvedHostId);
+          if (!pw) throw new Error('No saved password found for this host.');
+          const res = termManager.injectPassword(sessionId, pw);
+          return okResult('Injected saved password into SSH session', res);
+        }
+        if (action === 'resize') {
+          const res = termManager.resizeSession(sessionId, cols, rows);
+          return okResult('Resized terminal', res);
+        }
+        if (action === 'close') {
+          const res = termManager.closeSession(sessionId);
+          return okResult('Closed terminal', res);
+        }
+        throw new Error(`Unsupported terminal action: ${action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_port_forward',
+    {
+      title: 'SSH Port Forwarding',
+      description: 'Start, stop and list SSH port forwarding tunnels saved on hosts (UI internal helper).',
+      inputSchema: {
+        action: z.enum(['list', 'start', 'stop', 'log_dir']),
+        hostId: z.string().optional(),
+        index: z.number().int().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        if (args.action === 'list') {
+          const tunnels = portForwards.list();
+          return okResult(`${tunnels.length} tunnel(s)`, { tunnels });
+        }
+        if (args.action === 'log_dir') {
+          return okResult('Session log folder', { dir: termManager.sessionLogDir });
+        }
+        if (!args.hostId || !Number.isInteger(args.index)) throw new Error('Host and rule are required.');
+        if (args.action === 'start') {
+          const host = hostStore.findById(args.hostId);
+          if (!host) throw new Error('SSH host not found.');
+          const tunnel = await portForwards.start(host, args.index);
+          if (tunnel.status === 'active') hostStore.markUsed(host.id);
+          return okResult(tunnel.status === 'failed' ? `Tunnel failed: ${tunnel.error}` : `Tunnel ${tunnel.description}`, {
+            tunnel,
+            tunnels: portForwards.list(),
+          });
+        }
+        if (args.action === 'stop') {
+          const res = portForwards.stop(args.hostId, args.index);
+          return okResult('Tunnel stopped', { ...res, tunnels: portForwards.list() });
+        }
+        throw new Error(`Unsupported port_forward action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_sftp',
+    {
+      title: 'SFTP Dual-Pane Operations',
+      description: 'Connect, browse local/remote folders, transfer files, and manage remote/local items via SFTP (UI internal helper).',
+      inputSchema: {
+        action: z.enum([
+          'connect',
+          'disconnect',
+          'list_local',
+          'list_remote',
+          'transfer',
+          'upload_chunk',
+          'mkdir',
+          'rename',
+          'delete',
+          'progress',
+          'cancel',
+          'chmod',
+          'read_file',
+          'write_file',
+        ]),
+        connId: z.string().optional(),
+        hostId: z.string().optional(),
+        host: sshHostInputSchema.optional(),
+        mode: z.string().optional(),
+        content: z.string().optional(),
+        expectedMtime: z.number().optional(),
+        force: z.boolean().optional(),
+        password: z.string().optional(),
+        passphrase: z.string().optional(),
+        path: z.string().optional(),
+        side: z.enum(['local', 'remote']).optional(),
+        direction: z.enum(['upload', 'download']).optional(),
+        localPath: z.string().optional(),
+        remotePath: z.string().optional(),
+        oldPath: z.string().optional(),
+        newPath: z.string().optional(),
+        isDir: z.boolean().optional(),
+        transferId: z.string().optional(),
+        base64: z.string().optional(),
+        append: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        if (args.action === 'connect') {
+          const hostObj = args.host || (args.hostId ? hostStore.findById(args.hostId) : null);
+          if (!hostObj) throw new Error('Host is required to connect SFTP.');
+          const res = await sftpManager.connect(hostObj, {
+            password: args.password || '',
+            passphrase: args.passphrase || '',
+            resolveJumpHost: (spec) => {
+              const name = String(spec || '').replace(/^[^@]*@/, '');
+              const all = hostStore.listAll().hosts;
+              return (
+                all.find((h) => h.sshAlias === name) ||
+                all.find((h) => h.label === name) ||
+                all.find((h) => h.hostname === name) ||
+                null
+              );
+            },
+          });
+          if (hostObj.id) hostStore.markUsed(hostObj.id);
+          return okResult(`Connected SFTP ${res.hostLabel}`, res);
+        }
+        if (args.action === 'disconnect') {
+          const res = await sftpManager.disconnect(args.connId || '');
+          return okResult('Disconnected SFTP', res);
+        }
+        if (args.action === 'list_local') {
+          const res = sftpManager.listLocal(args.path);
+          return okResult(`Listed local ${res.path}`, res);
+        }
+        if (args.action === 'list_remote') {
+          const res = await sftpManager.listRemote(args.connId || '', args.path || '/');
+          return okResult(`Listed remote ${res.path}`, res);
+        }
+        if (args.action === 'transfer') {
+          const res = sftpManager.startTransfer({
+            connId: args.connId || '',
+            direction: args.direction,
+            localPath: args.localPath || '',
+            remotePath: args.remotePath || '',
+            isDir: Boolean(args.isDir),
+          });
+          return okResult(`Started ${res.direction} for ${res.name}`, res);
+        }
+        if (args.action === 'progress') {
+          const res = sftpManager.getTransferProgress(args.transferId);
+          return okResult('Transfer status', res);
+        }
+        if (args.action === 'cancel') {
+          const res = sftpManager.cancelTransfer(args.transferId || '');
+          return okResult('Transfer cancelled', res);
+        }
+        if (args.action === 'chmod') {
+          const res = await sftpManager.chmod({
+            side: args.side || 'remote',
+            connId: args.connId || '',
+            targetPath: args.path || '',
+            mode: args.mode,
+          });
+          return okResult(`Changed permissions of ${res.path}`, res);
+        }
+        if (args.action === 'read_file') {
+          const res = await sftpManager.readRemoteFile({ connId: args.connId || '', remotePath: args.remotePath || args.path });
+          const name = basename(res.path);
+          return okResult(`Opened ${res.path}`, {
+            ...res,
+            name,
+            mtimeMs: res.mtime,
+            binary: false,
+            truncated: false,
+            readOnly: false,
+            lineCount: res.content.split(/\r?\n/).length,
+            language: detectLanguage(name),
+          });
+        }
+        if (args.action === 'write_file') {
+          try {
+            const res = await sftpManager.writeRemoteFile({
+              connId: args.connId || '',
+              remotePath: args.remotePath || args.path,
+              content: args.content ?? '',
+              expectedMtime: args.expectedMtime,
+              force: Boolean(args.force),
+            });
+            return okResult(`Saved ${res.path}`, res);
+          } catch (err) {
+            if (err.code === 'REMOTE_CHANGED') return okResult(err.message, { ok: false, conflict: true, message: err.message });
+            throw err;
+          }
+        }
+        if (args.action === 'upload_chunk') {
+          const res = await sftpManager.uploadChunk({
+            connId: args.connId || '',
+            remotePath: args.remotePath || '',
+            base64: args.base64 || '',
+            append: Boolean(args.append),
+          });
+          return okResult(`Uploaded chunk (${res.bytes} bytes)`, res);
+        }
+        if (args.action === 'mkdir') {
+          const res = await sftpManager.mkdir({
+            side: args.side || 'remote',
+            connId: args.connId || '',
+            targetPath: args.path || '',
+          });
+          return okResult(`Created directory ${res.path}`, res);
+        }
+        if (args.action === 'rename') {
+          const res = await sftpManager.rename({
+            side: args.side || 'remote',
+            connId: args.connId || '',
+            oldPath: args.oldPath || '',
+            newPath: args.newPath || '',
+          });
+          return okResult(`Renamed to ${res.path}`, res);
+        }
+        if (args.action === 'delete') {
+          const res = await sftpManager.remove({
+            side: args.side || 'remote',
+            connId: args.connId || '',
+            targetPath: args.path || '',
+            isDir: Boolean(args.isDir),
+          });
+          return okResult(`Deleted ${res.removed}`, res);
+        }
+        throw new Error(`Unsupported SFTP action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_vpn',
+    {
+      title: 'VPN Manager',
+      description:
+        'Manage VPN profiles (WireGuard .conf, OpenVPN .ovpn, and macOS System VPNs like IKEv2/L2TP/IPSec), import/edit config files, toggle macOS Menu Bar VPN icon, and activate/deactivate tunnels (UI internal helper).',
+      inputSchema: {
+        action: z.enum([
+          'status',
+          'list_system',
+          'import_system',
+          'new_draft',
+          'save',
+          'get_conf',
+          'delete',
+          'import_files',
+          'toggle',
+          'start',
+          'stop',
+          'menubar_toggle',
+          'open_settings',
+          'remove_root_helper',
+        ]),
+        id: z.string().optional(),
+        name: z.string().optional(),
+        protocol: z.enum(['wireguard', 'openvpn']).optional(),
+        confText: z.string().optional(),
+        username: z.string().optional(),
+        password: z.string().optional(),
+        clearAuth: z.boolean().optional(),
+        overwrite: z.boolean().optional(),
+        visible: z.boolean().optional(),
+        ensureMenuBar: z.boolean().optional(),
+        files: z
+          .array(
+            z.object({
+              name: z.string(),
+              content: z.string().optional(),
+              base64: z.string().optional(),
+              isZip: z.boolean().optional(),
+              protocol: z.enum(['wireguard', 'openvpn']).optional(),
+            }),
+          )
+          .optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        if (args.action === 'status') {
+          const data = await tunnelStore.getSnapshot({
+            ensureMenuBar: Boolean(args.ensureMenuBar),
+          });
+          const summary = data.primary
+            ? `${data.primary.name}: ${data.primary.status}`
+            : `VPN: ${data.tunnels.length} profile(s)`;
+          return okResult(summary, data);
+        }
+        if (args.action === 'list_system') {
+          const services = await listSystemScutilServices();
+          return okResult(`Found ${services.length} macOS VPN profile(s)`, { services });
+        }
+        if (args.action === 'import_system') {
+          if (!args.name) throw new Error('System VPN service name is required.');
+          const imported = await tunnelStore.importFromSystem(args.name);
+          const snap = await tunnelStore.getSnapshot({ ensureMenuBar: true });
+          return okResult(`Imported ${imported.name} from macOS`, { saved: imported, ...snap });
+        }
+        if (args.action === 'new_draft') {
+          const draft = tunnelStore.newEmptyDraft(args.protocol || 'wireguard');
+          return okResult(`Generated empty ${draft.protocol} VPN draft`, draft);
+        }
+        if (args.action === 'save') {
+          const saved = tunnelStore.saveTunnel({
+            id: args.id || null,
+            name: args.name || '',
+            protocol: args.protocol || null,
+            confText: args.confText || '',
+            username: args.username,
+            password: args.password || '',
+            clearAuth: Boolean(args.clearAuth),
+          });
+          const snap = await tunnelStore.getSnapshot({ ensureMenuBar: true });
+          return okResult(`Saved VPN profile ${saved.name}`, { saved, ...snap });
+        }
+        if (args.action === 'get_conf') {
+          if (!args.id) throw new Error('Tunnel id is required.');
+          const data = tunnelStore.getTunnelConf(args.id);
+          return okResult(`Loaded configuration for ${data.name}`, data);
+        }
+        if (args.action === 'delete') {
+          if (!args.id) throw new Error('Tunnel id is required.');
+          const before = await tunnelStore.getSnapshot();
+          const active = before.tunnels.find(
+            (t) => t.id === args.id && (t.state === 'connected' || t.state === 'connecting'),
+          );
+          if (active) {
+            try {
+              await tunnelStore.controlTunnel({ id: args.id, mode: 'stop', synchronous: true });
+            } catch {
+              // Fall through to best-effort stop in deleteTunnel
+            }
+          }
+          const res = tunnelStore.deleteTunnel(args.id);
+          const snap = await tunnelStore.getSnapshot({ ensureMenuBar: true });
+          return okResult(`Deleted tunnel ${args.id}`, { ...res, ...snap });
+        }
+        if (args.action === 'import_files') {
+          const res = tunnelStore.importFiles(args.files || [], {
+            overwrite: Boolean(args.overwrite),
+          });
+          const snap = await tunnelStore.getSnapshot({ ensureMenuBar: true });
+          return okResult(`Imported ${res.imported} tunnel(s)`, { ...res, ...snap });
+        }
+        if (args.action === 'menubar_toggle') {
+          const menuBar = await setMenuBarVpnVisible(Boolean(args.visible), tunnelStore.dataDir);
+          const snap = await tunnelStore.getSnapshot();
+          return okResult(
+            menuBar.visible ? 'macOS Menu Bar VPN icon shown' : 'macOS Menu Bar VPN icon hidden',
+            { ...snap, menuBar },
+          );
+        }
+        if (args.action === 'remove_root_helper') {
+          const res = await removeWgRootHelper();
+          const data = await tunnelStore.getSnapshot();
+          return okResult(
+            res.removed ? 'Removed the Sidekick WireGuard root helper and sudoers rule' : 'Root helper was not installed',
+            { ...data, removedRootHelper: res.removed },
+          );
+        }
+        if (args.action === 'open_settings') {
+          const res = await openMacOsControlCenterSettings();
+          return okResult('Opened macOS Control Center settings', res);
+        }
+        if (args.action === 'toggle' || args.action === 'start' || args.action === 'stop') {
+          const data = await tunnelStore.controlTunnel({
+            id: args.id || '',
+            mode: args.action,
+          });
+          return okResult(
+            `${data.action === 'start' ? 'Activating' : 'Deactivating'} ${data.targetName}`,
+            data,
+          );
+        }
+        throw new Error(`Unsupported VPN action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  const kvPairSchema = z.object({
+    key: z.string(),
+    value: z.string(),
+    enabled: z.boolean().optional(),
+  });
+  const apiRequestSchema = z.object({
+    name: z.string().optional(),
+    method: z.string().optional(),
+    url: z.string().optional(),
+    params: z.array(kvPairSchema).optional(),
+    headers: z.array(kvPairSchema).optional(),
+    auth: z
+      .object({
+        type: z.enum(['none', 'bearer', 'basic']).optional(),
+        token: z.string().optional(),
+        username: z.string().optional(),
+        password: z.string().optional(),
+      })
+      .optional(),
+    body: z
+      .object({
+        mode: z.enum(['none', 'json', 'form', 'text']).optional(),
+        raw: z.string().optional(),
+        form: z.array(kvPairSchema).optional(),
+      })
+      .optional(),
+    relPath: z.string().nullable().optional(),
+    seq: z.number().int().optional(),
+  });
+
+  server.registerTool(
+    'sidekick_api',
+    {
+      title: 'API Client (Postman UI + Bruno .bru Storage)',
+      description: 'List/save/delete project .bru API requests, import Postman v2.1 / Bruno / cURL, parse/export cURL, and execute HTTP requests via Node fetch (UI internal helper).',
+      inputSchema: {
+        action: z.enum([
+          'list',
+          'save',
+          'delete',
+          'import',
+          'send',
+          'parse_curl',
+          'to_curl',
+          'ws_connect',
+          'ws_send',
+          'ws_disconnect',
+          'ws_poll',
+        ]),
+        workspace: z.string().optional(),
+        envId: z.string().optional(),
+        request: apiRequestSchema.optional(),
+        folder: z.string().optional(),
+        targetRelPath: z.string().optional(),
+        relPath: z.string().optional(),
+        format: z.enum(['postman', 'bru', 'curl']).optional(),
+        rawText: z.string().optional(),
+        fileName: z.string().optional(),
+        timeoutMs: z.number().int().optional(),
+        sessionId: z.string().optional(),
+        payload: z.string().optional(),
+        since: z.number().int().optional(),
+        rejectUnauthorized: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        if (args.action === 'list') {
+          if (!args.workspace) throw new Error('Workspace path is required.');
+          const data = listWorkspaceCollections(args.workspace);
+          return okResult(`Loaded ${data.requests.length} API request(s)`, data);
+        }
+        if (args.action === 'save') {
+          if (!args.workspace) throw new Error('Workspace path is required.');
+          const saved = saveRequestToWorkspace(args.workspace, args.request || {}, {
+            folder: args.folder || '',
+            targetRelPath: args.targetRelPath || '',
+          });
+          const col = listWorkspaceCollections(args.workspace);
+          return okResult(`Saved ${saved.relPath}`, { ...saved, ...col });
+        }
+        if (args.action === 'delete') {
+          if (!args.workspace || !args.relPath) throw new Error('workspace and relPath are required.');
+          const res = deleteRequestFromWorkspace(args.workspace, args.relPath);
+          const col = listWorkspaceCollections(args.workspace);
+          return okResult(`Deleted ${args.relPath}`, { ...res, ...col });
+        }
+        if (args.action === 'import') {
+          if (!args.workspace || !args.format) throw new Error('workspace and format are required.');
+          const res = importIntoWorkspace(args.workspace, {
+            format: args.format,
+            rawText: args.rawText || '',
+            fileName: args.fileName || '',
+          });
+          const col = listWorkspaceCollections(args.workspace);
+          return okResult(`Imported ${res.imported} item(s)`, { ...res, ...col });
+        }
+        if (args.action === 'parse_curl') {
+          const request = parseCurl(args.rawText || '');
+          return okResult(`Parsed ${request.method} ${request.url}`, { request });
+        }
+        if (args.action === 'to_curl') {
+          const curl = toCurl(args.request || {});
+          return okResult('Generated cURL command', { curl });
+        }
+        if (args.action === 'send') {
+          const res = await executeApiRequest(args.request || {}, {
+            workspace: args.workspace || '',
+            envId: args.envId || '',
+            timeoutMs: args.timeoutMs,
+          });
+          return okResult(`${res.status} ${res.statusText} (${res.durationMs} ms)`, res);
+        }
+        if (args.action === 'ws_connect') {
+          const res = await wsApiManager.connect(args.request || {}, {
+            workspace: args.workspace || '',
+            envId: args.envId || '',
+            rejectUnauthorized: args.rejectUnauthorized,
+          });
+          let wsUrl = null;
+          try {
+            const info = await termManager.ensureWsServer();
+            if (info?.origin && info?.token) {
+              wsUrl = `${info.origin}/ws-api?sessionId=${encodeURIComponent(res.sessionId)}&token=${encodeURIComponent(info.token)}&since=${res.cursor}`;
+            }
+          } catch {
+            // Fall back to ws_poll if local WS bridge cannot bind
+          }
+          return okResult(`Connecting to ${res.url}`, { ...res, wsUrl });
+        }
+        if (args.action === 'ws_send') {
+          if (!args.sessionId) throw new Error('sessionId is required.');
+          const res = wsApiManager.send(args.sessionId, args.payload ?? '');
+          return okResult('Sent WebSocket message', res);
+        }
+        if (args.action === 'ws_disconnect') {
+          if (!args.sessionId) throw new Error('sessionId is required.');
+          const res = wsApiManager.disconnect(args.sessionId);
+          return okResult('Disconnected WebSocket', res);
+        }
+        if (args.action === 'ws_poll') {
+          if (!args.sessionId) throw new Error('sessionId is required.');
+          const res = wsApiManager.poll(args.sessionId, args.since || 0);
+          return okResult(`Polled ${res.events.length} event(s)`, res);
+        }
+        throw new Error(`Unsupported API client action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_db',
+    {
+      title: 'Database Monitor',
+      description:
+        'Auto-detect .env / SQLite databases, manage saved connections, list tables & schemas, preview/filter rows, edit table data (insert/update/delete by primary key), and run SQL queries (UI internal helper).',
+      inputSchema: {
+        action: z.enum([
+          'list_connections',
+          'save_connection',
+          'delete_connection',
+          'import_connections',
+          'test_connection',
+          'list_tables',
+          'table_schema',
+          'preview_table',
+          'run_query',
+          'update_cell',
+          'update_row',
+          'insert_row',
+          'delete_rows',
+          'disconnect',
+        ]),
+        workspaces: z.array(z.string()).optional(),
+        connId: z.string().optional(),
+        id: z.string().optional(),
+        label: z.string().optional(),
+        driver: z.enum(['postgres', 'sqlite', 'mysql', 'redis']).optional(),
+        uri: z.string().optional(),
+        host: z.string().optional(),
+        port: z.number().int().optional(),
+        database: z.string().optional(),
+        username: z.string().optional(),
+        password: z.string().optional(),
+        clearPassword: z.boolean().optional(),
+        ssl: z.boolean().optional(),
+        sslRejectUnauthorized: z.boolean().optional(),
+        filePath: z.string().optional(),
+        format: z.enum(['uri', 'pgadmin', 'dbeaver']).optional(),
+        rawText: z.string().optional(),
+        schema: z.string().optional(),
+        table: z.string().optional(),
+        limit: z.number().int().optional(),
+        offset: z.number().int().optional(),
+        orderBy: z.string().optional(),
+        orderDir: z.enum(['ASC', 'DESC']).optional(),
+        sql: z.string().optional(),
+        column: z.string().optional(),
+        value: z.any().optional(),
+        isNull: z.boolean().optional(),
+        pkFilter: z.record(z.string(), z.any()).optional(),
+        pkFilters: z.array(z.record(z.string(), z.any())).max(500).optional(),
+        values: z.record(z.string(), z.any()).optional(),
+        filters: z
+          .array(
+            z.object({
+              column: z.string(),
+              op: z.string(),
+              value: z.any().optional(),
+            }),
+          )
+          .max(20)
+          .optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const ws = args.workspaces || [];
+        if (args.action === 'list_connections') {
+          const data = dbManager.listConnections(ws);
+          return okResult(`Found ${data.connections.length} database connection(s)`, data);
+        }
+        if (args.action === 'save_connection') {
+          const saved = dbStore.saveConnection(args);
+          await dbManager.disconnect(saved.id);
+          const data = dbManager.listConnections(ws);
+          return okResult(`Saved connection ${saved.label}`, { saved, ...data });
+        }
+        if (args.action === 'delete_connection') {
+          const id = args.connId || args.id;
+          if (!id) throw new Error('Connection id is required.');
+          await dbManager.disconnect(id);
+          const res = dbStore.deleteConnection(id);
+          const data = dbManager.listConnections(ws);
+          return okResult(`Deleted connection ${id}`, { ...res, ...data });
+        }
+        if (args.action === 'import_connections') {
+          if (!args.format) throw new Error('Import format is required.');
+          const res = dbStore.importMany(args.format, args.rawText || '');
+          const data = dbManager.listConnections(ws);
+          return okResult(`Imported ${res.imported} database connection(s)`, { ...res, ...data });
+        }
+        if (args.action === 'test_connection') {
+          const res = await dbManager.testConnection(args.connId || '', ws);
+          return okResult(`Connected to ${res.database} (${res.durationMs} ms)`, res);
+        }
+        if (args.action === 'list_tables') {
+          const res = await dbManager.listTables(args.connId || '', ws);
+          return okResult(`Loaded ${res.tables.length} table(s)`, res);
+        }
+        if (args.action === 'table_schema') {
+          const res = await dbManager.getTableSchema(
+            args.connId || '',
+            { schema: args.schema || 'public', table: args.table || '' },
+            ws,
+          );
+          return okResult(`Loaded ${res.columns.length} column(s) for ${res.table}`, res);
+        }
+        if (args.action === 'preview_table') {
+          const res = await dbManager.previewTable(
+            args.connId || '',
+            {
+              schema: args.schema || 'public',
+              table: args.table || '',
+              limit: args.limit,
+              offset: args.offset,
+              orderBy: args.orderBy || '',
+              orderDir: args.orderDir || 'ASC',
+              filters: args.filters || [],
+            },
+            ws,
+          );
+          return okResult(`Previewed ${res.rowCount} row(s) from ${res.table}`, res);
+        }
+        if (args.action === 'run_query') {
+          const res = await dbManager.runQuery(
+            args.connId || '',
+            { sql: args.sql || '', limit: args.limit },
+            ws,
+          );
+          return okResult(`Query ${res.command} (${res.durationMs} ms)`, res);
+        }
+        if (args.action === 'update_cell') {
+          const res = await dbManager.updateCell(
+            args.connId || '',
+            {
+              schema: args.schema || 'public',
+              table: args.table || '',
+              column: args.column || '',
+              value: args.value,
+              isNull: Boolean(args.isNull),
+              pkFilter: args.pkFilter || {},
+            },
+            ws,
+          );
+          return okResult(`Updated ${res.table}.${res.column}`, res);
+        }
+        if (args.action === 'update_row') {
+          const res = await dbManager.updateRow(
+            args.connId || '',
+            {
+              schema: args.schema || 'public',
+              table: args.table || '',
+              values: args.values || {},
+              pkFilter: args.pkFilter || {},
+            },
+            ws,
+          );
+          return okResult(`Updated 1 row in ${res.table}`, res);
+        }
+        if (args.action === 'insert_row') {
+          const res = await dbManager.insertRow(
+            args.connId || '',
+            { schema: args.schema || 'public', table: args.table || '', values: args.values || {} },
+            ws,
+          );
+          return okResult(`Inserted ${res.affected} row(s) into ${res.table}`, res);
+        }
+        if (args.action === 'delete_rows') {
+          const res = await dbManager.deleteRows(
+            args.connId || '',
+            { schema: args.schema || 'public', table: args.table || '', pkFilters: args.pkFilters || [] },
+            ws,
+          );
+          return okResult(`Deleted ${res.affected} row(s) from ${res.table}`, res);
+        }
+        if (args.action === 'disconnect') {
+          const res = await dbManager.disconnect(args.connId || '');
+          return okResult('Disconnected database', res);
+        }
+        throw new Error(`Unsupported database action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_services',
+    {
+      title: 'Services, Listening Ports, Docker & Tasks',
+      description:
+        'Inspect workspace scripts/tasks (package.json, Makefile, mise.toml), listening TCP ports, and Docker containers, or trigger port termination and container actions (UI internal helper).',
+      inputSchema: {
+        action: z.enum([
+          'snapshot',
+          'kill_port',
+          'docker_start',
+          'docker_stop',
+          'docker_restart',
+          'docker_logs',
+        ]),
+        workspaces: z.array(z.string()).optional(),
+        pid: z.number().int().optional(),
+        signal: z.enum(['SIGTERM', 'SIGKILL']).optional(),
+        containerId: z.string().optional(),
+        tail: z.number().int().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        if (args.action === 'snapshot') {
+          const tasks = listWorkspaceTasks(args.workspaces || []);
+          const [ports, docker] = await Promise.all([listListeningPorts(), listDockerContainers()]);
+          return okResult(
+            `Tasks: ${tasks.groups.reduce((s, g) => s + g.tasks.length, 0)}, Ports: ${ports.ports.length}, Docker: ${docker.containers.length}`,
+            { tasks, ports, docker },
+          );
+        }
+        if (args.action === 'kill_port') {
+          const res = killPortProcess(args.pid, args.signal || 'SIGTERM');
+          return okResult(`Sent ${res.signal} to PID ${res.pid}`, res);
+        }
+        if (
+          args.action === 'docker_start' ||
+          args.action === 'docker_stop' ||
+          args.action === 'docker_restart'
+        ) {
+          const act = args.action.slice('docker_'.length);
+          const res = await dockerContainerAction(args.containerId || '', act);
+          return okResult(`Docker ${act} succeeded for ${res.id}`, res);
+        }
+        if (args.action === 'docker_logs') {
+          const res = await getDockerLogs(args.containerId || '', args.tail);
+          return okResult(`Loaded logs for ${res.id}`, res);
+        }
+        throw new Error(`Unsupported services action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // ---- Model-Accessible MCP Tools (non-duplicate capabilities backed by Sidekick) ----
+
+  server.registerTool(
+    'sidekick_commit_context',
+    {
+      title: 'Read Changes for a Commit Message',
+      description:
+        'Returns what a git commit message should describe for a repository: branch, whether staged or working-tree changes will be committed, changed files with line counts, a diff excerpt (secrets files are hidden), and the repo commit conventions/language. Use only when the user asks you to write a commit message for Sidekick, then call sidekick_set_commit_message. Read-only: it never commits.',
+      inputSchema: {
+        workspace_path: z.string().describe('Absolute path of the git repository (from the Sidekick request).'),
+      },
+    },
+    async ({ workspace_path }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace_path);
+        const settings = stateStore.getSettings() || {};
+        const data = await buildAgentCommitContext(root, { language: settings.commitLanguage || 'auto' });
+        return okResult(data.text, { workspace: data.workspace, language: data.language, target: data.target });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_set_commit_message',
+    {
+      title: 'Fill Sidekick Commit Message',
+      description:
+        "Puts a commit message into Sidekick's Source Control commit box for the user to review. It does NOT commit. Call after sidekick_commit_context.",
+      inputSchema: {
+        workspace_path: z.string().describe('Absolute path of the git repository.'),
+        message: z.string().min(1).max(8000).describe('The full commit message (subject, optional blank line + body).'),
+      },
+    },
+    async ({ workspace_path, message }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace_path);
+        const clean = String(message)
+          .trim()
+          .replace(/^```[a-z]*\n?/i, '')
+          .replace(/\n?```$/i, '')
+          .trim();
+        pendingAgentCommitMessages.set(root, { message: clean, at: Date.now() });
+        return okResult('Commit message placed in the Sidekick commit box. The user reviews and commits it.', { ok: true });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_db_inspect',
+    {
+      title: 'Inspect Databases (Read-Only)',
+      description:
+        'Read-only inspection of PostgreSQL, MySQL/MariaDB, Redis, and SQLite databases auto-detected from workspace .env/files or saved in Sidekick. Supports listing connections (without secrets), listing tables/keys, reading schemas, previewing rows, and running read-only SQL/Redis queries.',
+      inputSchema: {
+        action: z.enum([
+          'list_connections',
+          'list_tables',
+          'table_schema',
+          'preview_table',
+          'run_query',
+        ]),
+        workspace_path: z.string().optional().describe('Active workspace absolute path for .env/SQLite discovery.'),
+        workspaces: z.array(z.string()).optional().describe('Optional list of workspace paths.'),
+        connId: z.string().optional().describe('Connection ID returned by list_connections.'),
+        schema: z.string().optional(),
+        table: z.string().optional().describe('Table name (SQL) or key name (Redis).'),
+        limit: z.number().int().optional(),
+        offset: z.number().int().optional(),
+        orderBy: z.string().optional(),
+        orderDir: z.enum(['ASC', 'DESC']).optional(),
+        sql: z.string().optional().describe('Read-only SQL query (SELECT/WITH/SHOW/EXPLAIN/DESCRIBE) or read-only Redis command.'),
+      },
+    },
+    async (args) => {
+      try {
+        const ws = args.workspaces?.length
+          ? args.workspaces
+          : args.workspace_path
+            ? [args.workspace_path]
+            : [];
+        if (args.action === 'list_connections') {
+          const data = dbManager.listConnections(ws);
+          return modelResult(`Found ${data.connections.length} database connection(s)`, data);
+        }
+        if (args.action === 'list_tables') {
+          const res = await dbManager.listTables(args.connId || '', ws);
+          return modelResult(`Loaded ${res.tables.length} table(s)/key(s)`, res);
+        }
+        if (args.action === 'table_schema') {
+          const res = await dbManager.getTableSchema(
+            args.connId || '',
+            { schema: args.schema || 'public', table: args.table || '' },
+            ws,
+          );
+          return modelResult(`Schema for ${res.table} (${res.columns.length} columns)`, res);
+        }
+        if (args.action === 'preview_table') {
+          const res = await dbManager.previewTable(
+            args.connId || '',
+            {
+              schema: args.schema || 'public',
+              table: args.table || '',
+              limit: args.limit ?? 50,
+              offset: args.offset ?? 0,
+              orderBy: args.orderBy || '',
+              orderDir: args.orderDir || 'ASC',
+            },
+            ws,
+          );
+          return modelResult(`Previewed ${res.rowCount} row(s) from ${res.table}`, res);
+        }
+        if (args.action === 'run_query') {
+          const res = await dbManager.runQuery(
+            args.connId || '',
+            { sql: args.sql || '', limit: args.limit ?? 100, readOnly: true },
+            ws,
+          );
+          return modelResult(`Read-only ${res.command} returned ${res.rowCount} row(s) (${res.durationMs} ms)`, res);
+        }
+        throw new Error(`Unsupported db inspect action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_api_client',
+    {
+      title: 'Workspace API Client (.bru)',
+      description:
+        'List, save, import (Postman/Bruno/cURL), convert (parse_curl/to_curl), and execute HTTP API requests stored as Bruno .bru files in the workspace. Secrets from .env/environments are masked automatically, and can only be sent to hosts already used by the workspace .bru requests or environment URLs (redirects are not followed).',
+      inputSchema: {
+        action: z.enum(['list', 'save', 'import', 'send', 'parse_curl', 'to_curl']),
+        workspace_path: z.string().optional().describe('Workspace absolute root path.'),
+        envId: z.string().optional(),
+        request: apiRequestSchema.optional(),
+        folder: z.string().optional(),
+        targetRelPath: z.string().optional(),
+        format: z.enum(['postman', 'bru', 'curl']).optional(),
+        rawText: z.string().optional(),
+        fileName: z.string().optional(),
+        timeoutMs: z.number().int().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const ws = args.workspace_path || '';
+        if (args.action === 'list') {
+          if (!ws) throw new Error('workspace_path is required.');
+          const col = listWorkspaceCollections(ws);
+          return modelResult(`Found ${col.requests.length} .bru API request(s)`, col);
+        }
+        if (args.action === 'save') {
+          if (!ws) throw new Error('workspace_path is required.');
+          const saved = saveRequestToWorkspace(ws, args.request || {}, {
+            folder: args.folder || '',
+            targetRelPath: args.targetRelPath || '',
+            markAgentCreated: true,
+          });
+          return modelResult(`Saved API request to ${saved.relPath}`, saved);
+        }
+        if (args.action === 'import') {
+          if (!ws) throw new Error('workspace_path is required.');
+          const res = importIntoWorkspace(ws, {
+            format: args.format || 'curl',
+            rawText: args.rawText || '',
+            fileName: args.fileName || '',
+            markAgentCreated: true,
+          });
+          return modelResult(`Imported ${res.imported} request(s)`, res);
+        }
+        if (args.action === 'parse_curl') {
+          const request = parseCurl(args.rawText || '');
+          return modelResult(`Parsed ${request.method} ${request.url}`, { request });
+        }
+        if (args.action === 'to_curl') {
+          const curl = toCurl(args.request || {});
+          return modelResult('Generated cURL command', { curl });
+        }
+        if (args.action === 'send') {
+          const res = await executeApiRequest(args.request || {}, {
+            workspace: ws,
+            envId: args.envId || '',
+            timeoutMs: args.timeoutMs,
+            restrictSecretsToKnownHosts: true,
+          });
+          return modelResult(`${res.status} ${res.statusText} (${res.durationMs} ms)`, res);
+        }
+        throw new Error(`Unsupported API client action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_vpn_status',
+    {
+      title: 'VPN Status (Read-Only)',
+      description:
+        'Check VPN profile states (WireGuard, OpenVPN, macOS System VPN) configured in Sidekick without exposing private keys or raw config files.',
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const snap = await tunnelStore.getSnapshot();
+        const safe = {
+          supported: Boolean(snap.supported),
+          primary: snap.primary
+            ? {
+                id: snap.primary.id,
+                name: snap.primary.name,
+                protocol: snap.primary.protocol || 'wireguard',
+                protocolLabel: snap.primary.protocolLabel || 'WireGuard',
+                state: snap.primary.state,
+                status: snap.primary.status,
+              }
+            : null,
+          tunnels: (snap.tunnels || []).map((t) => ({
+            id: t.id,
+            name: t.name,
+            protocol: t.protocol || 'wireguard',
+            protocolLabel: t.protocolLabel || 'WireGuard',
+            state: t.state,
+            status: t.status,
+            endpoint: t.endpoint || t.openvpn?.remotes?.[0] || '',
+          })),
+        };
+        const summary = safe.primary
+          ? `VPN ${safe.primary.name} (${safe.primary.protocolLabel}): ${safe.primary.status}`
+          : `VPN: ${safe.tunnels.length} profile(s) configured`;
+        return modelResult(summary, safe);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_ssh_list',
+    {
+      title: 'List SSH Hosts & Snippets (Read-Only)',
+      description:
+        'List SSH hosts (from ~/.ssh/config and Sidekick saved hosts) and saved terminal command snippets without exposing passwords or private keys.',
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const data = hostStore.listAll();
+        const snippets = snippetStore.list();
+        const safeHosts = (data.hosts || []).map((h) => ({
+          id: h.id,
+          label: h.label,
+          sshAlias: h.sshAlias || '',
+          hostname: h.hostname,
+          port: h.port,
+          username: h.username || '',
+          group: h.group || '',
+          source: h.source,
+        }));
+        return modelResult(
+          `Found ${safeHosts.length} SSH host(s) and ${snippets.length} snippet(s)`,
+          { hosts: safeHosts, snippets },
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.disposeSidekick = () => {
+    watchPool.dispose();
+    stopMenuBarHelperSync(dataDir);
+    wsApiManager.disposeAll();
+    termManager.disposeAll();
+    portForwards.disposeAll();
+    sftpManager.disposeAll().catch(() => {});
+    dbManager.closeAll().catch(() => {});
+  };
+
+  return server;
+}
+
+export async function startSidekickServer(argv = process.argv.slice(2)) {
+  const dataDir = parseDataDir(argv);
+  let hasBuiltinSqlite = false;
+  try {
+    await import('node:sqlite');
+    hasBuiltinSqlite = true;
+  } catch {
+    // Fallback check uses sqlite3 CLI
+  }
+  for (const dep of checkPlatformDependencies({ hasBuiltinSqlite })) {
+    if (dep.required && !dep.available) {
+      console.error(`[sidekick] Missing dependency (${dep.id}): ${dep.message}`);
+    }
+  }
+  const terminalManager = new TerminalManager();
+  try {
+    await terminalManager.ensureWsServer();
+  } catch {
+    // Non-fatal; fallback polling still works
+  }
+  const server = createSidekickServer(dataDir, { terminalManager });
+  const cleanup = () => server.disposeSidekick?.();
+  process.on('exit', cleanup);
+  process.on('SIGINT', () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.stdin.on('close', cleanup);
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  return server;
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+if (isMain) {
+  await startSidekickServer(process.argv.slice(2));
+}

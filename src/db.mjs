@@ -1,0 +1,2634 @@
+import { execFile, spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  SAFE_KEYCHAIN_ID_RE,
+  deleteKeychainSecret,
+  friendlyCliError,
+  getKeychainSecret,
+  parseDotEnv,
+  setKeychainSecret,
+  writeJsonAtomic,
+} from './shared.mjs';
+import {
+  RedisClient,
+  isReadOnlyRedisCommand,
+  tokenizeRedisCommand,
+} from './redis_client.mjs';
+
+export { parseDotEnv, isReadOnlyRedisCommand, tokenizeRedisCommand };
+
+const KEYCHAIN_SERVICE = 'sidekick.db';
+const SAFE_ID_RE = SAFE_KEYCHAIN_ID_RE;
+const MAX_PREVIEW_LIMIT = 500;
+const DEFAULT_PREVIEW_LIMIT = 100;
+const MAX_CELL_CHARS = 2000;
+const MAX_PAYLOAD_BYTES = 700 * 1024; // stay safely under MCP App 1 MiB CallToolResult cap
+const IDLE_DISCONNECT_MS = 5 * 60 * 1000;
+const PG_CONNECT_TIMEOUT_MS = 8000;
+const PG_STATEMENT_TIMEOUT_MS = 15000;
+
+const SQLITE_EXTS = new Set(['.sqlite', '.sqlite3', '.db']);
+const SKIP_SCAN_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  '.next',
+  '.nuxt',
+  'vendor',
+  'target',
+  '.venv',
+  'venv',
+]);
+
+// ---- OS Credential Store helpers (via shared.mjs) ----
+export function setDbPassword(connId, password) {
+  setKeychainSecret(KEYCHAIN_SERVICE, connId, password, { throwOnUnsupported: true });
+}
+
+export function getDbPassword(connId) {
+  return getKeychainSecret(KEYCHAIN_SERVICE, connId);
+}
+
+export function deleteDbPassword(connId) {
+  deleteKeychainSecret(KEYCHAIN_SERVICE, connId);
+}
+
+// ---- Identifier & value helpers ----
+export function quoteIdent(ident) {
+  const s = String(ident ?? '');
+  if (!s) throw new Error('Identifier cannot be empty.');
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+export function quoteMysqlIdent(ident) {
+  const s = String(ident ?? '');
+  if (!s) throw new Error('Identifier cannot be empty.');
+  return `\`${s.replace(/`/g, '``')}\``;
+}
+
+const SAFE_READ_ONLY_PRAGMAS = new Set([
+  'table_info',
+  'table_xinfo',
+  'table_list',
+  'index_list',
+  'index_info',
+  'index_xinfo',
+  'foreign_key_list',
+  'database_list',
+  'collation_list',
+  'compile_options',
+  'encoding',
+  'journal_mode',
+  'page_size',
+  'page_count',
+  'schema_version',
+  'user_version',
+  'freelist_count',
+  'integrity_check',
+  'quick_check',
+]);
+
+function stripSqlCommentsAndSingleStrings(sql) {
+  let out = '';
+  let inSingle = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let dollarTag = null;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+        out += '\n';
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    if (dollarTag) {
+      if (sql.startsWith(dollarTag, i)) {
+        i += dollarTag.length - 1;
+        dollarTag = null;
+        out += "''";
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\' && (next === "'" || next === '\\')) {
+        i++;
+      } else if (ch === "'" && next === "'") {
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+        out += "''";
+      }
+      continue;
+    }
+    if (ch === '-' && next === '-') {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '$') {
+      const m = sql.slice(i).match(/^\$[A-Za-z0-9_]*\$/);
+      if (m) {
+        dollarTag = m[0];
+        i += dollarTag.length - 1;
+        continue;
+      }
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function isReadOnlySql(sql) {
+  const raw = String(sql || '');
+  // Reject MySQL executable conditional comments (/*!50000 ... */) which hide statements from comment strippers
+  if (/\/\*!/.test(raw)) return false;
+  // Require a single statement under both standard-SQL and backslash-escape parsing so neither PG nor MySQL can split it
+  const stmtsStd = splitSqlStatements(raw, { backslashEscape: false });
+  const stmtsBs = splitSqlStatements(raw, { backslashEscape: true });
+  if (stmtsStd.length !== 1 || stmtsBs.length !== 1) return false;
+  const stmt = stmtsStd[0];
+  const stripped = stmt
+    .replace(/^(?:\s*(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/))+/, '')
+    .trim();
+  if (!stripped) return false;
+  if (!/^(?:SELECT|WITH|SHOW|DESCRIBE|DESC|EXPLAIN|PRAGMA)\b/i.test(stripped)) {
+    return false;
+  }
+  const noSingleStrings = stripSqlCommentsAndSingleStrings(stripped);
+  // Strip double-quoted & backtick identifiers for mutating keyword check (so column names like "update" still work)
+  const noStringsOrIdents = noSingleStrings
+    .replace(/"(?:""|[^"])*"/g, '""')
+    .replace(/`(?:``|[^`])*`/g, '``');
+  if (
+    /\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|MERGE|GRANT|REVOKE|CALL|EXEC|EXECUTE|COPY|VACUUM|ATTACH|DETACH|ROLLBACK|COMMIT|BEGIN|START|SET|INTO\s+OUTFILE|INTO\s+DUMPFILE)\b/i.test(
+      noStringsOrIdents,
+    )
+  ) {
+    return false;
+  }
+  if (/^PRAGMA\b/i.test(noStringsOrIdents)) {
+    if (/=/.test(noStringsOrIdents)) return false;
+    const pm = noSingleStrings.match(/^PRAGMA\s+(?:[A-Za-z0-9_."`]+\.)?["`]?([A-Za-z0-9_]+)["`]?\b/i);
+    if (!pm || !SAFE_READ_ONLY_PRAGMAS.has(pm[1].toLowerCase())) return false;
+  }
+  // SELECT ... INTO creates tables (Postgres) or writes variables/files (MySQL); FOR UPDATE/SHARE takes locks
+  if (/\bINTO\b|\bFOR\s+(?:UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)\b|\bLOCK\s+IN\s+SHARE\s+MODE\b/i.test(noStringsOrIdents)) {
+    return false;
+  }
+  // Unquote identifier quotes before testing side-effect function names (blocks "pg_terminate_backend"(1) and `sleep`(1))
+  const unquotedIdents = noSingleStrings
+    .replace(/"((?:""|[^"])*)"/g, (_, inner) => inner.replace(/""/g, '"'))
+    .replace(/`((?:``|[^`])*)`/g, (_, inner) => inner.replace(/``/g, '`'));
+  if (SIDE_EFFECT_SQL_FUNCTIONS_RE.test(unquotedIdents)) {
+    return false;
+  }
+  return true;
+}
+
+// Functions that act outside the transaction (kill sessions, reload config, touch files, remote exec, locks)
+// and so are not stopped by a READ ONLY transaction.
+const SIDE_EFFECT_SQL_FUNCTIONS_RE =
+  /\b(?:pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_promote|pg_switch_wal|pg_create_restore_point|pg_log_backend_memory_contexts|pg_advisory_(?:xact_)?lock(?:_shared)?|pg_try_advisory_(?:xact_)?lock(?:_shared)?|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|lo_import|lo_export|lo_unlink|dblink|dblink_exec|dblink_send_query|setval|nextval|set_config|get_lock|release_lock|release_all_locks|benchmark|sleep|load_file|sys_exec|sys_eval|load_extension|writefile|readfile|edit)\s*\(/i;
+
+function clampLimit(val, fallback = DEFAULT_PREVIEW_LIMIT) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.min(Math.floor(n), MAX_PREVIEW_LIMIT);
+}
+
+function clampOffset(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.floor(n);
+}
+
+function serializeCell(val) {
+  if (val === null || val === undefined) return null;
+  if (val instanceof Date) return val.toISOString();
+  if (typeof val === 'bigint') return val.toString();
+  if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+    return `<BLOB ${val.byteLength} bytes>`;
+  }
+  if (typeof val === 'object') {
+    let s;
+    try {
+      s = JSON.stringify(val);
+    } catch {
+      s = String(val);
+    }
+    return s.length > MAX_CELL_CHARS ? `${s.slice(0, MAX_CELL_CHARS)}...` : s;
+  }
+  if (typeof val === 'string') {
+    return val.length > MAX_CELL_CHARS ? `${val.slice(0, MAX_CELL_CHARS)}...` : val;
+  }
+  return val;
+}
+
+function isClippedCell(raw) {
+  if (raw === null || raw === undefined) return false;
+  if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) return true;
+  if (typeof raw === 'string') return raw.length > MAX_CELL_CHARS;
+  if (typeof raw === 'object' && !(raw instanceof Date)) {
+    try {
+      return JSON.stringify(raw).length > MAX_CELL_CHARS;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function packRows(rawRows, columnNames, maxRows) {
+  const rows = [];
+  const clippedCells = [];
+  let bytes = 0;
+  let truncated = false;
+  let truncatedReason = null;
+
+  for (const raw of rawRows) {
+    if (rows.length >= maxRows) {
+      truncated = true;
+      truncatedReason = `Row limit (${maxRows}) reached.`;
+      break;
+    }
+    const rawCells = Array.isArray(raw) ? raw : columnNames.map((col) => raw[col]);
+    const row = rawCells.map(serializeCell);
+    rawCells.forEach((cell, ci) => {
+      if (isClippedCell(cell)) clippedCells.push([rows.length, ci]);
+    });
+    const approx = Buffer.byteLength(JSON.stringify(row), 'utf-8');
+    if (rows.length > 0 && bytes + approx > MAX_PAYLOAD_BYTES) {
+      truncated = true;
+      truncatedReason = 'Result truncated to stay under 1 MiB IPC limit.';
+      break;
+    }
+    bytes += approx;
+    rows.push(row);
+  }
+  return { rows, truncated, truncatedReason, clippedCells };
+}
+
+// ---- Table data editing helpers (pgAdmin-style CRUD) ----
+const FILTER_OPS = new Set([
+  '=',
+  '!=',
+  '<',
+  '<=',
+  '>',
+  '>=',
+  'contains',
+  'not_contains',
+  'starts',
+  'ends',
+  'is_null',
+  'not_null',
+]);
+const MAX_FILTERS = 20;
+const MAX_MUTATION_ROWS = 500;
+
+function identQuoterFor(driver) {
+  return driver === 'mysql' ? quoteMysqlIdent : quoteIdent;
+}
+
+function makePlaceholder(driver, startIdx = 1) {
+  let idx = startIdx;
+  return {
+    next: () => (driver === 'postgres' ? `$${idx++}` : '?'),
+    get index() {
+      return idx;
+    },
+  };
+}
+
+export function buildFilterWhere(driver, filters, validCols, ph) {
+  const q = identQuoterFor(driver);
+  const clauses = [];
+  const params = [];
+  const list = Array.isArray(filters) ? filters.slice(0, MAX_FILTERS) : [];
+  for (const f of list) {
+    if (!f || typeof f !== 'object' || !validCols.has(f.column)) continue;
+    const op = String(f.op || '=');
+    if (!FILTER_OPS.has(op)) continue;
+    const col = q(f.column);
+    if (op === 'is_null') {
+      clauses.push(`${col} IS NULL`);
+      continue;
+    }
+    if (op === 'not_null') {
+      clauses.push(`${col} IS NOT NULL`);
+      continue;
+    }
+    const val = f.value === null || f.value === undefined ? '' : String(f.value);
+    if (op === 'contains' || op === 'not_contains' || op === 'starts' || op === 'ends') {
+      const pattern = op === 'starts' ? `${val}%` : op === 'ends' ? `%${val}` : `%${val}%`;
+      const textCol =
+        driver === 'postgres' ? `CAST(${col} AS TEXT)` : driver === 'mysql' ? `CAST(${col} AS CHAR)` : col;
+      const like = driver === 'postgres' ? 'ILIKE' : 'LIKE';
+      clauses.push(`${textCol} ${op === 'not_contains' ? 'NOT ' : ''}${like} ${ph.next()}`);
+      params.push(pattern);
+      continue;
+    }
+    clauses.push(`${col} ${op === '!=' ? '<>' : op} ${ph.next()}`);
+    params.push(val);
+  }
+  return { sql: clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '', params };
+}
+
+export function coerceValueForColumn(colDef, value, driver) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') {
+    if (typeof value === 'boolean' && driver === 'sqlite') return value ? 1 : 0;
+    if (typeof value === 'object') return JSON.stringify(value);
+    return value;
+  }
+  const colType = String(colDef?.type || '').toLowerCase();
+  const trimmed = value.trim();
+  if (trimmed === '') return value;
+  if (/^(tinyint\(1\)|bool|boolean)$/.test(colType) || /^bool/.test(colType)) {
+    const lower = trimmed.toLowerCase();
+    if (['true', 't', '1', 'yes', 'y'].includes(lower)) return driver === 'postgres' ? true : 1;
+    if (['false', 'f', '0', 'no', 'n'].includes(lower)) return driver === 'postgres' ? false : 0;
+    return value;
+  }
+  if (driver === 'postgres') return value; // pg infers the parameter type from the column
+  if (/int|serial/.test(colType)) {
+    const n = Number(trimmed);
+    if (Number.isSafeInteger(n)) return n;
+    return value;
+  }
+  if (/numeric|decimal|float|real|double/.test(colType)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && String(n) === trimmed) return n;
+    return value;
+  }
+  return value;
+}
+
+function serializeRowObject(row) {
+  if (!row || typeof row !== 'object') return null;
+  const out = {};
+  for (const [k, v] of Object.entries(row)) out[k] = serializeCell(v);
+  return out;
+}
+
+function isPkValueMissing(filter, pkName) {
+  return !filter || !(pkName in filter) || filter[pkName] === undefined;
+}
+
+function stableHash(input) {
+  return createHash('sha256').update(String(input)).digest('hex').slice(0, 12);
+}
+
+// ---- SQL statement splitter (respects quotes, dollar-quoting & comments) ----
+export function splitSqlStatements(sql, { backslashEscape = false } = {}) {
+  const s = String(sql || '');
+  const stmts = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let dollarTag = null;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = s[i + 1];
+
+    if (inLineComment) {
+      cur += ch;
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      cur += ch;
+      if (ch === '*' && next === '/') {
+        cur += '/';
+        i++;
+        inBlockComment = false;
+      }
+      continue;
+    }
+    if (dollarTag) {
+      if (s.startsWith(dollarTag, i)) {
+        cur += dollarTag;
+        i += dollarTag.length - 1;
+        dollarTag = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (inSingle) {
+      cur += ch;
+      if (backslashEscape && ch === '\\' && next !== undefined) {
+        cur += next;
+        i++;
+      } else if (ch === "'" && next === "'") {
+        cur += "'";
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      cur += ch;
+      if (ch === '"' && next === '"') {
+        cur += '"';
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      cur += ch;
+      if (ch === '`' && next === '`') {
+        cur += '`';
+        i++;
+      } else if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+
+    if (ch === '-' && next === '-') {
+      cur += '--';
+      i++;
+      inLineComment = true;
+    } else if (ch === '/' && next === '*') {
+      cur += '/*';
+      i++;
+      inBlockComment = true;
+    } else if (ch === '$') {
+      const m = s.slice(i).match(/^\$[A-Za-z0-9_]*\$/);
+      if (m) {
+        dollarTag = m[0];
+        cur += dollarTag;
+        i += dollarTag.length - 1;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === "'") {
+      cur += ch;
+      inSingle = true;
+    } else if (ch === '"') {
+      cur += ch;
+      inDouble = true;
+    } else if (ch === '`') {
+      cur += ch;
+      inBacktick = true;
+    } else if (ch === ';') {
+      if (cur.trim()) stmts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) stmts.push(cur.trim());
+  return stmts;
+}
+
+// ---- URI parser ----
+
+export function parseConnectionUri(uri, baseDir = null) {
+  const raw = String(uri || '').trim();
+  if (!raw) throw new Error('Connection URI is empty.');
+
+  // SQLite forms: sqlite:///abs/path.db, sqlite:./rel.db, file:./dev.db
+  if (/^(sqlite3?|file):/i.test(raw)) {
+    let p = raw.replace(/^(sqlite3?|file):/i, '');
+    if (p.startsWith('///')) {
+      p = p.slice(2); // keep leading /
+    } else if (p.startsWith('//')) {
+      p = p.slice(2);
+    }
+    const qIdx = p.indexOf('?');
+    if (qIdx !== -1) p = p.slice(0, qIdx);
+    p = decodeURIComponent(p);
+    if (!p) throw new Error('SQLite URI must include a file path.');
+    const resolved = !isAbsolute(p) && baseDir ? resolve(baseDir, p) : resolve(p);
+    return {
+      driver: 'sqlite',
+      filePath: resolved,
+      database: basename(resolved),
+      host: '',
+      port: 0,
+      username: '',
+      password: '',
+      ssl: false,
+    };
+  }
+
+  // PostgreSQL URI: postgres:// or postgresql://
+  if (/^postgres(ql)?:\/\//i.test(raw)) {
+    let u;
+    try {
+      u = new URL(raw);
+    } catch {
+      throw new Error('Invalid PostgreSQL connection URI.');
+    }
+    const sslMode = (u.searchParams.get('sslmode') || u.searchParams.get('ssl') || '').toLowerCase();
+    const ssl = sslMode === 'require' || sslMode === 'verify-ca' || sslMode === 'verify-full' || sslMode === 'true' || sslMode === '1';
+    const sslRejectUnauthorized = sslMode === 'verify-ca' || sslMode === 'verify-full';
+    const database = decodeURIComponent((u.pathname || '').replace(/^\/+/, '')) || 'postgres';
+    return {
+      driver: 'postgres',
+      host: u.hostname || 'localhost',
+      port: Number(u.port) || 5432,
+      database,
+      username: decodeURIComponent(u.username || ''),
+      password: decodeURIComponent(u.password || ''),
+      ssl,
+      sslRejectUnauthorized,
+      filePath: '',
+    };
+  }
+
+  // MySQL / MariaDB URI: mysql:// or mariadb://
+  if (/^(mysql|mariadb):\/\//i.test(raw)) {
+    let u;
+    try {
+      u = new URL(raw);
+    } catch {
+      throw new Error('Invalid MySQL connection URI.');
+    }
+    const sslMode = (u.searchParams.get('sslmode') || u.searchParams.get('ssl') || '').toLowerCase();
+    const ssl = sslMode === 'require' || sslMode === 'verify-ca' || sslMode === 'verify-full' || sslMode === 'true' || sslMode === '1';
+    const sslRejectUnauthorized = sslMode === 'verify-ca' || sslMode === 'verify-full';
+    const database = decodeURIComponent((u.pathname || '').replace(/^\/+/, ''));
+    return {
+      driver: 'mysql',
+      host: u.hostname || 'localhost',
+      port: Number(u.port) || 3306,
+      database,
+      username: decodeURIComponent(u.username || ''),
+      password: decodeURIComponent(u.password || ''),
+      ssl,
+      sslRejectUnauthorized,
+      filePath: '',
+    };
+  }
+
+  // Redis URI: redis:// or rediss://
+  if (/^rediss?:\/\//i.test(raw)) {
+    let u;
+    try {
+      u = new URL(raw);
+    } catch {
+      throw new Error('Invalid Redis connection URI.');
+    }
+    const ssl = u.protocol.toLowerCase() === 'rediss:';
+    const dbPart = decodeURIComponent((u.pathname || '').replace(/^\/+/, '')) || '0';
+    return {
+      driver: 'redis',
+      host: u.hostname || '127.0.0.1',
+      port: Number(u.port) || 6379,
+      database: /^\d+$/.test(dbPart) ? dbPart : '0',
+      username: decodeURIComponent(u.username || ''),
+      password: decodeURIComponent(u.password || ''),
+      ssl,
+      sslRejectUnauthorized: false,
+      filePath: '',
+    };
+  }
+
+  throw new Error('Unsupported URI scheme. Supported: postgresql://, postgres://, mysql://, mariadb://, redis://, rediss://, sqlite:, file:');
+}
+
+function normalizeDriverName(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (!v) return null;
+  if (['pg', 'pgsql', 'postgres', 'postgresql', 'pgx'].includes(v)) return 'postgres';
+  if (['sqlite', 'sqlite3', 'better-sqlite3'].includes(v)) return 'sqlite';
+  if (['mysql', 'mysql2', 'mariadb'].includes(v)) return 'mysql';
+  if (['redis', 'rediss'].includes(v)) return 'redis';
+  return 'unsupported';
+}
+
+function extractConnectionsFromEnvMap(envMap, envFilePath, workspaceRoot) {
+  const results = [];
+  const envDir = dirname(envFilePath);
+  const relSource = workspaceRoot ? relative(workspaceRoot, envFilePath) || basename(envFilePath) : basename(envFilePath);
+  const folderTag = relSource.includes('/') ? dirname(relSource) : basename(workspaceRoot || envDir);
+
+  const pushConn = (keyTag, spec) => {
+    const id = `env-${stableHash(`${envFilePath}:${keyTag}`)}`;
+    const defaultLabel =
+      spec.driver === 'sqlite'
+        ? `${basename(spec.filePath)} (${relSource})`
+        : `${spec.database || spec.host} (${folderTag})`;
+    results.push({
+      id,
+      label: defaultLabel,
+      driver: spec.driver,
+      source: 'env',
+      sourceFile: envFilePath,
+      sourceRel: relSource,
+      workspace: workspaceRoot || envDir,
+      host: spec.host || '',
+      port: spec.port || 0,
+      database: spec.database || '',
+      username: spec.username || '',
+      password: spec.password || '',
+      ssl: Boolean(spec.ssl),
+      sslRejectUnauthorized: Boolean(spec.sslRejectUnauthorized),
+      filePath: spec.filePath || '',
+      hasPassword: Boolean(spec.password),
+    });
+  };
+
+  // 1. URL-based keys
+  const urlKeys = [
+    'DATABASE_URL',
+    'DB_URL',
+    'POSTGRES_URL',
+    'POSTGRESQL_URL',
+    'MYSQL_URL',
+    'MARIADB_URL',
+    'REDIS_URL',
+    'SQLITE_URL',
+  ];
+  const seenSignatures = new Set();
+  for (const key of urlKeys) {
+    const val = envMap[key];
+    if (!val) continue;
+    try {
+      const parsed = parseConnectionUri(val, envDir);
+      const sig = parsed.driver === 'sqlite'
+        ? `sqlite:${parsed.filePath}`
+        : `${parsed.driver}:${parsed.host}:${parsed.port}/${parsed.database}@${parsed.username}`;
+      if (seenSignatures.has(sig)) continue;
+      seenSignatures.add(sig);
+      pushConn(key, parsed);
+    } catch {
+      // Ignore unsupported URL schemes
+    }
+  }
+
+  // 2. DB_* discrete keys (Laravel / Go / Node style)
+  const rawDriver = envMap.DB_CONNECTION || envMap.DB_DRIVER || '';
+  let driver = normalizeDriverName(rawDriver);
+  const dbPath = envMap.DB_PATH || envMap.SQLITE_PATH || envMap.SQLITE_DB_PATH || '';
+  const dbHost = envMap.DB_HOST || '';
+  const dbPort = Number(envMap.DB_PORT) || 0;
+  const dbName = envMap.DB_DATABASE || envMap.DB_NAME || '';
+  const dbUser = envMap.DB_USERNAME || envMap.DB_USER || '';
+  const dbPass = envMap.DB_PASSWORD || envMap.DB_PASS || '';
+  const sslMode = (envMap.DB_SSLMODE || envMap.DB_SSL || '').toLowerCase();
+
+  if (!driver && dbPath && SQLITE_EXTS.has(extname(dbPath).toLowerCase())) {
+    driver = 'sqlite';
+  } else if (!driver && (dbHost || dbName) && dbPort === 3306) {
+    driver = 'mysql';
+  } else if (!driver && (dbHost || dbName) && (dbPort === 5432 || !dbPort)) {
+    driver = 'postgres';
+  }
+
+  if (driver === 'sqlite') {
+    const target = dbPath || dbName;
+    if (target && target !== ':memory:') {
+      const resolved = isAbsolute(target) ? target : resolve(envDir, target);
+      const sig = `sqlite:${resolved}`;
+      if (!seenSignatures.has(sig)) {
+        seenSignatures.add(sig);
+        pushConn('DB_SQLITE', {
+          driver: 'sqlite',
+          filePath: resolved,
+          database: basename(resolved),
+        });
+      }
+    }
+  } else if ((driver === 'postgres' || driver === 'mysql') && (dbHost || dbName)) {
+    const host = dbHost || 'localhost';
+    const port = dbPort || (driver === 'mysql' ? 3306 : 5432);
+    const database = dbName || (driver === 'mysql' ? '' : 'postgres');
+    const sig = `${driver}:${host}:${port}/${database}@${dbUser}`;
+    if (!seenSignatures.has(sig)) {
+      seenSignatures.add(sig);
+      pushConn(driver === 'mysql' ? 'DB_MYSQL' : 'DB_PG', {
+        driver,
+        host,
+        port,
+        database,
+        username: dbUser,
+        password: dbPass,
+        ssl: sslMode === 'require' || sslMode === 'verify-ca' || sslMode === 'verify-full' || sslMode === 'true' || sslMode === '1',
+        sslRejectUnauthorized: sslMode === 'verify-ca' || sslMode === 'verify-full',
+      });
+    }
+  }
+
+  // 3. PG* / POSTGRES_* standard keys
+  const pgHost = envMap.PGHOST || envMap.POSTGRES_HOST || '';
+  const pgDb = envMap.PGDATABASE || envMap.POSTGRES_DB || '';
+  const pgUser = envMap.PGUSER || envMap.POSTGRES_USER || '';
+  const pgPass = envMap.PGPASSWORD || envMap.POSTGRES_PASSWORD || '';
+  const pgPort = Number(envMap.PGPORT || envMap.POSTGRES_PORT) || 5432;
+  const pgSsl = (envMap.PGSSLMODE || '').toLowerCase();
+  if (pgHost || pgDb) {
+    const host = pgHost || 'localhost';
+    const database = pgDb || 'postgres';
+    const sig = `postgres:${host}:${pgPort}/${database}@${pgUser}`;
+    if (!seenSignatures.has(sig)) {
+      seenSignatures.add(sig);
+      pushConn('PG_ENV', {
+        driver: 'postgres',
+        host,
+        port: pgPort,
+        database,
+        username: pgUser,
+        password: pgPass,
+        ssl: pgSsl === 'require' || pgSsl === 'verify-ca' || pgSsl === 'verify-full',
+        sslRejectUnauthorized: pgSsl === 'verify-ca' || pgSsl === 'verify-full',
+      });
+    }
+  }
+
+  // 4. MYSQL_* standard keys
+  const myHost = envMap.MYSQL_HOST || '';
+  const myDb = envMap.MYSQL_DATABASE || envMap.MYSQL_DB || '';
+  const myUser = envMap.MYSQL_USER || envMap.MYSQL_USERNAME || '';
+  const myPass = envMap.MYSQL_PASSWORD || envMap.MYSQL_ROOT_PASSWORD || '';
+  const myPort = Number(envMap.MYSQL_PORT) || 3306;
+  if (myHost || myDb) {
+    const host = myHost || 'localhost';
+    const sig = `mysql:${host}:${myPort}/${myDb}@${myUser}`;
+    if (!seenSignatures.has(sig)) {
+      seenSignatures.add(sig);
+      pushConn('MYSQL_ENV', {
+        driver: 'mysql',
+        host,
+        port: myPort,
+        database: myDb,
+        username: myUser,
+        password: myPass,
+        ssl: false,
+      });
+    }
+  }
+
+  // 5. REDIS_* standard keys
+  const rdHost = envMap.REDIS_HOST || '';
+  const rdPort = Number(envMap.REDIS_PORT) || 6379;
+  const rdPass = envMap.REDIS_PASSWORD || '';
+  const rdUser = envMap.REDIS_USERNAME || '';
+  const rdDb = String(envMap.REDIS_DB || '0').trim() || '0';
+  const rdTls = ['1', 'true', 'yes'].includes(String(envMap.REDIS_TLS || '').toLowerCase());
+  if (rdHost) {
+    const sig = `redis:${rdHost}:${rdPort}/${rdDb}@${rdUser}`;
+    if (!seenSignatures.has(sig)) {
+      seenSignatures.add(sig);
+      pushConn('REDIS_ENV', {
+        driver: 'redis',
+        host: rdHost,
+        port: rdPort,
+        database: rdDb,
+        username: rdUser,
+        password: rdPass,
+        ssl: rdTls,
+      });
+    }
+  }
+
+  return results;
+}
+
+export function discoverWorkspaceConnections(workspaces = []) {
+  const list = Array.isArray(workspaces) ? workspaces : [workspaces];
+  const discovered = [];
+  const seenIds = new Set();
+  const seenSqlitePaths = new Set();
+
+  for (const wsRaw of list) {
+    if (!wsRaw || !existsSync(wsRaw)) continue;
+    let ws;
+    try {
+      if (!statSync(wsRaw).isDirectory()) continue;
+      ws = resolve(wsRaw);
+    } catch {
+      continue;
+    }
+
+    // Check root .env variants
+    const envFiles = [];
+    for (const fname of ['.env', '.env.local', '.env.development']) {
+      const full = join(ws, fname);
+      if (existsSync(full)) envFiles.push(full);
+    }
+
+    // Check immediate 1-level child dirs for .env and sqlite files
+    let rootEntries = [];
+    try {
+      rootEntries = readdirSync(ws, { withFileTypes: true });
+    } catch {
+      rootEntries = [];
+    }
+
+    let subDirScanned = 0;
+    for (const ent of rootEntries) {
+      if (ent.isFile() && SQLITE_EXTS.has(extname(ent.name).toLowerCase())) {
+        const full = join(ws, ent.name);
+        seenSqlitePaths.add(full);
+      } else if (ent.isDirectory() && !ent.name.startsWith('.') && !SKIP_SCAN_DIRS.has(ent.name)) {
+        subDirScanned++;
+        if (subDirScanned > 16) continue;
+        const sub = join(ws, ent.name);
+        const subEnv = join(sub, '.env');
+        if (existsSync(subEnv)) envFiles.push(subEnv);
+
+        if (['data', 'db', 'database', 'storage', 'prisma'].includes(ent.name.toLowerCase())) {
+          try {
+            for (const subEnt of readdirSync(sub, { withFileTypes: true })) {
+              if (subEnt.isFile() && SQLITE_EXTS.has(extname(subEnt.name).toLowerCase())) {
+                seenSqlitePaths.add(join(sub, subEnt.name));
+              }
+            }
+          } catch {
+            // Skip unreadable subdir
+          }
+        }
+      }
+    }
+
+    for (const envPath of envFiles) {
+      try {
+        const st = statSync(envPath);
+        if (!st.isFile() || st.size > 256 * 1024) continue;
+        const text = readFileSync(envPath, 'utf-8');
+        const map = parseDotEnv(text);
+        const found = extractConnectionsFromEnvMap(map, envPath, ws);
+        for (const conn of found) {
+          if (conn.driver === 'sqlite' && conn.filePath) {
+            seenSqlitePaths.delete(conn.filePath); // prefer .env entry over duplicate bare file entry
+          }
+          if (!seenIds.has(conn.id)) {
+            seenIds.add(conn.id);
+            discovered.push(conn);
+          }
+        }
+      } catch {
+        // Ignore unreadable .env
+      }
+    }
+
+    for (const dbFile of seenSqlitePaths) {
+      if (!dbFile.startsWith(ws)) continue;
+      const id = `file-${stableHash(dbFile)}`;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      const rel = relative(ws, dbFile) || basename(dbFile);
+      discovered.push({
+        id,
+        label: basename(dbFile),
+        driver: 'sqlite',
+        source: 'file',
+        sourceFile: dbFile,
+        sourceRel: rel,
+        workspace: ws,
+        host: '',
+        port: 0,
+        database: basename(dbFile),
+        username: '',
+        password: '',
+        ssl: false,
+        filePath: dbFile,
+        hasPassword: false,
+      });
+    }
+  }
+
+  return discovered;
+}
+
+export function sanitizeConnection(conn) {
+  return {
+    id: conn.id,
+    label: conn.label,
+    driver: conn.driver,
+    source: conn.source,
+    sourceRel: conn.sourceRel || '',
+    workspace: conn.workspace || '',
+    host: conn.host || '',
+    port: conn.port || 0,
+    database: conn.database || '',
+    username: conn.username || '',
+    ssl: Boolean(conn.ssl),
+    sslRejectUnauthorized: Boolean(conn.sslRejectUnauthorized),
+    filePath: conn.filePath || '',
+    hasPassword: Boolean(conn.hasPassword),
+  };
+}
+
+// ---- Import parsers (pgAdmin servers.json, DBeaver data-sources.json, URI lines) ----
+export function parseImportPayload(format, rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) throw new Error('Import content is empty.');
+
+  if (format === 'uri') {
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    const items = [];
+    for (const line of lines) {
+      const parsed = parseConnectionUri(line);
+      items.push({
+        label: parsed.driver === 'sqlite' ? basename(parsed.filePath) : `${parsed.database}@${parsed.host}`,
+        ...parsed,
+      });
+    }
+    if (!items.length) throw new Error('No valid database URIs found.');
+    return items;
+  }
+
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error('Invalid JSON content.');
+  }
+
+  const items = [];
+  if (format === 'pgadmin' || (json && typeof json.Servers === 'object')) {
+    const servers = json?.Servers || {};
+    for (const s of Object.values(servers)) {
+      if (!s || typeof s !== 'object' || !s.Host) continue;
+      items.push({
+        label: String(s.Name || `${s.MaintenanceDB || 'postgres'}@${s.Host}`).slice(0, 80),
+        driver: 'postgres',
+        host: String(s.Host),
+        port: Number(s.Port) || 5432,
+        database: String(s.MaintenanceDB || 'postgres'),
+        username: String(s.Username || ''),
+        password: '',
+        ssl: ['require', 'verify-ca', 'verify-full'].includes(String(s.SSLMode || '').toLowerCase()),
+        sslRejectUnauthorized: ['verify-ca', 'verify-full'].includes(String(s.SSLMode || '').toLowerCase()),
+        filePath: '',
+      });
+    }
+  } else if (format === 'dbeaver' || (json && typeof json.connections === 'object')) {
+    const conns = json?.connections || {};
+    for (const c of Object.values(conns)) {
+      if (!c || typeof c !== 'object') continue;
+      const prov = String(c.provider || c.driver || '').toLowerCase();
+      const cfg = c.configuration || {};
+      if (prov.includes('postgres')) {
+        items.push({
+          label: String(c.name || cfg.database || cfg.host || 'PostgreSQL').slice(0, 80),
+          driver: 'postgres',
+          host: String(cfg.host || 'localhost'),
+          port: Number(cfg.port) || 5432,
+          database: String(cfg.database || 'postgres'),
+          username: String(cfg.user || ''),
+          password: '',
+          ssl: Boolean(cfg.handlers?.ssl?.enabled),
+          filePath: '',
+        });
+      } else if (prov.includes('mysql') || prov.includes('mariadb')) {
+        items.push({
+          label: String(c.name || cfg.database || cfg.host || 'MySQL').slice(0, 80),
+          driver: 'mysql',
+          host: String(cfg.host || 'localhost'),
+          port: Number(cfg.port) || 3306,
+          database: String(cfg.database || ''),
+          username: String(cfg.user || ''),
+          password: '',
+          ssl: Boolean(cfg.handlers?.ssl?.enabled),
+          filePath: '',
+        });
+      } else if (prov.includes('redis')) {
+        items.push({
+          label: String(c.name || cfg.host || 'Redis').slice(0, 80),
+          driver: 'redis',
+          host: String(cfg.host || '127.0.0.1'),
+          port: Number(cfg.port) || 6379,
+          database: String(cfg.database || '0'),
+          username: String(cfg.user || ''),
+          password: '',
+          ssl: Boolean(cfg.handlers?.ssl?.enabled),
+          filePath: '',
+        });
+      } else if (prov.includes('sqlite') && cfg.database) {
+        items.push({
+          label: String(c.name || basename(String(cfg.database))).slice(0, 80),
+          driver: 'sqlite',
+          host: '',
+          port: 0,
+          database: basename(String(cfg.database)),
+          username: '',
+          password: '',
+          ssl: false,
+          filePath: resolve(String(cfg.database)),
+        });
+      }
+    }
+  }
+
+  if (!items.length) {
+    throw new Error('No supported PostgreSQL, MySQL, Redis, or SQLite connections found in file.');
+  }
+  return items;
+}
+
+// ---- Saved connections persistence (no plaintext passwords on disk) ----
+export class DbConnectionStore {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    this.filePath = join(dataDir, 'db_connections.json');
+  }
+
+  _loadRaw() {
+    try {
+      if (!existsSync(this.filePath)) return [];
+      const parsed = JSON.parse(readFileSync(this.filePath, 'utf-8'));
+      return Array.isArray(parsed?.connections) ? parsed.connections : [];
+    } catch {
+      return [];
+    }
+  }
+
+  _saveRaw(connections) {
+    writeJsonAtomic(this.filePath, { version: 1, connections }, { mode: 0o600, dirMode: 0o700 });
+  }
+
+  listSaved() {
+    return this._loadRaw().map((c) => sanitizeConnection({ ...c, source: 'saved' }));
+  }
+
+  findSavedById(id) {
+    const found = this._loadRaw().find((c) => c.id === id);
+    return found ? { ...found, source: 'saved' } : null;
+  }
+
+  saveConnection(input) {
+    let spec = {
+      driver: input.driver,
+      host: input.host || '',
+      port: Number(input.port) || 0,
+      database: input.database || '',
+      username: input.username || '',
+      password: input.password || '',
+      ssl: Boolean(input.ssl),
+      sslRejectUnauthorized: Boolean(input.sslRejectUnauthorized),
+      filePath: input.filePath || '',
+    };
+
+    if (input.uri && String(input.uri).trim()) {
+      const parsed = parseConnectionUri(input.uri);
+      spec = {
+        ...parsed,
+        password: input.password || parsed.password || '',
+      };
+    }
+
+    if (!['postgres', 'sqlite', 'mysql', 'redis'].includes(spec.driver)) {
+      throw new Error('Driver must be "postgres", "mysql", "redis", or "sqlite".');
+    }
+
+    if (spec.driver === 'postgres' || spec.driver === 'mysql' || spec.driver === 'redis') {
+      const defaultPort = spec.driver === 'mysql' ? 3306 : spec.driver === 'redis' ? 6379 : 5432;
+      spec.host = String(spec.host || '').trim() || (spec.driver === 'redis' ? '127.0.0.1' : 'localhost');
+      spec.port = Number(spec.port) || defaultPort;
+      if (spec.port < 1 || spec.port > 65535) throw new Error('Port must be between 1 and 65535.');
+      spec.database =
+        String(spec.database || '').trim() ||
+        (spec.driver === 'postgres' ? 'postgres' : spec.driver === 'redis' ? '0' : '');
+      spec.username = String(spec.username || '').trim();
+      spec.filePath = '';
+    } else {
+      const fp = String(spec.filePath || '').trim();
+      if (!fp) throw new Error('SQLite file path is required.');
+      spec.filePath = resolve(fp);
+      spec.database = basename(spec.filePath);
+      spec.host = '';
+      spec.port = 0;
+      spec.username = '';
+      spec.ssl = false;
+    }
+
+    const label =
+      String(input.label || '').trim() ||
+      (spec.driver === 'sqlite'
+        ? basename(spec.filePath)
+        : spec.driver === 'redis'
+          ? `redis@${spec.host}:${spec.port}/${spec.database}`
+          : `${spec.database || spec.driver}@${spec.host}`);
+
+    const list = this._loadRaw();
+    const id = input.id && SAFE_ID_RE.test(input.id) ? input.id : `db-${randomBytes(6).toString('hex')}`;
+    const existingIdx = list.findIndex((c) => c.id === id);
+    const existing = existingIdx >= 0 ? list[existingIdx] : null;
+
+    let hasPassword = Boolean(existing?.hasPassword);
+    if (input.clearPassword) {
+      deleteDbPassword(id);
+      hasPassword = false;
+    } else if (spec.driver !== 'sqlite' && spec.password) {
+      setDbPassword(id, spec.password);
+      hasPassword = true;
+    } else if (spec.driver === 'sqlite') {
+      if (existing?.hasPassword) deleteDbPassword(id);
+      hasPassword = false;
+    }
+
+    const record = {
+      id,
+      label: label.slice(0, 80),
+      driver: spec.driver,
+      source: 'saved',
+      host: spec.host,
+      port: spec.port,
+      database: spec.database,
+      username: spec.username,
+      ssl: spec.ssl,
+      sslRejectUnauthorized: Boolean(spec.sslRejectUnauthorized),
+      filePath: spec.filePath,
+      hasPassword,
+    };
+
+    if (existingIdx >= 0) list[existingIdx] = record;
+    else list.push(record);
+    this._saveRaw(list);
+    return sanitizeConnection(record);
+  }
+
+  deleteConnection(id) {
+    const list = this._loadRaw();
+    const next = list.filter((c) => c.id !== id);
+    if (next.length === list.length) throw new Error('Saved database connection not found.');
+    this._saveRaw(next);
+    deleteDbPassword(id);
+    return { deleted: id };
+  }
+
+  importMany(format, rawText) {
+    const parsed = parseImportPayload(format, rawText);
+    const saved = [];
+    for (const item of parsed) {
+      saved.push(this.saveConnection(item));
+    }
+    return { imported: saved.length, connections: saved };
+  }
+}
+
+function formatSqliteLiteral(val) {
+  if (val === null || val === undefined) return 'NULL';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
+  if (typeof val === 'bigint') return String(val);
+  if (typeof val === 'boolean') return val ? '1' : '0';
+  if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+    return `X'${Buffer.from(val).toString('hex')}'`;
+  }
+  return `'${String(val).replace(/'/g, "''")}'`;
+}
+
+function bindSqliteParams(sql, params) {
+  if (!params || params.length === 0) return sql;
+  let idx = 0;
+  let out = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      out += ch;
+    } else if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      out += ch;
+    } else if (ch === '?' && !inSingle && !inDouble && idx < params.length) {
+      out += formatSqliteLiteral(params[idx++]);
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+let cachedSqliteCli = undefined;
+function findSqliteCli() {
+  if (cachedSqliteCli !== undefined) return cachedSqliteCli;
+  if (process.platform !== 'win32' && existsSync('/usr/bin/sqlite3')) {
+    cachedSqliteCli = '/usr/bin/sqlite3';
+    return cachedSqliteCli;
+  }
+  const bin = process.platform === 'win32' ? 'sqlite3.exe' : 'sqlite3';
+  const res = spawnSync(bin, ['--version'], { stdio: 'ignore', timeout: 2000 });
+  cachedSqliteCli = !res.error && res.status === 0 ? bin : null;
+  return cachedSqliteCli;
+}
+
+export class CliSqliteDatabaseSync {
+  constructor(filePath, { readOnly = false } = {}) {
+    this.filePath = filePath;
+    this.readOnly = Boolean(readOnly);
+    this.sqliteBin = findSqliteCli() || (process.platform === 'win32' ? 'sqlite3.exe' : 'sqlite3');
+    if (!this.readOnly && filePath && filePath !== ':memory:' && !existsSync(filePath)) {
+      writeFileSync(filePath, '');
+    }
+  }
+
+  // Async (unlike node:sqlite): a sync spawn here would block the whole server event loop, terminals included.
+  _run(args, input) {
+    const finalArgs = this.readOnly ? ['-readonly', ...args] : args;
+    return new Promise((resolve, reject) => {
+      const child = execFile(
+        this.sqliteBin,
+        finalArgs,
+        { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, timeout: 15000 },
+        (err, stdout) =>
+          err
+            ? reject(
+                friendlyCliError(
+                  err,
+                  this.sqliteBin,
+                  'Install sqlite3 on PATH or use Node.js 22.5+ (node:sqlite).',
+                ),
+              )
+            : resolve(stdout.trim()),
+      );
+      child.stdin.on('error', () => {}); // early exit surfaces through the callback
+      child.stdin.end(input);
+    });
+  }
+
+  async exec(sql) {
+    await this._run([this.filePath], `${sql}\n`);
+  }
+
+  prepare(sql) {
+    const db = this;
+    const isReader = isReadOnlySql(sql) || /\bRETURNING\b/i.test(sql);
+    return {
+      isReader,
+      async all(...params) {
+        const bound = bindSqliteParams(sql, params);
+        const stdout = await db._run(['-json', db.filePath], `${bound};\n`);
+        if (!stdout) return [];
+        return JSON.parse(stdout);
+      },
+      async get(...params) {
+        return (await this.all(...params))[0];
+      },
+      async run(...params) {
+        const bound = bindSqliteParams(sql, params);
+        const stdout = await db._run(
+          ['-json', db.filePath],
+          `${bound};\nSELECT changes() AS changes, last_insert_rowid() AS lastInsertRowid;\n`,
+        );
+        if (!stdout) return { changes: 0, lastInsertRowid: 0 };
+        const parsed = JSON.parse(stdout);
+        const row = Array.isArray(parsed) ? parsed[parsed.length - 1] : {};
+        return {
+          changes: Number(row?.changes ?? 0),
+          lastInsertRowid: Number(row?.lastInsertRowid ?? 0),
+        };
+      },
+    };
+  }
+
+  close() {}
+}
+
+export async function loadSqliteModule() {
+  try {
+    return await import('node:sqlite');
+  } catch (err) {
+    if (findSqliteCli()) {
+      return { DatabaseSync: CliSqliteDatabaseSync };
+    }
+    throw new Error(
+      `SQLite driver requires Node.js 26+ with node:sqlite or sqlite3 CLI (running ${process.version}). ${err?.message || ''}`.trim(),
+    );
+  }
+}
+
+// ---- Lazy DB driver manager (pg + mysql2 + redis + node:sqlite / sqlite3 CLI fallback) ----
+export class DbManager {
+  constructor(store) {
+    this.store = store;
+    this.envCache = new Map(); // id -> full discovered connection (with sourceFile)
+    this.activeClients = new Map(); // id -> { driver, client, timer, connectedAt }
+    this._connecting = new Map(); // id -> in-flight connect promise
+    this._pgMod = null;
+    this._mysqlMod = null;
+    this._sqliteMod = null;
+  }
+
+  async _loadPg() {
+    if (!this._pgMod) {
+      this._pgMod = await import('pg');
+    }
+    return this._pgMod;
+  }
+
+  async _loadMysql() {
+    if (!this._mysqlMod) {
+      this._mysqlMod = await import('mysql2/promise');
+    }
+    return this._mysqlMod;
+  }
+
+  async _loadSqlite() {
+    if (!this._sqliteMod) {
+      this._sqliteMod = await loadSqliteModule();
+    }
+    return this._sqliteMod;
+  }
+
+  listConnections(workspaces = []) {
+    const discovered = discoverWorkspaceConnections(workspaces);
+    this.envCache.clear();
+    for (const c of discovered) {
+      this.envCache.set(c.id, c);
+    }
+    const saved = this.store.listSaved();
+    const all = [
+      ...discovered.map((c) => ({
+        ...sanitizeConnection(c),
+        connected: this.activeClients.has(c.id),
+      })),
+      ...saved.map((c) => ({
+        ...c,
+        connected: this.activeClients.has(c.id),
+      })),
+    ];
+    return {
+      connections: all,
+      nodeVersion: process.version,
+      sqliteSupported:
+        Number(process.versions.node.split('.')[0]) >= 22 || Boolean(findSqliteCli()),
+    };
+  }
+
+  _resolveConnection(connId, workspaces = []) {
+    if (!connId) throw new Error('Connection ID is required.');
+    // Saved connection: fetch password lazily from Keychain
+    const saved = this.store.findSavedById(connId);
+    if (saved) {
+      const password = saved.hasPassword ? getDbPassword(saved.id) || '' : '';
+      return { ...saved, password };
+    }
+    // Discovered .env / file connection: scan workspace only on cache miss (re-read sourceFile below for .env edits)
+    if (!this.envCache.has(connId) && workspaces?.length) {
+      const fresh = discoverWorkspaceConnections(workspaces);
+      for (const c of fresh) this.envCache.set(c.id, c);
+    }
+    const cached = this.envCache.get(connId);
+    if (!cached) {
+      throw new Error('Database connection not found. Refresh the Database panel and try again.');
+    }
+    // Re-read .env dynamically for env-sourced connections
+    if (cached.source === 'env' && cached.sourceFile && existsSync(cached.sourceFile)) {
+      try {
+        const map = parseDotEnv(readFileSync(cached.sourceFile, 'utf-8'));
+        const reparsed = extractConnectionsFromEnvMap(map, cached.sourceFile, cached.workspace);
+        const match = reparsed.find((c) => c.id === connId);
+        if (match) {
+          this.envCache.set(connId, match);
+          return match;
+        }
+      } catch {
+        // Fallback to cached snapshot
+      }
+    }
+    return cached;
+  }
+
+  _touchIdleTimer(connId) {
+    const entry = this.activeClients.get(connId);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      this.disconnect(connId).catch(() => {});
+    }, IDLE_DISCONNECT_MS);
+    entry.timer.unref?.();
+  }
+
+  async _connectDedup(connId, driver, isAlive, openFn) {
+    const existing = this.activeClients.get(connId);
+    if (existing && existing.driver === driver && isAlive(existing)) {
+      this._touchIdleTimer(connId);
+      return existing.client;
+    }
+    const inflight = this._connecting.get(connId);
+    if (inflight) return inflight;
+    const p = (async () => {
+      const stale = this.activeClients.get(connId);
+      if (stale) await this.disconnect(connId);
+      const entry = await openFn();
+      this.activeClients.set(connId, entry);
+      this._touchIdleTimer(connId);
+      return entry.client;
+    })().finally(() => {
+      if (this._connecting.get(connId) === p) this._connecting.delete(connId);
+    });
+    this._connecting.set(connId, p);
+    return p;
+  }
+
+  async _openPgClient(conn) {
+    const pg = await this._loadPg();
+    const Client = pg.Client || pg.default?.Client;
+    const client = new Client({
+      host: conn.host || 'localhost',
+      port: conn.port || 5432,
+      database: conn.database || 'postgres',
+      user: conn.username || undefined,
+      password: conn.password ?? '',
+      ssl: conn.ssl ? { rejectUnauthorized: Boolean(conn.sslRejectUnauthorized) } : false,
+      connectionTimeoutMillis: PG_CONNECT_TIMEOUT_MS,
+      statement_timeout: PG_STATEMENT_TIMEOUT_MS,
+      query_timeout: PG_STATEMENT_TIMEOUT_MS,
+      types: {
+        // date, time, timestamp, timestamptz, timetz: show exactly what the server stores
+        getTypeParser: (oid, format) =>
+          [1082, 1083, 1114, 1184, 1266].includes(oid) && format !== 'binary'
+            ? (v) => v
+            : (pg.types || pg.default?.types).getTypeParser(oid, format),
+      },
+    });
+    await client.connect();
+    return client;
+  }
+
+  async _getPgClient(conn) {
+    return this._connectDedup(conn.id, 'postgres', (e) => !e.broken, async () => {
+      const client = await this._openPgClient(conn);
+      const entry = { driver: 'postgres', client, timer: null, broken: false, connectedAt: Date.now() };
+      client.on('error', () => {
+        entry.broken = true;
+        if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
+        if (entry.timer) clearTimeout(entry.timer);
+      });
+      client.on('end', () => {
+        entry.broken = true;
+        if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
+        if (entry.timer) clearTimeout(entry.timer);
+      });
+      return entry;
+    });
+  }
+
+  async _getSqliteDb(conn) {
+    return this._connectDedup(conn.id, 'sqlite', () => true, async () => {
+      const fp = conn.filePath;
+      if (!fp || !existsSync(fp) || !statSync(fp).isFile()) {
+        throw new Error(`SQLite database file not found: ${fp || '(empty path)'}`);
+      }
+      const { DatabaseSync } = await this._loadSqlite();
+      const db = new DatabaseSync(fp);
+      return { driver: 'sqlite', client: db, timer: null, broken: false, connectedAt: Date.now() };
+    });
+  }
+
+  /** Opens a separate, uncached handle that SQLite itself refuses to write through. */
+  async _openReadOnlySqliteDb(conn) {
+    const fp = conn.filePath;
+    if (!fp || !existsSync(fp) || !statSync(fp).isFile()) {
+      throw new Error(`SQLite database file not found: ${fp || '(empty path)'}`);
+    }
+    const { DatabaseSync } = await this._loadSqlite();
+    const db = new DatabaseSync(fp, { readOnly: true });
+    // node:sqlite < 22.12 ignores readOnly; query_only blocks writes on that connection either way.
+    // (The CLI fallback passes -readonly per call instead.)
+    if (!(db instanceof CliSqliteDatabaseSync)) db.exec('PRAGMA query_only = ON;');
+    return db;
+  }
+
+  /** Runs fn inside a READ ONLY transaction that is always rolled back. */
+  async _inReadOnlyTxn(driver, client, fn) {
+    const begin = driver === 'mysql' ? 'START TRANSACTION READ ONLY' : 'BEGIN TRANSACTION READ ONLY';
+    await client.query(begin);
+    try {
+      return await fn();
+    } finally {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+  }
+
+  async _openMysqlClient(conn, { multipleStatements = true } = {}) {
+    const mysql = await this._loadMysql();
+    const createConnection = mysql.createConnection || mysql.default?.createConnection;
+    return createConnection({
+      host: conn.host || 'localhost',
+      port: conn.port || 3306,
+      database: conn.database || undefined,
+      user: conn.username || undefined,
+      password: conn.password ?? '',
+      ssl: conn.ssl ? { rejectUnauthorized: Boolean(conn.sslRejectUnauthorized) } : undefined,
+      connectTimeout: PG_CONNECT_TIMEOUT_MS,
+      multipleStatements,
+      dateStrings: true,
+    });
+  }
+
+  async _getMysqlClient(conn) {
+    return this._connectDedup(conn.id, 'mysql', (e) => !e.broken, async () => {
+      const client = await this._openMysqlClient(conn, { multipleStatements: true });
+      const entry = { driver: 'mysql', client, timer: null, broken: false, connectedAt: Date.now() };
+      client.on('error', () => {
+        entry.broken = true;
+        if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
+        if (entry.timer) clearTimeout(entry.timer);
+      });
+      client.on('end', () => {
+        entry.broken = true;
+        if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
+        if (entry.timer) clearTimeout(entry.timer);
+      });
+      return entry;
+    });
+  }
+
+  async _getRedisClient(conn) {
+    return this._connectDedup(conn.id, 'redis', (e) => !e.broken && !e.client.closed, async () => {
+      const client = new RedisClient({
+        host: conn.host || '127.0.0.1',
+        port: conn.port || 6379,
+        username: conn.username || '',
+        password: conn.password ?? '',
+        database: conn.database || '0',
+        tls: Boolean(conn.ssl),
+        rejectUnauthorized: Boolean(conn.sslRejectUnauthorized),
+        timeoutMs: PG_CONNECT_TIMEOUT_MS,
+      });
+      const entry = { driver: 'redis', client, timer: null, broken: false, connectedAt: Date.now() };
+      client.onError = () => {
+        entry.broken = true;
+        if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
+        if (entry.timer) clearTimeout(entry.timer);
+      };
+      await client.connect();
+      return entry;
+    });
+  }
+
+  async disconnect(connId) {
+    const entry = this.activeClients.get(connId);
+    if (!entry) return { disconnected: false };
+    this.activeClients.delete(connId);
+    if (entry.timer) clearTimeout(entry.timer);
+    try {
+      if (entry.driver === 'postgres' || entry.driver === 'mysql') await entry.client.end();
+      else if (entry.driver === 'sqlite' || entry.driver === 'redis') entry.client.close();
+    } catch {
+      // Ignore close errors
+    }
+    return { disconnected: true };
+  }
+
+  async closeAll() {
+    const ids = [...this.activeClients.keys()];
+    await Promise.all(ids.map((id) => this.disconnect(id)));
+  }
+
+  async testConnection(connId, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    const t0 = Date.now();
+    if (conn.driver === 'postgres') {
+      const client = await this._getPgClient(conn);
+      const res = await client.query('SELECT version() AS ver, current_database() AS db');
+      const row = res.rows[0] || {};
+      return {
+        ok: true,
+        driver: 'postgres',
+        database: row.db || conn.database,
+        serverVersion: String(row.ver || '').split(',')[0],
+        durationMs: Date.now() - t0,
+      };
+    }
+    if (conn.driver === 'mysql') {
+      const client = await this._getMysqlClient(conn);
+      const [rows] = await client.query('SELECT VERSION() AS ver, DATABASE() AS db');
+      const row = rows[0] || {};
+      return {
+        ok: true,
+        driver: 'mysql',
+        database: row.db || conn.database || '',
+        serverVersion: `MySQL ${row.ver || ''}`.trim(),
+        durationMs: Date.now() - t0,
+      };
+    }
+    if (conn.driver === 'redis') {
+      const client = await this._getRedisClient(conn);
+      await client.command('PING');
+      let ver = 'Redis';
+      try {
+        const info = await client.command('INFO', 'server');
+        const m = String(info || '').match(/redis_version:([^\r\n]+)/);
+        if (m) ver = `Redis ${m[1].trim()}`;
+      } catch {
+        // INFO may be restricted by ACL
+      }
+      return {
+        ok: true,
+        driver: 'redis',
+        database: `db${conn.database || '0'}`,
+        serverVersion: ver,
+        durationMs: Date.now() - t0,
+      };
+    }
+    const db = await this._getSqliteDb(conn);
+    const row = await db.prepare('SELECT sqlite_version() AS ver').get();
+    return {
+      ok: true,
+      driver: 'sqlite',
+      database: conn.database,
+      serverVersion: `SQLite ${row?.ver || ''}`.trim(),
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  async listTables(connId, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    const t0 = Date.now();
+    if (conn.driver === 'postgres') {
+      const client = await this._getPgClient(conn);
+      const res = await client.query(`
+        SELECT
+          t.table_schema AS schema,
+          t.table_name AS name,
+          t.table_type AS type,
+          COALESCE(c.reltuples::bigint, -1) AS approx_rows
+        FROM information_schema.tables t
+        LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = t.table_schema
+        LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name
+        WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema')
+        ORDER BY (CASE WHEN t.table_schema = 'public' THEN 0 ELSE 1 END), t.table_schema, t.table_type, t.table_name
+      `);
+      return {
+        connId: conn.id,
+        driver: 'postgres',
+        tables: res.rows.map((r) => ({
+          schema: r.schema,
+          name: r.name,
+          type: r.type === 'VIEW' ? 'view' : 'table',
+          approxRows: Number(r.approx_rows) >= 0 ? Number(r.approx_rows) : null,
+        })),
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    if (conn.driver === 'mysql') {
+      const client = await this._getMysqlClient(conn);
+      const targetDb = conn.database || '';
+      const [rows] = targetDb
+        ? await client.query(
+            `SELECT TABLE_SCHEMA AS \`schema\`, TABLE_NAME AS name, TABLE_TYPE AS type, TABLE_ROWS AS approx_rows
+             FROM information_schema.tables
+             WHERE TABLE_SCHEMA = ?
+             ORDER BY TABLE_TYPE, TABLE_NAME`,
+            [targetDb],
+          )
+        : await client.query(
+            `SELECT TABLE_SCHEMA AS \`schema\`, TABLE_NAME AS name, TABLE_TYPE AS type, TABLE_ROWS AS approx_rows
+             FROM information_schema.tables
+             WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+             ORDER BY TABLE_SCHEMA, TABLE_TYPE, TABLE_NAME`,
+          );
+      return {
+        connId: conn.id,
+        driver: 'mysql',
+        tables: rows.map((r) => ({
+          schema: String(r.schema || targetDb),
+          name: String(r.name),
+          type: String(r.type || '').toUpperCase().includes('VIEW') ? 'view' : 'table',
+          approxRows: r.approx_rows != null && Number(r.approx_rows) >= 0 ? Number(r.approx_rows) : null,
+        })),
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    if (conn.driver === 'redis') {
+      const client = await this._getRedisClient(conn);
+      const scanRes = await client.command('SCAN', '0', 'MATCH', '*', 'COUNT', '200');
+      const keys = Array.isArray(scanRes?.[1]) ? scanRes[1].slice(0, 200) : [];
+      const dbLabel = `db${conn.database || '0'}`;
+      const tables = [];
+      for (const key of keys) {
+        let keyType = 'key';
+        try {
+          keyType = String((await client.command('TYPE', key)) || 'key');
+        } catch {
+          // keep default
+        }
+        tables.push({
+          schema: dbLabel,
+          name: String(key),
+          type: keyType,
+          approxRows: null,
+        });
+      }
+      tables.sort((a, b) => a.name.localeCompare(b.name));
+      return {
+        connId: conn.id,
+        driver: 'redis',
+        tables,
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    const db = await this._getSqliteDb(conn);
+    const rows = await db
+      .prepare(
+        `SELECT name, type FROM sqlite_master
+         WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+         ORDER BY type, name`,
+      )
+      .all();
+    return {
+      connId: conn.id,
+      driver: 'sqlite',
+      tables: rows.map((r) => ({
+        schema: 'main',
+        name: String(r.name),
+        type: r.type === 'view' ? 'view' : 'table',
+        approxRows: null,
+      })),
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  async _getTableSchemaForConn(conn, { schema = 'public', table }) {
+    const t0 = Date.now();
+
+    if (conn.driver === 'postgres') {
+      const client = await this._getPgClient(conn);
+      const targetSchema = schema || 'public';
+      const colRes = await client.query(
+        `
+        SELECT
+          c.column_name AS name,
+          c.data_type AS type,
+          c.udt_name AS udt,
+          c.character_maximum_length AS max_len,
+          c.is_nullable = 'YES' AS nullable,
+          c.column_default AS default_val,
+          c.is_identity = 'YES' AS is_identity,
+          c.is_generated = 'ALWAYS' AS is_generated,
+          -- pg_catalog instead of information_schema.table_constraints: the latter hides constraints
+          -- unless the current role owns the table or holds a non-SELECT privilege on it.
+          EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_index i
+            JOIN pg_catalog.pg_class cl ON cl.oid = i.indrelid
+            JOIN pg_catalog.pg_namespace ns ON ns.oid = cl.relnamespace
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = cl.oid AND a.attnum = ANY (i.indkey)
+            WHERE i.indisprimary
+              AND ns.nspname = c.table_schema
+              AND cl.relname = c.table_name
+              AND a.attname = c.column_name
+          ) AS is_pk
+        FROM information_schema.columns c
+        WHERE c.table_schema = $1 AND c.table_name = $2
+        ORDER BY c.ordinal_position
+        `,
+        [targetSchema, table],
+      );
+      const columns = colRes.rows.map((r) => ({
+        name: r.name,
+        type: r.max_len ? `${r.type}(${r.max_len})` : r.type === 'USER-DEFINED' ? r.udt : r.type,
+        nullable: Boolean(r.nullable),
+        defaultVal: r.default_val == null ? null : String(r.default_val),
+        isPk: Boolean(r.is_pk),
+        autoIncrement: Boolean(r.is_identity) || /^nextval\(/i.test(String(r.default_val || '')),
+        generated: Boolean(r.is_generated),
+      }));
+      return { connId: conn.id, schema: targetSchema, table, columns, durationMs: Date.now() - t0 };
+    }
+
+    if (conn.driver === 'mysql') {
+      const client = await this._getMysqlClient(conn);
+      const targetSchema = schema && schema !== 'public' ? schema : conn.database || '';
+      const [rows] = await client.query(
+        `SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, IS_NULLABLE AS nullable,
+                COLUMN_DEFAULT AS default_val, COLUMN_KEY AS col_key, EXTRA AS extra
+         FROM information_schema.columns
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+         ORDER BY ORDINAL_POSITION`,
+        [targetSchema, table],
+      );
+      const columns = rows.map((r) => ({
+        name: String(r.name),
+        type: String(r.type || ''),
+        nullable: String(r.nullable).toUpperCase() === 'YES',
+        defaultVal: r.default_val == null ? null : String(r.default_val),
+        isPk: String(r.col_key).toUpperCase() === 'PRI',
+        autoIncrement: /auto_increment/i.test(String(r.extra || '')),
+        generated: /GENERATED/i.test(String(r.extra || '')) && !/DEFAULT_GENERATED/i.test(String(r.extra || '')),
+      }));
+      return { connId: conn.id, schema: targetSchema, table, columns, durationMs: Date.now() - t0 };
+    }
+
+    if (conn.driver === 'redis') {
+      const client = await this._getRedisClient(conn);
+      const keyType = String((await client.command('TYPE', table)) || 'none');
+      const ttl = Number(await client.command('TTL', table));
+      const columns =
+        keyType === 'hash'
+          ? [
+              { name: 'field', type: 'string', nullable: false, defaultVal: null, isPk: true },
+              { name: 'value', type: 'string', nullable: true, defaultVal: null, isPk: false },
+            ]
+          : keyType === 'zset'
+            ? [
+                { name: 'member', type: 'string', nullable: false, defaultVal: null, isPk: true },
+                { name: 'score', type: 'number', nullable: false, defaultVal: null, isPk: false },
+              ]
+            : keyType === 'list'
+              ? [
+                  { name: 'index', type: 'integer', nullable: false, defaultVal: null, isPk: true },
+                  { name: 'value', type: 'string', nullable: true, defaultVal: null, isPk: false },
+                ]
+              : [
+                  { name: 'key', type: keyType, nullable: false, defaultVal: null, isPk: true },
+                  { name: 'ttl', type: 'integer', nullable: false, defaultVal: String(ttl), isPk: false },
+                  { name: 'value', type: 'string', nullable: true, defaultVal: null, isPk: false },
+                ];
+      return {
+        connId: conn.id,
+        schema: `db${conn.database || '0'}`,
+        table,
+        keyType,
+        ttl,
+        columns,
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    const db = await this._getSqliteDb(conn);
+    const info = await db.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all();
+    const pkCount = info.filter((r) => Number(r.pk) > 0).length;
+    const columns = info.map((r) => ({
+      name: String(r.name),
+      type: String(r.type || 'ANY'),
+      nullable: Number(r.notnull) === 0,
+      defaultVal: r.dflt_value == null ? null : String(r.dflt_value),
+      isPk: Number(r.pk) > 0,
+      // INTEGER PRIMARY KEY is an alias of rowid and auto-assigns on insert
+      autoIncrement: pkCount === 1 && Number(r.pk) > 0 && /^integer$/i.test(String(r.type || '').trim()),
+      generated: false,
+    }));
+    return { connId: conn.id, schema: 'main', table, columns, durationMs: Date.now() - t0 };
+  }
+
+  async getTableSchema(connId, { schema = 'public', table }, workspaces = []) {
+    if (!table) throw new Error('Table name is required.');
+    const conn = this._resolveConnection(connId, workspaces);
+    return this._getTableSchemaForConn(conn, { schema, table });
+  }
+
+  async previewTable(
+    connId,
+    {
+      schema = 'public',
+      table,
+      limit = DEFAULT_PREVIEW_LIMIT,
+      offset = 0,
+      orderBy = '',
+      orderDir = 'ASC',
+      filters = [],
+    },
+    workspaces = [],
+  ) {
+    if (!table) throw new Error('Table name is required.');
+    const conn = this._resolveConnection(connId, workspaces);
+    const safeLimit = clampLimit(limit, DEFAULT_PREVIEW_LIMIT);
+    const safeOffset = clampOffset(offset);
+    const safeDir = String(orderDir || 'ASC').toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+    const t0 = Date.now();
+
+    const schemaRes = await this._getTableSchemaForConn(conn, { schema, table });
+    const validCols = new Set(schemaRes.columns.map((c) => c.name));
+    const orderClause =
+      orderBy && validCols.has(orderBy)
+        ? ` ORDER BY ${conn.driver === 'mysql' ? quoteMysqlIdent(orderBy) : quoteIdent(orderBy)} ${safeDir}`
+        : '';
+
+    if (conn.driver === 'redis') {
+      const client = await this._getRedisClient(conn);
+      const keyType = schemaRes.keyType || 'none';
+      const ttl = schemaRes.ttl ?? -2;
+      let colNames = ['key', 'ttl', 'value'];
+      let rawRows = [];
+      let totalCount = null;
+
+      if (keyType === 'string') {
+        const val = await client.command('GET', table);
+        rawRows = [[table, ttl, val]];
+        totalCount = 1;
+      } else if (keyType === 'hash') {
+        colNames = ['field', 'value'];
+        const pairs = (await client.command('HGETALL', table)) || [];
+        for (let i = 0; i < pairs.length; i += 2) {
+          rawRows.push([pairs[i], pairs[i + 1] ?? null]);
+        }
+        totalCount = rawRows.length;
+        rawRows = rawRows.slice(safeOffset, safeOffset + safeLimit);
+      } else if (keyType === 'list') {
+        colNames = ['index', 'value'];
+        totalCount = Number(await client.command('LLEN', table));
+        const items = (await client.command('LRANGE', table, String(safeOffset), String(safeOffset + safeLimit - 1))) || [];
+        rawRows = items.map((v, i) => [safeOffset + i, v]);
+      } else if (keyType === 'set') {
+        colNames = ['key', 'ttl', 'value'];
+        const members = (await client.command('SMEMBERS', table)) || [];
+        totalCount = members.length;
+        rawRows = members.slice(safeOffset, safeOffset + safeLimit).map((m) => [table, ttl, m]);
+      } else if (keyType === 'zset') {
+        colNames = ['member', 'score'];
+        totalCount = Number(await client.command('ZCARD', table));
+        const pairs =
+          (await client.command('ZRANGE', table, String(safeOffset), String(safeOffset + safeLimit - 1), 'WITHSCORES')) || [];
+        for (let i = 0; i < pairs.length; i += 2) {
+          rawRows.push([pairs[i], pairs[i + 1] ?? null]);
+        }
+      } else {
+        rawRows = [[table, ttl, `(${keyType})`]];
+        totalCount = 0;
+      }
+
+      const packed = packRows(rawRows, colNames, safeLimit);
+      return {
+        connId: conn.id,
+        driver: 'redis',
+        schema: `db${conn.database || '0'}`,
+        table,
+        columns: colNames,
+        schemaColumns: schemaRes.columns,
+        rows: packed.rows,
+        rowCount: packed.rows.length,
+        totalCount,
+        limit: safeLimit,
+        offset: safeOffset,
+        orderBy: '',
+        orderDir: safeDir,
+        truncated: packed.truncated,
+        truncatedReason: packed.truncatedReason,
+        clippedCells: packed.clippedCells,
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    if (conn.driver === 'mysql') {
+      const client = await this._getMysqlClient(conn);
+      const targetSchema = schema && schema !== 'public' ? schema : conn.database || '';
+      const qualified = targetSchema
+        ? `${quoteMysqlIdent(targetSchema)}.${quoteMysqlIdent(table)}`
+        : quoteMysqlIdent(table);
+      const where = buildFilterWhere('mysql', filters, validCols, makePlaceholder('mysql'));
+      const [rows, fields] = await client.query(
+        { sql: `SELECT * FROM ${qualified}${where.sql}${orderClause} LIMIT ? OFFSET ?`, rowsAsArray: true },
+        [...where.params, safeLimit, safeOffset],
+      );
+      const colNames = (fields || []).length
+        ? fields.map((f) => f.name)
+        : schemaRes.columns.map((c) => c.name);
+      const packed = packRows(rows || [], colNames, safeLimit);
+
+      let totalCount = null;
+      try {
+        const [cntRows] = await client.query(`SELECT COUNT(*) AS cnt FROM ${qualified}${where.sql}`, where.params);
+        totalCount = Number(cntRows?.[0]?.cnt ?? 0);
+      } catch {
+        // Ignore count failures
+      }
+
+      return {
+        connId: conn.id,
+        driver: 'mysql',
+        schema: targetSchema,
+        table,
+        columns: colNames,
+        schemaColumns: schemaRes.columns,
+        rows: packed.rows,
+        rowCount: packed.rows.length,
+        totalCount,
+        limit: safeLimit,
+        offset: safeOffset,
+        orderBy: orderClause ? orderBy : '',
+        orderDir: safeDir,
+        truncated: packed.truncated,
+        truncatedReason: packed.truncatedReason,
+        clippedCells: packed.clippedCells,
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    if (conn.driver === 'postgres') {
+      const client = await this._getPgClient(conn);
+      const targetSchema = schema || 'public';
+      const qualified = `${quoteIdent(targetSchema)}.${quoteIdent(table)}`;
+      const ph = makePlaceholder('postgres');
+      const where = buildFilterWhere('postgres', filters, validCols, ph);
+      const limitPh = ph.next();
+      const offsetPh = ph.next();
+      const dataRes = await client.query(
+        `SELECT * FROM ${qualified}${where.sql}${orderClause} LIMIT ${limitPh} OFFSET ${offsetPh}`,
+        [...where.params, safeLimit, safeOffset],
+      );
+      const colNames = dataRes.fields.length
+        ? dataRes.fields.map((f) => f.name)
+        : schemaRes.columns.map((c) => c.name);
+      const packed = packRows(dataRes.rows, colNames, safeLimit);
+
+      let totalCount = null;
+      try {
+        const cntRes = await client.query(`SELECT COUNT(*)::bigint AS cnt FROM ${qualified}${where.sql}`, where.params);
+        totalCount = Number(cntRes.rows[0]?.cnt ?? 0);
+      } catch {
+        // Count may time out on huge tables; keep totalCount null
+      }
+
+      return {
+        connId: conn.id,
+        driver: 'postgres',
+        schema: targetSchema,
+        table,
+        columns: colNames,
+        schemaColumns: schemaRes.columns,
+        rows: packed.rows,
+        rowCount: packed.rows.length,
+        totalCount,
+        limit: safeLimit,
+        offset: safeOffset,
+        orderBy: orderClause ? orderBy : '',
+        orderDir: safeDir,
+        truncated: packed.truncated,
+        truncatedReason: packed.truncatedReason,
+        clippedCells: packed.clippedCells,
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    const db = await this._getSqliteDb(conn);
+    const qualified = quoteIdent(table);
+    const where = buildFilterWhere('sqlite', filters, validCols, makePlaceholder('sqlite'));
+    const stmt = db.prepare(`SELECT * FROM ${qualified}${where.sql}${orderClause} LIMIT ? OFFSET ?`);
+    const stmtCols = stmt.columns ? stmt.columns().map((c) => c.name) : [];
+    const colNames = stmtCols.length ? stmtCols : schemaRes.columns.map((c) => c.name);
+    const iter = stmt.iterate
+      ? stmt.iterate(...where.params, safeLimit, safeOffset)
+      : await stmt.all(...where.params, safeLimit, safeOffset);
+    const blobCols = new Set(
+      (schemaRes.columns || []).filter((c) => /blob/i.test(c.type || '')).map((c) => c.name),
+    );
+    if (Array.isArray(iter) && blobCols.size > 0) {
+      for (const r of iter) {
+        for (const bc of blobCols) {
+          if (typeof r?.[bc] === 'string') {
+            r[bc] = Buffer.from(r[bc], 'latin1');
+          }
+        }
+      }
+    }
+    const packed = packRows(iter, colNames, safeLimit);
+
+    let totalCount = null;
+    try {
+      const cnt = await db.prepare(`SELECT COUNT(*) AS cnt FROM ${qualified}${where.sql}`).get(...where.params);
+      totalCount = Number(cnt?.cnt ?? 0);
+    } catch {
+      // Ignore count failures on virtual tables
+    }
+
+    return {
+      connId: conn.id,
+      driver: 'sqlite',
+      schema: 'main',
+      table,
+      columns: colNames,
+      schemaColumns: schemaRes.columns,
+      rows: packed.rows,
+      rowCount: packed.rows.length,
+      totalCount,
+      limit: safeLimit,
+      offset: safeOffset,
+      orderBy: orderClause ? orderBy : '',
+      orderDir: safeDir,
+      truncated: packed.truncated,
+      truncatedReason: packed.truncatedReason,
+      clippedCells: packed.clippedCells,
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  async _getEditContext(conn, { schema = 'public', table }) {
+    if (!table) throw new Error('Table name is required.');
+    const schemaRes = await this._getTableSchemaForConn(conn, { schema, table });
+    if (!schemaRes.columns.length) {
+      throw new Error(`Table "${table}" was not found or has no columns.`);
+    }
+    const q = identQuoterFor(conn.driver);
+    let targetSchema;
+    let qualified;
+    if (conn.driver === 'postgres') {
+      targetSchema = schema || 'public';
+      qualified = `${quoteIdent(targetSchema)}.${quoteIdent(table)}`;
+    } else if (conn.driver === 'mysql') {
+      targetSchema = schema && schema !== 'public' ? schema : conn.database || '';
+      qualified = targetSchema ? `${quoteMysqlIdent(targetSchema)}.${quoteMysqlIdent(table)}` : quoteMysqlIdent(table);
+    } else {
+      targetSchema = 'main';
+      qualified = quoteIdent(table);
+    }
+    const colMap = new Map(schemaRes.columns.map((c) => [c.name, c]));
+    const pkCols = schemaRes.columns.filter((c) => c.isPk);
+    return { schemaRes, q, targetSchema, qualified, colMap, pkCols };
+  }
+
+  _buildPkWhere(ctx, driver, pkFilters, ph) {
+    const { q, pkCols, table } = ctx;
+    if (pkCols.length === 0) {
+      throw new Error(
+        `Table "${table}" has no primary key. Row editing is disabled to prevent multi-row corruption.`,
+      );
+    }
+    const params = [];
+    const groups = pkFilters.map((filter) => {
+      const parts = pkCols.map((pk) => {
+        if (isPkValueMissing(filter, pk.name)) {
+          throw new Error(`Missing primary key value for "${pk.name}".`);
+        }
+        params.push(coerceValueForColumn(pk, filter[pk.name], driver));
+        return `${q(pk.name)} = ${ph.next()}`;
+      });
+      return parts.length === 1 ? parts[0] : `(${parts.join(' AND ')})`;
+    });
+    return { sql: groups.length === 1 ? groups[0] : groups.map((g) => `(${g})`).join(' OR '), params };
+  }
+
+  _normalizeValues(ctx, driver, values, { forInsert = false } = {}) {
+    if (!values || typeof values !== 'object' || Array.isArray(values)) {
+      throw new Error('Row values must be an object of { column: value }.');
+    }
+    const out = [];
+    for (const [name, raw] of Object.entries(values)) {
+      const col = ctx.colMap.get(name);
+      if (!col) throw new Error(`Column "${name}" does not exist in table "${ctx.table}".`);
+      if (col.generated) throw new Error(`Column "${name}" is generated and cannot be written.`);
+      if ((raw === null || raw === undefined) && !col.nullable) {
+        if (forInsert && (col.defaultVal != null || col.autoIncrement)) continue; // let DEFAULT apply
+        throw new Error(`Column "${name}" is NOT NULL and cannot be set to NULL.`);
+      }
+      out.push({ col, value: coerceValueForColumn(col, raw, driver) });
+    }
+    return out;
+  }
+
+  async _execWrite(conn, sql, params, { returning = false } = {}) {
+    if (conn.driver === 'postgres') {
+      const client = await this._getPgClient(conn);
+      const res = await client.query(sql, params);
+      return { affected: res.rowCount ?? 0, rows: res.rows || [] };
+    }
+    if (conn.driver === 'mysql') {
+      const client = await this._getMysqlClient(conn);
+      const [res] = await client.query(sql, params);
+      return { affected: res?.affectedRows ?? 0, insertId: res?.insertId ?? null, rows: [] };
+    }
+    const db = await this._getSqliteDb(conn);
+    const stmt = db.prepare(sql);
+    if (returning) {
+      const rows = (await stmt.all(...params)) || [];
+      return { affected: rows.length, rows };
+    }
+    const res = await stmt.run(...params);
+    return { affected: Number(res?.changes ?? 0), insertId: res?.lastInsertRowid ?? null, rows: [] };
+  }
+
+  async updateCell(
+    connId,
+    { schema = 'public', table, column, value, isNull = false, pkFilter = {} },
+    workspaces = [],
+  ) {
+    if (!table) throw new Error('Table name is required.');
+    if (!column) throw new Error('Column name is required.');
+    const conn = this._resolveConnection(connId, workspaces);
+
+    if (conn.driver === 'redis') {
+      const schemaRes = await this._getTableSchemaForConn(conn, { schema, table });
+      const client = await this._getRedisClient(conn);
+      const keyType = schemaRes.keyType || 'none';
+      const newVal = isNull ? '' : String(value ?? '');
+      const base = { connId: conn.id, driver: 'redis', schema: `db${conn.database || '0'}`, table };
+      if (keyType === 'hash') {
+        const field = pkFilter?.field ?? column;
+        await client.command('HSET', table, field, newVal);
+        return { ...base, column: 'value', value: newVal };
+      }
+      if (keyType === 'zset' && column === 'score' && pkFilter?.member !== undefined) {
+        await client.command('ZADD', table, String(Number(newVal)), String(pkFilter.member));
+        return { ...base, column: 'score', value: newVal };
+      }
+      if (keyType === 'string') {
+        try {
+          await client.command('SET', table, newVal, 'KEEPTTL'); // Redis 6+: preserve expiry
+        } catch {
+          await client.command('SET', table, newVal);
+        }
+        return { ...base, column: 'value', value: newVal };
+      }
+      throw new Error(`Updating Redis key type "${keyType}" is not supported inline.`);
+    }
+
+    const res = await this.updateRow(
+      conn.id,
+      { schema, table, values: { [column]: isNull ? null : value }, pkFilter },
+      workspaces,
+    );
+    const updatedRow = res.row || null;
+    return {
+      ...res,
+      column,
+      value: updatedRow && column in updatedRow ? updatedRow[column] : isNull ? null : serializeCell(value),
+      updatedRow,
+    };
+  }
+
+  async updateRow(connId, { schema = 'public', table, values = {}, pkFilter = {} }, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver === 'redis') throw new Error('Use updateCell for Redis keys.');
+    const ctx = { ...(await this._getEditContext(conn, { schema, table })), table };
+    const entries = this._normalizeValues(ctx, conn.driver, values);
+    if (!entries.length) throw new Error('No column values to update.');
+
+    const ph = makePlaceholder(conn.driver);
+    const params = [];
+    const setSql = entries
+      .map(({ col, value }) => {
+        params.push(value);
+        return `${ctx.q(col.name)} = ${ph.next()}`;
+      })
+      .join(', ');
+    const where = this._buildPkWhere(ctx, conn.driver, [pkFilter], ph);
+    params.push(...where.params);
+    const returning = conn.driver !== 'mysql';
+    const sql = `UPDATE ${ctx.qualified} SET ${setSql} WHERE ${where.sql}${returning ? ' RETURNING *' : ''}`;
+    const res = await this._execWrite(conn, sql, params, { returning });
+    if (res.affected === 0) throw new Error(`No matching row found to update in "${table}".`);
+    if (res.affected > 1) throw new Error(`Update touched ${res.affected} rows; expected exactly 1.`);
+    return {
+      connId: conn.id,
+      driver: conn.driver,
+      schema: ctx.targetSchema,
+      table,
+      affected: res.affected,
+      row: serializeRowObject(res.rows[0]),
+    };
+  }
+
+  async insertRow(connId, { schema = 'public', table, values = {} }, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+
+    if (conn.driver === 'redis') {
+      const schemaRes = await this._getTableSchemaForConn(conn, { schema, table });
+      const client = await this._getRedisClient(conn);
+      const keyType = schemaRes.keyType || 'none';
+      const base = { connId: conn.id, driver: 'redis', schema: `db${conn.database || '0'}`, table, affected: 1 };
+      if (keyType === 'hash' || keyType === 'none') {
+        const field = String(values.field ?? '').trim();
+        if (!field) throw new Error('Hash field name is required.');
+        await client.command('HSET', table, field, String(values.value ?? ''));
+        return { ...base, row: { field, value: String(values.value ?? '') } };
+      }
+      if (keyType === 'zset') {
+        const member = String(values.member ?? '');
+        const score = Number(values.score);
+        if (!member) throw new Error('Sorted-set member is required.');
+        if (!Number.isFinite(score)) throw new Error('Score must be a number.');
+        await client.command('ZADD', table, String(score), member);
+        return { ...base, row: { member, score: String(score) } };
+      }
+      throw new Error(`Inserting into Redis key type "${keyType}" is not supported.`);
+    }
+
+    const ctx = { ...(await this._getEditContext(conn, { schema, table })), table };
+    const entries = this._normalizeValues(ctx, conn.driver, values, { forInsert: true });
+    const ph = makePlaceholder(conn.driver);
+    const params = entries.map((e) => e.value);
+    const returning = conn.driver !== 'mysql';
+    let sql;
+    if (!entries.length) {
+      sql =
+        conn.driver === 'mysql'
+          ? `INSERT INTO ${ctx.qualified} () VALUES ()`
+          : `INSERT INTO ${ctx.qualified} DEFAULT VALUES`;
+    } else {
+      const cols = entries.map(({ col }) => ctx.q(col.name)).join(', ');
+      const vals = entries.map(() => ph.next()).join(', ');
+      sql = `INSERT INTO ${ctx.qualified} (${cols}) VALUES (${vals})`;
+    }
+    if (returning) sql += ' RETURNING *';
+    const res = await this._execWrite(conn, sql, params, { returning });
+    return {
+      connId: conn.id,
+      driver: conn.driver,
+      schema: ctx.targetSchema,
+      table,
+      affected: res.affected,
+      insertId: res.insertId != null ? String(res.insertId) : null,
+      row: serializeRowObject(res.rows[0]),
+    };
+  }
+
+  async deleteRows(connId, { schema = 'public', table, pkFilters = [] }, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    const list = Array.isArray(pkFilters) ? pkFilters : [];
+    if (!list.length) throw new Error('No rows selected to delete.');
+    if (list.length > MAX_MUTATION_ROWS) {
+      throw new Error(`Refusing to delete more than ${MAX_MUTATION_ROWS} rows at once.`);
+    }
+
+    if (conn.driver === 'redis') {
+      const schemaRes = await this._getTableSchemaForConn(conn, { schema, table });
+      const client = await this._getRedisClient(conn);
+      const keyType = schemaRes.keyType || 'none';
+      const base = { connId: conn.id, driver: 'redis', schema: `db${conn.database || '0'}`, table };
+      if (keyType === 'hash') {
+        const fields = list.map((f) => f?.field).filter((f) => f !== undefined && f !== null).map(String);
+        if (!fields.length) throw new Error('Missing hash field to delete.');
+        const n = Number(await client.command('HDEL', table, ...fields));
+        return { ...base, affected: n, requested: list.length };
+      }
+      if (keyType === 'zset') {
+        const members = list.map((f) => f?.member).filter((m) => m !== undefined && m !== null).map(String);
+        if (!members.length) throw new Error('Missing sorted-set member to delete.');
+        const n = Number(await client.command('ZREM', table, ...members));
+        return { ...base, affected: n, requested: list.length };
+      }
+      throw new Error(`Deleting rows from Redis key type "${keyType}" is not supported.`);
+    }
+
+    const ctx = { ...(await this._getEditContext(conn, { schema, table })), table };
+    const ph = makePlaceholder(conn.driver);
+    const where = this._buildPkWhere(ctx, conn.driver, list, ph);
+    const sql = `DELETE FROM ${ctx.qualified} WHERE ${where.sql}`;
+    const res = await this._execWrite(conn, sql, where.params);
+    return {
+      connId: conn.id,
+      driver: conn.driver,
+      schema: ctx.targetSchema,
+      table,
+      affected: res.affected,
+      requested: list.length,
+    };
+  }
+
+  async runQuery(connId, { sql, limit = DEFAULT_PREVIEW_LIMIT, readOnly = false }, workspaces = []) {
+    const trimmed = String(sql || '').trim();
+    if (!trimmed) throw new Error('Query is empty.');
+    const conn = this._resolveConnection(connId, workspaces);
+    const safeLimit = clampLimit(limit, DEFAULT_PREVIEW_LIMIT);
+    const t0 = Date.now();
+
+    if (conn.driver === 'redis') {
+      const tokens = tokenizeRedisCommand(trimmed);
+      if (tokens.length === 0) throw new Error('Redis command is empty.');
+      const cmd = tokens[0].toUpperCase();
+      if (readOnly && !isReadOnlyRedisCommand(cmd)) {
+        throw new Error(`Read-only mode blocks Redis command "${cmd}".`);
+      }
+      const client = await this._getRedisClient(conn);
+      const result = await client.command(...tokens);
+      let colNames = ['result'];
+      let rawRows = [];
+      if (Array.isArray(result)) {
+        colNames = ['index', 'value'];
+        rawRows = result.map((v, idx) => [idx, v instanceof Error ? `ERR: ${v.message}` : v]);
+      } else {
+        rawRows = [[result]];
+      }
+      const packed = packRows(rawRows, colNames, safeLimit);
+      return {
+        connId: conn.id,
+        driver: 'redis',
+        command: cmd,
+        columns: colNames,
+        rows: packed.rows,
+        clippedCells: packed.clippedCells,
+        rowCount: packed.rows.length,
+        totalReturned: rawRows.length,
+        limit: safeLimit,
+        truncated: packed.truncated || rawRows.length > packed.rows.length,
+        truncatedReason: packed.truncatedReason,
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    if (readOnly && !isReadOnlySql(trimmed)) {
+      throw new Error('Read-only mode only allows SELECT, WITH, SHOW, DESCRIBE, EXPLAIN, or read-only PRAGMA queries.');
+    }
+
+    if (conn.driver === 'mysql') {
+      const client = readOnly
+        ? await this._openMysqlClient(conn, { multipleStatements: false })
+        : await this._getMysqlClient(conn);
+      const stmts = splitSqlStatements(trimmed);
+      let queryText = trimmed;
+      let wrappedLimit = false;
+      if (stmts.length === 1) {
+        const single = stmts[0];
+        const strippedLead = single.replace(/^(?:\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/))+/, '').trim();
+        if (
+          /^(?:SELECT|WITH)\b/i.test(strippedLead) &&
+          !/\b(?:LIMIT|FOR\s+UPDATE|INTO)\b/i.test(strippedLead)
+        ) {
+          queryText = `SELECT * FROM (${single}\n) AS _sidekick_lim LIMIT ${safeLimit + 1}`;
+          wrappedLimit = true;
+        }
+      }
+      let rawRows;
+      let rawFields;
+      try {
+        const runMysql = () => client.query({ sql: queryText, rowsAsArray: true });
+        [rawRows, rawFields] = readOnly
+          ? await this._inReadOnlyTxn('mysql', client, runMysql)
+          : await runMysql();
+      } finally {
+        if (readOnly) await client.end().catch(() => {});
+      }
+      const isResultSet = Array.isArray(rawRows) && (Array.isArray(rawFields) || rawRows.length === 0 || Array.isArray(rawRows[0]));
+      if (isResultSet && Array.isArray(rawFields) && rawFields.length > 0 && !Array.isArray(rawFields[0])) {
+        const colNames = rawFields.map((f) => f.name);
+        const packed = packRows(rawRows, colNames, safeLimit);
+        const totalReturned = rawRows.length;
+        const truncated = packed.truncated || totalReturned > packed.rows.length;
+        return {
+          connId: conn.id,
+          driver: 'mysql',
+          command: 'SELECT',
+          columns: colNames,
+          rows: packed.rows,
+          clippedCells: packed.clippedCells,
+          rowCount: wrappedLimit ? packed.rows.length : totalReturned,
+          totalReturned,
+          limit: safeLimit,
+          truncated,
+          truncatedReason:
+            packed.truncatedReason ||
+            (truncated
+              ? wrappedLimit
+                ? `Row limit (${safeLimit}) reached.`
+                : `Showing first ${packed.rows.length} of ${totalReturned} rows.`
+              : null),
+          durationMs: Date.now() - t0,
+        };
+      }
+      const affected = Number(rawRows?.affectedRows ?? 0);
+      return {
+        connId: conn.id,
+        driver: 'mysql',
+        command: (stmts[stmts.length - 1] || trimmed).split(/\s+/)[0].toUpperCase(),
+        columns: [],
+        rows: [],
+        rowCount: affected,
+        totalReturned: 0,
+        limit: safeLimit,
+        truncated: false,
+        truncatedReason: null,
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    if (conn.driver === 'postgres') {
+      const client = readOnly ? await this._openPgClient(conn) : await this._getPgClient(conn);
+      const stmts = splitSqlStatements(trimmed);
+      let queryText = trimmed;
+      let wrappedLimit = false;
+      if (stmts.length === 1) {
+        const single = stmts[0];
+        const strippedLead = single.replace(/^(?:\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/))+/, '').trim();
+        if (
+          /^(?:SELECT|WITH)\b/i.test(strippedLead) &&
+          !/\b(?:LIMIT|FETCH|FOR\s+UPDATE|FOR\s+SHARE|INTO)\b/i.test(strippedLead)
+        ) {
+          queryText = `SELECT * FROM (${single}\n) AS _sidekick_lim LIMIT ${safeLimit + 1}`;
+          wrappedLimit = true;
+        }
+      }
+      let raw;
+      try {
+        // Passing values: [] in read-only mode forces PostgreSQL Extended Query Protocol, which rejects multi-statement SQL
+        const runPg = () =>
+          client.query(readOnly ? { text: queryText, values: [], rowMode: 'array' } : { text: queryText, rowMode: 'array' });
+        raw = readOnly ? await this._inReadOnlyTxn('postgres', client, runPg) : await runPg();
+      } finally {
+        if (readOnly) await client.end().catch(() => {});
+      }
+      // Multi-statement queries return an array of Result objects; show the last one
+      const res = Array.isArray(raw) ? raw[raw.length - 1] : raw;
+      const colNames = (res.fields || []).map((f) => f.name);
+      const packed = packRows(res.rows || [], colNames, safeLimit);
+      const totalReturned = Array.isArray(res.rows) ? res.rows.length : 0;
+      const truncated = packed.truncated || totalReturned > packed.rows.length;
+      return {
+        connId: conn.id,
+        driver: 'postgres',
+        command: res.command || 'SQL',
+        columns: colNames,
+        rows: packed.rows,
+        clippedCells: packed.clippedCells,
+        rowCount: wrappedLimit ? packed.rows.length : (res.rowCount ?? packed.rows.length),
+        totalReturned,
+        limit: safeLimit,
+        truncated,
+        truncatedReason:
+          packed.truncatedReason ||
+          (truncated
+            ? wrappedLimit
+              ? `Row limit (${safeLimit}) reached.`
+              : `Showing first ${packed.rows.length} of ${totalReturned} rows.`
+            : null),
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    const db = readOnly ? await this._openReadOnlySqliteDb(conn) : await this._getSqliteDb(conn);
+    try {
+      return await this._runSqliteQuery(db, conn, trimmed, safeLimit, t0);
+    } finally {
+      if (readOnly) {
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors on the throwaway read-only handle
+        }
+      }
+    }
+  }
+
+  async _runSqliteQuery(db, conn, trimmed, safeLimit, t0) {
+    const stmts = splitSqlStatements(trimmed);
+    if (stmts.length === 0) throw new Error('SQL query is empty.');
+    if (stmts.length > 1) {
+      await db.exec(`${stmts.slice(0, -1).join(';\n')};`);
+    }
+    const lastSql = stmts[stmts.length - 1];
+    const stmt = db.prepare(lastSql);
+    const stmtCols = stmt.columns ? stmt.columns().map((c) => c.name) : [];
+    if (stmtCols.length > 0 || stmt.isReader) {
+      const iter = stmt.iterate ? stmt.iterate() : await stmt.all();
+      const rowsArr = Array.isArray(iter) ? iter : null;
+      const resolvedCols =
+        stmtCols.length > 0
+          ? stmtCols
+          : rowsArr && rowsArr.length > 0
+            ? Object.keys(rowsArr[0])
+            : [];
+      const packed = packRows(rowsArr || iter, resolvedCols, safeLimit);
+      return {
+        connId: conn.id,
+        driver: 'sqlite',
+        command: 'SELECT',
+        columns: resolvedCols,
+        rows: packed.rows,
+        clippedCells: packed.clippedCells,
+        rowCount: packed.rows.length,
+        totalReturned: packed.rows.length,
+        limit: safeLimit,
+        truncated: packed.truncated,
+        truncatedReason: packed.truncatedReason,
+        durationMs: Date.now() - t0,
+      };
+    }
+
+    const info = await stmt.run();
+    return {
+      connId: conn.id,
+      driver: 'sqlite',
+      command: lastSql.split(/\s+/)[0].toUpperCase(),
+      columns: [],
+      rows: [],
+      rowCount: Number(info?.changes ?? 0),
+      lastInsertRowid: info?.lastInsertRowid != null ? String(info.lastInsertRowid) : null,
+      limit: safeLimit,
+      truncated: false,
+      truncatedReason: null,
+      durationMs: Date.now() - t0,
+    };
+  }
+}

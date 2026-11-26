@@ -1,0 +1,564 @@
+/* ==========================================================================
+   Explorer view: panes, selection/focus, find widget, inline input, sticky scroll,
+   drop targets, problem decorations, Open Editors / Outline / Timeline and the confirm dialog.
+   Colours follow Antigravity IDE / VS Code Default Dark Modern & Light Modern.
+   Loaded after vscode_parity.css.
+   ========================================================================== */
+
+:root {
+  --sk-list-drop-bg: #383b3d;
+  --sk-list-error-fg: #f88070;
+  --sk-list-warning-fg: #cca700;
+  --sk-list-highlight-fg: #2aaaff;
+  --sk-tree-guide-active: #585858;
+  --sk-input-error-border: #be1100;
+  --sk-input-error-bg: #5a1d1d;
+  --sk-input-warning-border: #b89500;
+  --sk-input-warning-bg: #352a05;
+  --sk-sticky-shadow: rgba(0, 0, 0, 0.36);
+  --sk-symbol-orange: #ee9d28;
+  --sk-symbol-purple: #b180d7;
+  --sk-symbol-blue: #75beff;
+}
+
+:root[data-theme="light"] {
+  --sk-list-drop-bg: #d6ebff;
+  --sk-list-error-fg: #b01011;
+  --sk-list-warning-fg: #855f00;
+  --sk-list-highlight-fg: #0066bf;
+  --sk-tree-guide-active: #939393;
+  --sk-input-error-border: #be1100;
+  --sk-input-error-bg: #f2dede;
+  --sk-input-warning-border: #b89500;
+  --sk-input-warning-bg: #f6f5d2;
+  --sk-sticky-shadow: rgba(0, 0, 0, 0.16);
+  --sk-symbol-orange: #d67e00;
+  --sk-symbol-purple: #652d90;
+  --sk-symbol-blue: #007acc;
+}
+
+/* ---- Pane layout ---------------------------------------------------------- */
+.explorer-panes {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.explorer-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 0 0 auto;
+}
+
+.explorer-pane.pane-folders {
+  flex: 1 1 auto;
+  position: relative;
+  border-top: 1px solid transparent;
+}
+
+.explorer-pane.open:not(.pane-folders) {
+  flex: 0 1 30%;
+}
+
+/* Every root collapsed: nothing fills the height, so headers stack at the top and an open
+   Open Editors / Outline / Timeline pane gets the free space instead */
+.explorer-panes.folders-collapsed .pane-folders {
+  flex: 0 0 auto;
+}
+
+.explorer-panes.folders-collapsed .pane-folders > .tree-list {
+  flex: 0 0 auto;
+  padding-bottom: 0;
+}
+
+.explorer-panes.folders-collapsed .explorer-pane.open:not(.pane-folders) {
+  flex: 1 1 auto;
+}
+
+.explorer-pane .pane-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 4px;
+}
+
+.pane-header {
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.pane-header .pane-actions {
+  margin-left: auto;
+  display: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.pane-header:hover .pane-actions,
+.explorer-pane.open > .pane-header:focus-within .pane-actions {
+  display: inline-flex;
+}
+
+.pane-header .pane-actions .icon-btn {
+  width: 22px;
+  height: 22px;
+  padding: 3px;
+}
+
+.pane-badge {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--sk-count-badge-bg);
+  color: var(--sk-count-badge-fg);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+}
+
+.pane-empty {
+  padding: 6px 20px;
+  font-size: 12.5px;
+  color: var(--sk-desc-fg);
+}
+
+.pane-folders > .tree-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  outline: none;
+}
+
+/* ---- Row height: roomier than VS Code's 22px (user preference, like the pane headers) --- */
+.explorer-panes .tree-row {
+  height: 26px;
+  line-height: 26px;
+}
+
+/* ---- Selection & focus (list widget semantics) ---------------------------- */
+.tree-list .tree-row {
+  cursor: pointer;
+}
+
+.tree-list .tree-row.selected {
+  background: var(--sk-list-inactive-bg);
+  color: var(--sk-text);
+  outline: none;
+}
+
+.tree-list:focus .tree-row.selected {
+  background: var(--sk-list-active-bg);
+  color: var(--sk-list-active-fg);
+}
+
+.tree-list:focus .tree-row.focused {
+  outline: 1px solid var(--sk-list-focus-outline);
+  outline-offset: -1px;
+}
+
+.tree-list:focus .tree-row.selected .tree-name,
+.tree-list:focus .tree-row.selected .git-code {
+  color: inherit;
+}
+
+.tree-row.cut {
+  opacity: 0.5;
+}
+
+.tree-row.muted .tree-icon {
+  opacity: 0.55;
+}
+
+.tree-row.nested .tree-name {
+  opacity: 0.92;
+}
+
+.tree-nest-count {
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--sk-desc-fg);
+}
+
+.tree-desc {
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--sk-desc-fg);
+  opacity: 0.9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* Compact folder segments */
+.tree-seg:hover {
+  text-decoration: underline;
+}
+
+.tree-seg-sep {
+  padding: 0 1px;
+  opacity: 0.75;
+}
+
+/* Find-in-tree highlight */
+.tree-hl {
+  color: var(--sk-list-highlight-fg);
+  font-weight: 700;
+}
+
+.tree-list:focus .tree-row.selected .tree-hl {
+  color: inherit;
+  text-decoration: underline;
+}
+
+/* ---- Indent guides ---------------------------------------------------------- */
+body[data-indent-guides="always"] .tree-guide {
+  opacity: 0.4;
+}
+
+body[data-indent-guides="none"] .tree-guide {
+  display: none;
+}
+
+.tree-list:hover .tree-guide.active,
+body[data-indent-guides="always"] .tree-guide.active {
+  opacity: 1;
+  background: var(--sk-tree-guide-active);
+}
+
+/* ---- Problems (syntax errors) ---------------------------------------------- */
+.tree-row.problem-error .tree-name,
+.tree-row.problem-error .tree-seg {
+  color: var(--sk-list-error-fg);
+}
+
+.problem-count {
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--sk-list-error-fg);
+}
+
+.git-dot.problem-dot {
+  background: var(--sk-list-error-fg);
+}
+
+.tree-row.problem-error .git-code {
+  margin-left: 4px;
+}
+
+/* ---- Drop targets ---------------------------------------------------------- */
+.tree-row.drop-target,
+.section-header.drop-target {
+  background: var(--sk-list-drop-bg) !important;
+}
+
+/* ---- Inline new / rename box ------------------------------------------------ */
+.tree-row.editing {
+  cursor: default;
+}
+
+.tree-edit-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.tree-edit-input {
+  width: 100%;
+  height: 20px;
+  margin: 0;
+  padding: 0 4px;
+  border: 1px solid var(--sk-focus);
+  border-radius: 0;
+  outline: none;
+  background: var(--sk-input-bg);
+  color: var(--sk-text-bright);
+  font: inherit;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.tree-edit-input.invalid {
+  border-color: var(--sk-input-error-border);
+}
+
+.tree-edit-input.warn {
+  border-color: var(--sk-input-warning-border);
+}
+
+.tree-edit-msg {
+  position: absolute;
+  top: 20px;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  padding: 4px 6px;
+  border: 1px solid var(--sk-input-error-border);
+  border-top: none;
+  background: var(--sk-input-error-bg);
+  color: var(--sk-text-bright);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: normal;
+}
+
+.tree-edit-msg.warning {
+  border-color: var(--sk-input-warning-border);
+  background: var(--sk-input-warning-bg);
+}
+
+/* ---- Find widget ------------------------------------------------------------- */
+.tree-find {
+  position: absolute;
+  top: 2px;
+  right: 10px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: min(260px, calc(100% - 20px));
+  height: 28px;
+  padding: 2px 4px;
+  border: 1px solid var(--sk-widget-border);
+  border-radius: 4px;
+  background: var(--sk-widget-bg);
+  box-shadow: 0 0 8px 2px var(--sk-widget-shadow);
+}
+
+.tree-find input {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--sk-input-border);
+  border-radius: 2px;
+  outline: none;
+  background: var(--sk-input-bg);
+  color: var(--sk-text-bright);
+  font-size: 12.5px;
+}
+
+.tree-find input:focus {
+  border-color: var(--sk-focus);
+}
+
+.tree-find-count {
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--sk-desc-fg);
+  white-space: nowrap;
+}
+
+.tree-find-count.none {
+  color: var(--sk-list-error-fg);
+}
+
+.tree-find .icon-btn {
+  width: 22px;
+  height: 22px;
+  padding: 3px;
+}
+
+.tree-find .icon-btn.active {
+  background: var(--sk-option-active-bg);
+  outline: 1px solid var(--sk-option-active-border);
+  outline-offset: -1px;
+  color: var(--sk-option-active-fg);
+}
+
+/* ---- Sticky scroll ------------------------------------------------------------ */
+.tree-sticky {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 10;
+  background: var(--sk-sidebar-bg);
+  box-shadow: 0 3px 3px -2px var(--sk-sticky-shadow);
+  pointer-events: auto;
+}
+
+.tree-sticky .tree-row {
+  background: var(--sk-sidebar-bg);
+}
+
+.tree-sticky .tree-row:hover {
+  background: var(--sk-hover);
+}
+
+.tree-sticky .tree-row.selected {
+  background: var(--sk-sidebar-bg);
+  color: var(--sk-text);
+}
+
+/* ---- Open Editors ------------------------------------------------------------- */
+.oe-row {
+  position: relative;
+}
+
+.oe-close {
+  position: absolute;
+  left: 4px;
+  top: 5px;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  color: var(--sk-icon);
+}
+
+.oe-close .oe-x {
+  display: none;
+}
+
+.oe-row:hover .oe-close .oe-x,
+.oe-row.selected .oe-close .oe-x {
+  display: inline-block;
+}
+
+.oe-row:hover .oe-close .oe-dirty,
+.oe-row.selected .oe-close .oe-dirty {
+  display: none;
+}
+
+.oe-close:hover {
+  background: var(--sk-toolbar-hover);
+}
+
+.oe-dirty {
+  font-size: 10px;
+  width: 10px;
+}
+
+/* ---- Outline & Timeline -------------------------------------------------------- */
+.outline-icon .codicon {
+  color: var(--sk-icon);
+}
+
+.outline-icon.kind-class .codicon,
+.outline-icon.kind-enum .codicon {
+  color: var(--sk-symbol-orange);
+}
+
+.outline-icon.kind-function .codicon,
+.outline-icon.kind-method .codicon {
+  color: var(--sk-symbol-purple);
+}
+
+.outline-icon.kind-variable .codicon,
+.outline-icon.kind-interface .codicon,
+.outline-icon.kind-type .codicon {
+  color: var(--sk-symbol-blue);
+}
+
+.timeline-when {
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 12px;
+  color: var(--sk-desc-fg);
+  white-space: nowrap;
+}
+
+/* ---- Confirm dialog ------------------------------------------------------------ */
+.sk-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 12vh;
+  background: rgba(0, 0, 0, 0.3);
+}
+
+.sk-dialog {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-areas: 'icon main' 'actions actions';
+  gap: 12px 14px;
+  width: min(440px, calc(100vw - 32px));
+  padding: 18px 18px 14px;
+  border: 1px solid var(--sk-widget-border);
+  border-radius: 8px;
+  background: var(--sk-widget-bg);
+  color: var(--sk-text);
+  box-shadow: 0 0 20px 4px var(--sk-widget-shadow);
+}
+
+.sk-dialog-icon {
+  grid-area: icon;
+  font-size: 28px;
+  color: var(--sk-warning-fg);
+}
+
+.sk-dialog-icon .codicon {
+  font-size: 28px;
+  width: 28px;
+  height: 28px;
+}
+
+.sk-dialog-main {
+  grid-area: main;
+  min-width: 0;
+}
+
+.sk-dialog-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--sk-text-bright);
+  word-break: break-word;
+}
+
+.sk-dialog-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  max-height: 160px;
+  overflow: auto;
+  font-size: 12.5px;
+}
+
+.sk-dialog-detail {
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--sk-desc-fg);
+}
+
+.sk-dialog-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  font-size: 12.5px;
+}
+
+.sk-dialog-actions {
+  grid-area: actions;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* ---- Settings text field -------------------------------------------------------- */
+.settings-text {
+  height: 28px;
+  width: min(320px, 100%);
+  padding: 0 8px;
+  border: 1px solid var(--sk-input-border);
+  border-radius: 4px;
+  outline: none;
+  background: var(--sk-input-bg);
+  color: var(--sk-text-bright);
+  font-family: var(--sk-font-mono);
+  font-size: 12px;
+}
+
+.settings-text:focus {
+  border-color: var(--sk-focus);
+}

@@ -1,0 +1,993 @@
+import { esc } from '../highlight.mjs';
+
+export const SETTINGS_STORAGE_KEY = 'sidekick:settings';
+export const WORD_WRAP_STORAGE_KEY = 'sidekick:wordWrap';
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  theme: 'auto',
+  privacyMode: true,
+  // VS Code / Antigravity IDE default on macOS (Menlo 12px, 18px lines)
+  editorFontSize: 12,
+  tabSize: 4,
+  wordWrap: false,
+  terminalTheme: 'auto',
+  terminalFontSize: 12.5,
+  terminalCursorBlink: false,
+  dbQueryLimit: 100,
+  showReloadPlugin: false,
+  // Explorer (VS Code defaults)
+  explorerCompactFolders: true,
+  explorerFileNesting: false,
+  explorerAutoReveal: true,
+  explorerStickyScroll: true,
+  explorerIndentGuides: 'onHover',
+  explorerConfirmDelete: true,
+  explorerConfirmDragAndDrop: true,
+  explorerProblems: true,
+  filesExclude: '**/.git, **/.svn, **/.hg, **/CVS, **/.DS_Store, **/Thumbs.db',
+  // Source Control
+  commitLanguage: 'auto',
+  commitBatchTrailer: false,
+  gitQuickDiff: true,
+  gitBlameHover: true,
+  // 2: editor matches Antigravity IDE (Monaco); the old 13.5px default moves to 12px once
+  settingsVersion: 2,
+});
+const COMMIT_LANGUAGES = new Set(['auto', 'en', 'id']);
+
+const EXPLORER_BOOL_KEYS = [
+  'explorerCompactFolders',
+  'explorerFileNesting',
+  'explorerAutoReveal',
+  'explorerStickyScroll',
+  'explorerConfirmDelete',
+  'explorerConfirmDragAndDrop',
+  'explorerProblems',
+];
+const INDENT_GUIDE_OPTIONS = new Set(['onHover', 'always', 'none']);
+
+export const TERMINAL_THEMES = Object.freeze({
+  dark: {
+    label: 'Sidekick Dark',
+    theme: {
+      background: '#1f1f1f',
+      foreground: '#cccccc',
+      cursor: '#cccccc',
+      cursorAccent: '#1f1f1f',
+      selectionBackground: 'rgba(0, 127, 212, 0.38)',
+      black: '#181818',
+      red: '#f14c4c',
+      green: '#73c991',
+      yellow: '#e2c08d',
+      blue: '#569cd6',
+      magenta: '#c586c0',
+      cyan: '#4ec9b0',
+      white: '#cccccc',
+      brightBlack: '#8c8c8c',
+      brightRed: '#f48771',
+      brightGreen: '#89d185',
+      brightYellow: '#dcdcaa',
+      brightBlue: '#79c0ff',
+      brightMagenta: '#d6a4d6',
+      brightCyan: '#6ad9c4',
+      brightWhite: '#ffffff',
+    },
+  },
+  light: {
+    label: 'Sidekick Light',
+    theme: {
+      background: '#ffffff',
+      foreground: '#3b3b3b',
+      cursor: '#111111',
+      cursorAccent: '#ffffff',
+      selectionBackground: 'rgba(0, 95, 184, 0.24)',
+      black: '#111111',
+      red: '#b31d28',
+      green: '#1b7f37',
+      yellow: '#895503',
+      blue: '#005fb8',
+      magenta: '#8250df',
+      cyan: '#0e7490',
+      white: '#616161',
+      brightBlack: '#616161',
+      brightRed: '#cf222e',
+      brightGreen: '#2da44e',
+      brightYellow: '#9a6700',
+      brightBlue: '#0969da',
+      brightMagenta: '#a475f9',
+      brightCyan: '#0891b2',
+      brightWhite: '#111111',
+    },
+  },
+  black: {
+    label: 'Black (OLED)',
+    theme: {
+      background: '#000000',
+      foreground: '#e5e5e5',
+      cursor: '#ffffff',
+      cursorAccent: '#000000',
+      selectionBackground: 'rgba(255, 255, 255, 0.22)',
+      black: '#000000',
+      red: '#ff5f56',
+      green: '#5af78e',
+      yellow: '#f3f99d',
+      blue: '#57c7ff',
+      magenta: '#ff6ac1',
+      cyan: '#9aedfe',
+      white: '#e5e5e5',
+      brightBlack: '#686868',
+      brightRed: '#ff6e67',
+      brightGreen: '#69ff94',
+      brightYellow: '#ffffa5',
+      brightBlue: '#70d6ff',
+      brightMagenta: '#ff92d0',
+      brightCyan: '#b8f4ff',
+      brightWhite: '#ffffff',
+    },
+  },
+  'tokyo-night': {
+    label: 'Tokyo Night',
+    theme: {
+      background: '#1a1b26',
+      foreground: '#c0caf5',
+      cursor: '#c0caf5',
+      cursorAccent: '#1a1b26',
+      selectionBackground: 'rgba(51, 70, 124, 0.6)',
+      black: '#15161e',
+      red: '#f7768e',
+      green: '#9ece6a',
+      yellow: '#e0af68',
+      blue: '#7aa2f7',
+      magenta: '#bb9af7',
+      cyan: '#7dcfff',
+      white: '#a9b1d6',
+      brightBlack: '#414868',
+      brightRed: '#f7768e',
+      brightGreen: '#9ece6a',
+      brightYellow: '#e0af68',
+      brightBlue: '#7aa2f7',
+      brightMagenta: '#bb9af7',
+      brightCyan: '#7dcfff',
+      brightWhite: '#c0caf5',
+    },
+  },
+  dracula: {
+    label: 'Dracula',
+    theme: {
+      background: '#282a36',
+      foreground: '#f8f8f2',
+      cursor: '#f8f8f2',
+      cursorAccent: '#282a36',
+      selectionBackground: 'rgba(68, 71, 90, 0.7)',
+      black: '#21222c',
+      red: '#ff5555',
+      green: '#50fa7b',
+      yellow: '#f1fa8c',
+      blue: '#bd93f9',
+      magenta: '#ff79c6',
+      cyan: '#8be9fd',
+      white: '#f8f8f2',
+      brightBlack: '#6272a4',
+      brightRed: '#ff6e6e',
+      brightGreen: '#69ff94',
+      brightYellow: '#ffffa5',
+      brightBlue: '#d6acff',
+      brightMagenta: '#ff92df',
+      brightCyan: '#a4ffff',
+      brightWhite: '#ffffff',
+    },
+  },
+  'one-dark': {
+    label: 'One Dark',
+    theme: {
+      background: '#282c34',
+      foreground: '#abb2bf',
+      cursor: '#528bff',
+      cursorAccent: '#282c34',
+      selectionBackground: 'rgba(62, 68, 81, 0.7)',
+      black: '#282c34',
+      red: '#e06c75',
+      green: '#98c379',
+      yellow: '#e5c07b',
+      blue: '#61afef',
+      magenta: '#c678dd',
+      cyan: '#56b6c2',
+      white: '#abb2bf',
+      brightBlack: '#5c6370',
+      brightRed: '#e06c75',
+      brightGreen: '#98c379',
+      brightYellow: '#e5c07b',
+      brightBlue: '#61afef',
+      brightMagenta: '#c678dd',
+      brightCyan: '#56b6c2',
+      brightWhite: '#ffffff',
+    },
+  },
+  nord: {
+    label: 'Nord',
+    theme: {
+      background: '#2e3440',
+      foreground: '#d8dee9',
+      cursor: '#d8dee9',
+      cursorAccent: '#2e3440',
+      selectionBackground: 'rgba(67, 76, 94, 0.75)',
+      black: '#3b4252',
+      red: '#bf616a',
+      green: '#a3be8c',
+      yellow: '#ebcb8b',
+      blue: '#81a1c1',
+      magenta: '#b48ead',
+      cyan: '#88c0d0',
+      white: '#e5e9f0',
+      brightBlack: '#4c566a',
+      brightRed: '#bf616a',
+      brightGreen: '#a3be8c',
+      brightYellow: '#ebcb8b',
+      brightBlue: '#81a1c1',
+      brightMagenta: '#b48ead',
+      brightCyan: '#8fbcbb',
+      brightWhite: '#eceff4',
+    },
+  },
+  'catppuccin-mocha': {
+    label: 'Catppuccin Mocha',
+    theme: {
+      background: '#1e1e2e',
+      foreground: '#cdd6f4',
+      cursor: '#f5e0dc',
+      cursorAccent: '#1e1e2e',
+      selectionBackground: 'rgba(88, 91, 112, 0.55)',
+      black: '#45475a',
+      red: '#f38ba8',
+      green: '#a6e3a1',
+      yellow: '#f9e2af',
+      blue: '#89b4fa',
+      magenta: '#f5c2e7',
+      cyan: '#94e2d5',
+      white: '#bac2de',
+      brightBlack: '#585b70',
+      brightRed: '#f38ba8',
+      brightGreen: '#a6e3a1',
+      brightYellow: '#f9e2af',
+      brightBlue: '#89b4fa',
+      brightMagenta: '#f5c2e7',
+      brightCyan: '#94e2d5',
+      brightWhite: '#a6adc8',
+    },
+  },
+  'gruvbox-dark': {
+    label: 'Gruvbox Dark',
+    theme: {
+      background: '#282828',
+      foreground: '#ebdbb2',
+      cursor: '#ebdbb2',
+      cursorAccent: '#282828',
+      selectionBackground: 'rgba(102, 92, 84, 0.6)',
+      black: '#282828',
+      red: '#cc241d',
+      green: '#98971a',
+      yellow: '#d79921',
+      blue: '#458588',
+      magenta: '#b16286',
+      cyan: '#689d6a',
+      white: '#a89984',
+      brightBlack: '#928374',
+      brightRed: '#fb4934',
+      brightGreen: '#b8bb26',
+      brightYellow: '#fabd2f',
+      brightBlue: '#83a598',
+      brightMagenta: '#d3869b',
+      brightCyan: '#8ec07c',
+      brightWhite: '#ebdbb2',
+    },
+  },
+  'solarized-dark': {
+    label: 'Solarized Dark',
+    theme: {
+      background: '#002b36',
+      foreground: '#839496',
+      cursor: '#93a1a1',
+      cursorAccent: '#002b36',
+      selectionBackground: 'rgba(7, 54, 66, 0.85)',
+      black: '#073642',
+      red: '#dc322f',
+      green: '#859900',
+      yellow: '#b58900',
+      blue: '#268bd2',
+      magenta: '#d33682',
+      cyan: '#2aa198',
+      white: '#eee8d5',
+      brightBlack: '#586e75',
+      brightRed: '#cb4b16',
+      brightGreen: '#586e75',
+      brightYellow: '#657b83',
+      brightBlue: '#839496',
+      brightMagenta: '#6c71c4',
+      brightCyan: '#93a1a1',
+      brightWhite: '#fdf6e3',
+    },
+  },
+  'solarized-light': {
+    label: 'Solarized Light',
+    theme: {
+      background: '#fdf6e3',
+      foreground: '#657b83',
+      cursor: '#586e75',
+      cursorAccent: '#fdf6e3',
+      selectionBackground: 'rgba(238, 232, 213, 0.9)',
+      black: '#073642',
+      red: '#dc322f',
+      green: '#859900',
+      yellow: '#b58900',
+      blue: '#268bd2',
+      magenta: '#d33682',
+      cyan: '#2aa198',
+      white: '#eee8d5',
+      brightBlack: '#002b36',
+      brightRed: '#cb4b16',
+      brightGreen: '#586e75',
+      brightYellow: '#657b83',
+      brightBlue: '#839496',
+      brightMagenta: '#6c71c4',
+      brightCyan: '#93a1a1',
+      brightWhite: '#fdf6e3',
+    },
+  },
+});
+
+export function resolveXtermTheme(themeId, docTheme = 'dark') {
+  if (!themeId || themeId === 'auto') {
+    return docTheme === 'light' ? TERMINAL_THEMES.light.theme : TERMINAL_THEMES.dark.theme;
+  }
+  return TERMINAL_THEMES[themeId]?.theme || TERMINAL_THEMES.dark.theme;
+}
+
+const SENSITIVE_FILE_RE =
+  /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.npmrc|\.netrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*(?:secret|credential|private[_-]?key).*)$|\.(?:pem|key|p12|pfx|jks|keystore|ovpn)$/i;
+const SENSITIVE_HEADER_RE = /auth|token|key|secret|cookie|pass|session|signature/i;
+
+export function isSensitiveFilePath(relPath) {
+  return SENSITIVE_FILE_RE.test(String(relPath || '').trim());
+}
+
+export function isSensitiveHeaderKey(headerName) {
+  return SENSITIVE_HEADER_RE.test(String(headerName || '').trim());
+}
+
+const THEME_OPTIONS = new Set(['auto', 'dark', 'light']);
+const TERMINAL_THEME_OPTIONS = new Set(['auto', ...Object.keys(TERMINAL_THEMES)]);
+const EDITOR_FONT_SIZES = new Set([12, 13, 13.5, 14, 15, 16]);
+const TERMINAL_FONT_SIZES = new Set([11, 12, 12.5, 13, 14, 15]);
+const TAB_SIZES = new Set([2, 4]);
+const DB_LIMITS = new Set([50, 100, 200, 500]);
+
+/**
+ * Clamp and validate persisted settings to known safe options.
+ */
+export function sanitizeSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const editorFontSize = Number(src.editorFontSize);
+  const terminalFontSize = Number(src.terminalFontSize);
+  const tabSize = Number(src.tabSize);
+  const dbQueryLimit = Number(src.dbQueryLimit);
+
+  return {
+    theme: THEME_OPTIONS.has(src.theme) ? src.theme : DEFAULT_SETTINGS.theme,
+    privacyMode: typeof src.privacyMode === 'boolean' ? src.privacyMode : DEFAULT_SETTINGS.privacyMode,
+    editorFontSize: EDITOR_FONT_SIZES.has(editorFontSize)
+      ? editorFontSize
+      : DEFAULT_SETTINGS.editorFontSize,
+    tabSize: TAB_SIZES.has(tabSize) ? tabSize : DEFAULT_SETTINGS.tabSize,
+    wordWrap: typeof src.wordWrap === 'boolean' ? src.wordWrap : DEFAULT_SETTINGS.wordWrap,
+    terminalTheme: TERMINAL_THEME_OPTIONS.has(src.terminalTheme)
+      ? src.terminalTheme
+      : DEFAULT_SETTINGS.terminalTheme,
+    terminalFontSize: TERMINAL_FONT_SIZES.has(terminalFontSize)
+      ? terminalFontSize
+      : DEFAULT_SETTINGS.terminalFontSize,
+    terminalCursorBlink:
+      typeof src.terminalCursorBlink === 'boolean'
+        ? src.terminalCursorBlink
+        : DEFAULT_SETTINGS.terminalCursorBlink,
+    dbQueryLimit: DB_LIMITS.has(dbQueryLimit) ? dbQueryLimit : DEFAULT_SETTINGS.dbQueryLimit,
+    showReloadPlugin:
+      typeof src.showReloadPlugin === 'boolean'
+        ? src.showReloadPlugin
+        : DEFAULT_SETTINGS.showReloadPlugin,
+    ...Object.fromEntries(
+      EXPLORER_BOOL_KEYS.map((k) => [k, typeof src[k] === 'boolean' ? src[k] : DEFAULT_SETTINGS[k]]),
+    ),
+    explorerIndentGuides: INDENT_GUIDE_OPTIONS.has(src.explorerIndentGuides)
+      ? src.explorerIndentGuides
+      : DEFAULT_SETTINGS.explorerIndentGuides,
+    filesExclude:
+      typeof src.filesExclude === 'string' ? src.filesExclude.slice(0, 2000) : DEFAULT_SETTINGS.filesExclude,
+    commitLanguage: COMMIT_LANGUAGES.has(src.commitLanguage) ? src.commitLanguage : DEFAULT_SETTINGS.commitLanguage,
+    ...Object.fromEntries(
+      ['commitBatchTrailer', 'gitQuickDiff', 'gitBlameHover'].map((k) => [k, typeof src[k] === 'boolean' ? src[k] : DEFAULT_SETTINGS[k]]),
+    ),
+    settingsVersion: DEFAULT_SETTINGS.settingsVersion,
+  };
+}
+
+const IS_MAC_PLATFORM = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform || globalThis.navigator?.userAgent || '');
+
+/** VS Code's line height for a font size: round(1.5 × size) on macOS, 1.35 × elsewhere. */
+export function computeCodeLineHeight(fontSize, { mac = IS_MAC_PLATFORM } = {}) {
+  return Math.round(Number(fontSize || DEFAULT_SETTINGS.editorFontSize) * (mac ? 1.5 : 1.35));
+}
+
+function safeLocalStorage() {
+  try {
+    return globalThis?.localStorage ?? null;
+  } catch {
+    return null; // sandboxed frame without allow-same-origin
+  }
+}
+
+export function loadSettings(storage = safeLocalStorage()) {
+  let parsed = null;
+  let legacyWordWrap;
+  try {
+    const raw = storage?.getItem?.(SETTINGS_STORAGE_KEY);
+    if (raw) parsed = JSON.parse(raw);
+    const wrapRaw = storage?.getItem?.(WORD_WRAP_STORAGE_KEY);
+    if (wrapRaw === '1' || wrapRaw === '0') legacyWordWrap = wrapRaw === '1';
+  } catch {
+    // Ignore storage access or JSON errors in sandboxed frames
+  }
+  const next = sanitizeSettings(parsed);
+  // Settings saved before the Monaco editor kept the old 13.5px default: move them to VS Code's 12px
+  // (and the old 2-space Tab Size default to VS Code's 4; indentation is still detected per file)
+  if (parsed && !(Number(parsed.settingsVersion) >= 2)) {
+    if (Number(parsed.editorFontSize) === 13.5) next.editorFontSize = DEFAULT_SETTINGS.editorFontSize;
+    if (Number(parsed.tabSize) === 2) next.tabSize = DEFAULT_SETTINGS.tabSize;
+  }
+  // Keep legacy sidekick:wordWrap in sync when settings JSON has not saved it yet
+  if (parsed?.wordWrap === undefined && legacyWordWrap !== undefined) {
+    next.wordWrap = legacyWordWrap;
+  }
+  return next;
+}
+
+export function saveSettings(settings, storage = safeLocalStorage()) {
+  const clean = sanitizeSettings(settings);
+  try {
+    storage?.setItem?.(SETTINGS_STORAGE_KEY, JSON.stringify(clean));
+    storage?.setItem?.(WORD_WRAP_STORAGE_KEY, clean.wordWrap ? '1' : '0');
+  } catch {
+    // Ignore storage errors in sandboxed frames
+  }
+  return clean;
+}
+
+const SETTINGS_SCHEMA = [
+  {
+    id: 'appearance',
+    title: 'Appearance & Privacy',
+    items: [
+      {
+        key: 'theme',
+        label: 'Color Theme',
+        description: 'Follow host theme automatically or force Dark / Light mode.',
+        type: 'select',
+        options: [
+          { value: 'auto', label: 'Auto (Follow Host)' },
+          { value: 'dark', label: 'Dark' },
+          { value: 'light', label: 'Light' },
+        ],
+      },
+      {
+        key: 'privacyMode',
+        label: 'Privacy Mode (Share Screen)',
+        description: 'Mask tokens, hosts, VPN keys, and .env files by default; hover or focus to peek (⌥⌘P).',
+        type: 'toggle',
+      },
+    ],
+  },
+  {
+    id: 'explorer',
+    title: 'Explorer',
+    items: [
+      {
+        key: 'explorerCompactFolders',
+        label: 'Compact Folders',
+        description: 'Render single-child folder chains (src/ui/views) in one row.',
+        type: 'toggle',
+      },
+      {
+        key: 'explorerFileNesting',
+        label: 'File Nesting',
+        description: 'Nest related files under their parent (a.ts → a.js, package.json → lockfiles), like VS Code explorer.fileNesting.',
+        type: 'toggle',
+      },
+      {
+        key: 'explorerAutoReveal',
+        label: 'Auto Reveal',
+        description: 'Reveal and select the active editor file in the Explorer.',
+        type: 'toggle',
+      },
+      {
+        key: 'explorerStickyScroll',
+        label: 'Sticky Scroll',
+        description: 'Pin the parent folders of the first visible row to the top of the tree while scrolling.',
+        type: 'toggle',
+      },
+      {
+        key: 'explorerIndentGuides',
+        label: 'Indent Guides',
+        description: 'When to render tree indent guides.',
+        type: 'select',
+        options: [
+          { value: 'onHover', label: 'On Hover' },
+          { value: 'always', label: 'Always' },
+          { value: 'none', label: 'None' },
+        ],
+      },
+      {
+        key: 'explorerConfirmDelete',
+        label: 'Confirm Delete',
+        description: 'Ask before moving files to the Trash.',
+        type: 'toggle',
+      },
+      {
+        key: 'explorerConfirmDragAndDrop',
+        label: 'Confirm Drag and Drop',
+        description: 'Ask before moving files and folders by drag and drop.',
+        type: 'toggle',
+      },
+      {
+        key: 'explorerProblems',
+        label: 'Problem Decorations',
+        description: 'Mark files with syntax errors (JS/TS/JSX/CSS/JSON/Svelte/Vue script) in red. Lightweight: no language server.',
+        type: 'toggle',
+      },
+      {
+        key: 'filesExclude',
+        label: 'Files: Exclude',
+        description: 'Comma-separated glob patterns hidden from the Explorer (VS Code files.exclude).',
+        type: 'text',
+      },
+    ],
+  },
+  {
+    id: 'scm',
+    title: 'Source Control',
+    items: [
+      {
+        key: 'commitLanguage',
+        label: 'Commit Message Language',
+        description: 'Auto follows the language of recent commits in the repository.',
+        type: 'select',
+        options: [
+          { value: 'auto', label: 'Auto (from history)' },
+          { value: 'en', label: 'English' },
+          { value: 'id', label: 'Bahasa Indonesia' },
+        ],
+      },
+      {
+        key: 'commitBatchTrailer',
+        label: 'Batch Trailer on Split Commits',
+        description: 'Add a "Batch: …" line to every commit made by Split & Commit by Feature.',
+        type: 'toggle',
+      },
+      {
+        key: 'gitQuickDiff',
+        label: 'Gutter Change Indicators',
+        description: 'Show added / modified / deleted bars next to line numbers (VS Code quick diff).',
+        type: 'toggle',
+      },
+      {
+        key: 'gitBlameHover',
+        label: 'Blame Hover',
+        description: 'Show commit details when hovering the inline blame of the current line (GitLens).',
+        type: 'toggle',
+      },
+    ],
+  },
+  {
+    id: 'editor',
+    title: 'Code Editor',
+    items: [
+      {
+        key: 'editorFontSize',
+        label: 'Editor Font Size',
+        description: 'Font size in pixels for code viewer and editor.',
+        type: 'select',
+        numeric: true,
+        options: [12, 13, 13.5, 14, 15, 16].map((n) => ({ value: String(n), label: `${n} px` })),
+      },
+      {
+        key: 'tabSize',
+        label: 'Tab Size',
+        description: 'Tab width and spaces per indent when a file has no indentation to detect (VS Code default: 4).',
+        type: 'select',
+        numeric: true,
+        options: [
+          { value: '2', label: '2 spaces' },
+          { value: '4', label: '4 spaces' },
+        ],
+      },
+      {
+        key: 'wordWrap',
+        label: 'Word Wrap',
+        description: 'Wrap long lines inside the code editor (⌥Z).',
+        type: 'toggle',
+      },
+    ],
+  },
+  {
+    id: 'terminal',
+    title: 'Terminal & SSH',
+    items: [
+      {
+        key: 'terminalTheme',
+        label: 'Terminal Theme',
+        description: 'Color scheme applied to both the built-in terminal and SSH sessions.',
+        type: 'select',
+        options: [
+          { value: 'auto', label: 'Auto (Follow App Theme)' },
+          ...Object.entries(TERMINAL_THEMES).map(([value, entry]) => ({
+            value,
+            label: entry.label,
+          })),
+        ],
+      },
+      {
+        key: 'terminalFontSize',
+        label: 'Terminal Font Size',
+        description: 'Font size in pixels for integrated terminal and SSH tabs.',
+        type: 'select',
+        numeric: true,
+        options: [11, 12, 12.5, 13, 14, 15].map((n) => ({ value: String(n), label: `${n} px` })),
+      },
+      {
+        key: 'terminalCursorBlink',
+        label: 'Cursor Blink',
+        description: 'Enable blinking cursor in local terminal and SSH sessions.',
+        type: 'toggle',
+      },
+    ],
+  },
+  {
+    id: 'database',
+    title: 'Database',
+    items: [
+      {
+        key: 'dbQueryLimit',
+        label: 'Default Row Limit',
+        description: 'Default LIMIT used when opening new table or SQL runner tabs.',
+        type: 'select',
+        numeric: true,
+        options: [50, 100, 200, 500].map((n) => ({ value: String(n), label: `${n} rows` })),
+      },
+    ],
+  },
+  {
+    id: 'developer',
+    title: 'Developer',
+    items: [
+      {
+        key: 'showReloadPlugin',
+        label: 'Show Reload Plugin Button',
+        description: 'Pin the Reload & Rebuild Plugin icon to the Activity Bar (shortcut ⌥⇧⌘R always works).',
+        type: 'toggle',
+      },
+    ],
+  },
+];
+
+export function filterSettingsSections(query, sections = SETTINGS_SCHEMA) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return sections;
+  return sections
+    .map((sec) => ({
+      ...sec,
+      items: sec.items.filter(
+        (it) =>
+          sec.title.toLowerCase().includes(q) ||
+          it.label.toLowerCase().includes(q) ||
+          it.description.toLowerCase().includes(q),
+      ),
+    }))
+    .filter((sec) => sec.items.length > 0);
+}
+
+function renderTerminalPreviewHtml(settings) {
+  const docTheme = typeof document !== 'undefined' ? document.documentElement.dataset.theme : 'dark';
+  const t = resolveXtermTheme(settings.terminalTheme, docTheme);
+  const blinkCls = settings.terminalCursorBlink ? 'blink' : '';
+  return `
+    <div id="settingsTermPreview" class="settings-term-preview" style="background:${esc(t.background)};color:${esc(t.foreground)};font-size:${Number(settings.terminalFontSize) || 12.5}px">
+      <div class="settings-term-line"><span style="color:${esc(t.green)}">➜</span> <span style="color:${esc(t.cyan)}">sidekick</span> <span style="color:${esc(t.blue)}">git:(</span><span style="color:${esc(t.red)}">main</span><span style="color:${esc(t.blue)}">)</span> npm test</div>
+      <div class="settings-term-line"><span style="color:${esc(t.green)}">✔</span> <span style="color:${esc(t.foreground)}">68 passed</span> <span style="color:${esc(t.brightBlack)}">(1.6s)</span> · <span style="color:${esc(t.yellow)}">ssh prod</span> · <span style="color:${esc(t.magenta)}">zsh</span></div>
+      <div class="settings-term-line"><span style="color:${esc(t.green)}">➜</span> <span style="color:${esc(t.cyan)}">sidekick</span> <span class="settings-term-cursor ${blinkCls}" style="background:${esc(t.cursor)}"></span></div>
+    </div>
+  `;
+}
+
+export function createSettingsController({
+  state,
+  onSettingsChange,
+  persistSettings,
+  onReloadPlugin,
+  renderAll,
+  showToast,
+}) {
+  let settings = loadSettings();
+  let draft = { ...settings };
+  let filterQuery = '';
+
+  function getSettings() {
+    return settings;
+  }
+
+  function getDraft() {
+    return draft;
+  }
+
+  function isDirty() {
+    return JSON.stringify(sanitizeSettings(draft)) !== JSON.stringify(sanitizeSettings(settings));
+  }
+
+  function hydrateSettings(remoteSettings, { force = false } = {}) {
+    if (!remoteSettings || typeof remoteSettings !== 'object') return false;
+    if (Object.keys(remoteSettings).length === 0) return false;
+    if (isDirty() && !force) return false;
+    const next = sanitizeSettings({ ...settings, ...remoteSettings });
+    if (JSON.stringify(next) === JSON.stringify(settings)) return false;
+    settings = saveSettings(next);
+    draft = { ...settings };
+    onSettingsChange?.(settings, 'hydrate');
+    if (state.activeTabKey === 'settings') renderAll?.();
+    return true;
+  }
+
+  function updateSetting(key, value) {
+    settings = saveSettings({ ...settings, [key]: value });
+    draft = { ...draft, [key]: settings[key] };
+    onSettingsChange?.(settings, key);
+    persistSettings?.(settings);
+  }
+
+  function setDraftSetting(key, value) {
+    draft = sanitizeSettings({ ...draft, [key]: value });
+  }
+
+  function saveDraft() {
+    settings = saveSettings(draft);
+    draft = { ...settings };
+    onSettingsChange?.(settings, 'save');
+    persistSettings?.(settings);
+    showToast?.('Settings saved');
+  }
+
+  function discardDraft() {
+    draft = { ...settings };
+  }
+
+  function resetDraftToDefaults() {
+    draft = { ...DEFAULT_SETTINGS };
+  }
+
+  function resetDefaults() {
+    settings = saveSettings({ ...DEFAULT_SETTINGS });
+    draft = { ...settings };
+    onSettingsChange?.(settings, 'reset');
+    persistSettings?.(settings);
+    showToast?.('Settings reset to defaults');
+  }
+
+  function openSettingsTab() {
+    const key = 'settings';
+    let tab = state.tabs.find((t) => t.key === key);
+    if (!tab) {
+      tab = {
+        key,
+        kind: 'settings',
+        workspace: null,
+        workspaceName: 'Sidekick',
+        relPath: 'Settings',
+        name: 'Settings',
+        loading: false,
+        error: null,
+      };
+      state.tabs.push(tab);
+    }
+    state.activeTabKey = key;
+    if (state.isNarrow) state.narrowMode = 'viewer';
+    renderAll();
+    return tab;
+  }
+
+  function syncFooterControls() {
+    const dirty = isDirty();
+    const cancelBtn = document.getElementById('btnSettingsCancel');
+    const saveBtn = document.getElementById('btnSettingsSave');
+    const hint = document.getElementById('settingsDirtyHint');
+    if (cancelBtn) cancelBtn.disabled = !dirty;
+    if (saveBtn) saveBtn.disabled = !dirty;
+    if (hint) {
+      hint.className = `settings-dirty-hint ${dirty ? 'dirty' : ''}`;
+      hint.textContent = dirty ? 'Unsaved changes — click Save to apply' : 'All changes saved';
+    }
+  }
+
+  function renderSettingsTabBody(_tab, body) {
+    body.classList.add('settings-mode');
+    const sections = filterSettingsSections(filterQuery);
+    const dirty = isDirty();
+
+    const sectionsHtml = sections.length
+      ? sections
+          .map(
+            (sec) => `
+        <section class="settings-section" data-section="${esc(sec.id)}">
+          <h3 class="settings-section-title">${esc(sec.title)}</h3>
+          <div class="settings-rows">
+            ${sec.items
+              .map((it) => {
+                const val = draft[it.key];
+                const controlHtml =
+                  it.type === 'text'
+                    ? `<input type="text" class="settings-text" data-setting-key="${esc(it.key)}" value="${esc(val ?? '')}" spellcheck="false" autocomplete="off" aria-label="${esc(it.label)}" />`
+                    : it.type === 'toggle'
+                    ? `<label class="settings-toggle">
+                        <input type="checkbox" data-setting-key="${esc(it.key)}" ${val ? 'checked' : ''} aria-label="${esc(it.label)}" />
+                        <span class="settings-toggle-track"></span>
+                      </label>`
+                    : `<div class="settings-select-wrap">
+                        <select class="settings-select" data-setting-key="${esc(it.key)}" data-numeric="${it.numeric ? '1' : '0'}" aria-label="${esc(it.label)}">
+                          ${it.options
+                            .map(
+                              (opt) =>
+                                `<option value="${esc(opt.value)}" ${String(val) === String(opt.value) ? 'selected' : ''}>${esc(opt.label)}</option>`,
+                            )
+                            .join('')}
+                        </select>
+                        <svg class="sk-select-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path d="M4.5 6.25L8 9.75L11.5 6.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                      </div>`;
+                return `
+                  <div class="settings-row">
+                    <div class="settings-row-info">
+                      <div class="settings-row-label">${esc(it.label)}</div>
+                      <div class="settings-row-desc">${esc(it.description)}</div>
+                    </div>
+                    <div class="settings-row-control">${controlHtml}</div>
+                  </div>`;
+              })
+              .join('')}
+            ${
+              sec.id === 'terminal'
+                ? `<div class="settings-row settings-row-preview">${renderTerminalPreviewHtml(draft)}</div>`
+                : ''
+            }
+            ${
+              sec.id === 'developer'
+                ? `<div class="settings-row">
+                    <div class="settings-row-info">
+                      <div class="settings-row-label">Reload & Rebuild Plugin</div>
+                      <div class="settings-row-desc">Rebuild UI bundle and restart the Sidekick MCP server (⌥⇧⌘R).</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <button type="button" id="btnSettingsReloadPlugin" class="btn-sm secondary">Reload Plugin</button>
+                    </div>
+                  </div>`
+                : ''
+            }
+          </div>
+        </section>`,
+          )
+          .join('')
+      : '<div class="sidebar-empty">No settings match your filter.</div>';
+
+    body.innerHTML = `
+      <div class="settings-page">
+        <div class="settings-header">
+          <div class="settings-header-top">
+            <div>
+              <h2 class="settings-title">Settings</h2>
+              <p class="settings-subtitle">Global preferences across all Sidekick panels & workspaces.</p>
+            </div>
+            <button type="button" id="btnSettingsReset" class="btn-sm secondary">Reset Defaults</button>
+          </div>
+          <div class="input-wrap settings-search-wrap">
+            <input id="settingsSearchInput" type="search" placeholder="Search settings…" value="${esc(filterQuery)}" autocomplete="off" spellcheck="false" aria-label="Search settings" />
+          </div>
+        </div>
+        <div class="settings-content">${sectionsHtml}</div>
+        <div class="settings-footer">
+          <span id="settingsDirtyHint" class="settings-dirty-hint ${dirty ? 'dirty' : ''}">
+            ${dirty ? 'Unsaved changes — click Save to apply' : 'All changes saved'}
+          </span>
+          <div class="settings-footer-actions">
+            <button type="button" id="btnSettingsCancel" class="btn-sm secondary" ${dirty ? '' : 'disabled'}>Cancel</button>
+            <button type="button" id="btnSettingsSave" class="btn-sm primary" ${dirty ? '' : 'disabled'}>Save</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const searchInput = document.getElementById('settingsSearchInput');
+    if (searchInput) {
+      searchInput.oninput = () => {
+        const pos = searchInput.selectionStart;
+        filterQuery = searchInput.value;
+        renderSettingsTabBody(_tab, body);
+        const nextInput = document.getElementById('settingsSearchInput');
+        if (nextInput) {
+          nextInput.focus();
+          if (pos != null) nextInput.setSelectionRange(pos, pos);
+        }
+      };
+    }
+
+    const resetBtn = document.getElementById('btnSettingsReset');
+    if (resetBtn) {
+      resetBtn.onclick = () => {
+        resetDraftToDefaults();
+        renderSettingsTabBody(_tab, body);
+      };
+    }
+
+    const cancelBtn = document.getElementById('btnSettingsCancel');
+    if (cancelBtn) {
+      cancelBtn.onclick = () => {
+        discardDraft();
+        renderSettingsTabBody(_tab, body);
+        showToast?.('Changes cancelled');
+      };
+    }
+
+    const saveBtn = document.getElementById('btnSettingsSave');
+    if (saveBtn) {
+      saveBtn.onclick = () => {
+        saveDraft();
+        renderSettingsTabBody(_tab, body);
+      };
+    }
+
+    const reloadBtn = document.getElementById('btnSettingsReloadPlugin');
+    if (reloadBtn) {
+      reloadBtn.onclick = () => onReloadPlugin?.();
+    }
+
+    body.querySelectorAll('[data-setting-key]').forEach((el) => {
+      el.onchange = () => {
+        const key = el.dataset.settingKey;
+        if (el.type === 'checkbox') {
+          setDraftSetting(key, el.checked);
+        } else {
+          const val = el.dataset.numeric === '1' ? Number(el.value) : el.value;
+          setDraftSetting(key, val);
+        }
+        syncFooterControls();
+        if (
+          key === 'terminalTheme' ||
+          key === 'terminalFontSize' ||
+          key === 'terminalCursorBlink' ||
+          key === 'theme'
+        ) {
+          const prevEl = document.getElementById('settingsTermPreview');
+          if (prevEl) prevEl.outerHTML = renderTerminalPreviewHtml(draft);
+        }
+      };
+    });
+  }
+
+  return {
+    getSettings,
+    getDraft,
+    isDirty,
+    hydrateSettings,
+    updateSetting,
+    setDraftSetting,
+    saveDraft,
+    discardDraft,
+    resetDefaults,
+    openSettingsTab,
+    renderSettingsTabBody,
+  };
+}

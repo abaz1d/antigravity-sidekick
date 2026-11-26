@@ -1,0 +1,228 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { findSupportedNode, isUiBundleStale, parseNodeMajor } from '../bin/sidekick-server.mjs';
+
+const MIN_NODE_MAJOR = 26;
+const __filename = fileURLToPath(import.meta.url);
+const DEFAULT_SOURCE_DIR = resolve(dirname(__filename), '..');
+
+export function parseInstallArgs(argv = []) {
+  const opts = {
+    source: '',
+    project: '',
+    pluginsRoot: '',
+    copy: false,
+    force: false,
+    build: true,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') opts.help = true;
+    else if (arg === '--copy') opts.copy = true;
+    else if (arg === '--force' || arg === '-f') opts.force = true;
+    else if (arg === '--no-build') opts.build = false;
+    else if ((arg === '--source' || arg === '--dir') && argv[i + 1]) opts.source = argv[++i];
+    else if (arg === '--project' && argv[i + 1]) opts.project = argv[++i];
+    else if (arg === '--plugins-root' && argv[i + 1]) opts.pluginsRoot = argv[++i];
+  }
+  return opts;
+}
+
+export function resolvePluginTarget({
+  project = '',
+  pluginsRoot = '',
+  home = homedir(),
+  pluginName = 'sidekick',
+} = {}) {
+  const root = pluginsRoot
+    ? resolve(pluginsRoot)
+    : project
+      ? join(resolve(project), '.agents', 'plugins')
+      : join(home, '.gemini', 'config', 'plugins');
+  return join(root, pluginName);
+}
+
+function safeRealpath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+export function linkOrCopyPlugin(
+  sourceDir,
+  targetPath,
+  { copy = false, force = false, platform = process.platform } = {},
+) {
+  const src = resolve(sourceDir);
+  const dst = resolve(targetPath);
+
+  if (!existsSync(join(src, 'plugin.json'))) {
+    throw new Error(`Invalid Sidekick directory (missing plugin.json): ${src}`);
+  }
+
+  let st = null;
+  try {
+    st = lstatSync(dst);
+  } catch {
+    st = null;
+  }
+
+  if (st && !st.isSymbolicLink() && safeRealpath(src) === safeRealpath(dst)) {
+    return { action: 'in-place', sourceDir: src, targetPath: dst };
+  }
+
+  mkdirSync(dirname(dst), { recursive: true });
+
+  if (st) {
+    if (st.isSymbolicLink()) {
+      const currentTarget = safeRealpath(resolve(dirname(dst), readlinkSync(dst)));
+      if (!copy && currentTarget === safeRealpath(src)) {
+        return { action: 'unchanged', sourceDir: src, targetPath: dst };
+      }
+      rmSync(dst, { recursive: true, force: true });
+    } else if (st.isDirectory() && readdirSync(dst).length === 0) {
+      rmSync(dst, { recursive: true, force: true });
+    } else if (force) {
+      rmSync(dst, { recursive: true, force: true });
+    } else {
+      throw new Error(
+        `Target already exists and is not a Sidekick link: ${dst}. Re-run with --force to replace it.`,
+      );
+    }
+  }
+
+  if (copy) {
+    cpSync(src, dst, {
+      recursive: true,
+      filter: (p) => !/[\\/]\.git(?:[\\/]|$)/.test(p),
+    });
+    return { action: 'copied', sourceDir: src, targetPath: dst };
+  }
+
+  // Windows directory junctions do not require administrator privileges
+  symlinkSync(src, dst, platform === 'win32' ? 'junction' : 'dir');
+  return { action: 'linked', sourceDir: src, targetPath: dst };
+}
+
+function runStep(cmd, args, cwd, env) {
+  const isWin = process.platform === 'win32';
+  const res = spawnSync(cmd, args, {
+    cwd,
+    env,
+    shell: isWin && /\.cmd$/i.test(cmd),
+    stdio: 'inherit',
+  });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(`Command failed (${res.status}): ${cmd} ${args.join(' ')}`);
+  }
+}
+
+export function installSidekick(opts = {}, { defaultSourceDir = DEFAULT_SOURCE_DIR } = {}) {
+  const sourceDir = resolve(opts.source || defaultSourceDir);
+  if (!existsSync(join(sourceDir, 'plugin.json'))) {
+    throw new Error(`plugin.json not found in ${sourceDir}`);
+  }
+
+  if (opts.build !== false) {
+    const nodeDir = dirname(process.execPath);
+    const env = {
+      ...process.env,
+      PATH: [nodeDir, process.env.PATH || ''].filter(Boolean).join(delimiter),
+    };
+    const isWin = process.platform === 'win32';
+    if (!existsSync(join(sourceDir, 'node_modules', '@modelcontextprotocol', 'sdk'))) {
+      const npmCandidate = join(nodeDir, isWin ? 'npm.cmd' : 'npm');
+      const npmBin = existsSync(npmCandidate) ? npmCandidate : isWin ? 'npm.cmd' : 'npm';
+      runStep(npmBin, ['install', '--omit=dev', '--no-audit', '--no-fund'], sourceDir, env);
+    }
+    if (isUiBundleStale(sourceDir)) {
+      runStep(process.execPath, [join(sourceDir, 'scripts', 'build.mjs')], sourceDir, env);
+    }
+  }
+
+  const targetPath = resolvePluginTarget({
+    project: opts.project,
+    pluginsRoot: opts.pluginsRoot,
+  });
+  return linkOrCopyPlugin(sourceDir, targetPath, {
+    copy: opts.copy,
+    force: opts.force,
+  });
+}
+
+function printHelp() {
+  process.stdout.write(`Usage: node scripts/install.mjs [options]
+
+Install and register Sidekick into Antigravity from any directory.
+
+Options:
+  --source, --dir <path>  Sidekick directory to install from (default: current checkout)
+  --project <workspace>   Install into <workspace>/.agents/plugins/sidekick (project-scoped)
+  --plugins-root <dir>    Override target plugins directory
+  --copy                  Copy files instead of creating a symlink/junction
+  --no-build              Skip npm install and UI build
+  --force, -f             Replace an existing non-symlink directory at target
+  -h, --help              Show this help
+`);
+}
+
+function isEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(__filename);
+  } catch {
+    return resolve(process.argv[1]) === __filename;
+  }
+}
+
+if (isEntrypoint()) {
+  const opts = parseInstallArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    process.exit(0);
+  }
+
+  const sourceDir = resolve(opts.source || DEFAULT_SOURCE_DIR);
+  const currentMajor = parseNodeMajor(process.versions.node);
+  if (currentMajor < MIN_NODE_MAJOR) {
+    const node26 = findSupportedNode(sourceDir);
+    if (!node26) {
+      process.stderr.write(
+        `Sidekick requires Node.js >= ${MIN_NODE_MAJOR} (current: ${process.version}). Install Node.js ${MIN_NODE_MAJOR}+ from https://nodejs.org or via mise.\n`,
+      );
+      process.exit(1);
+    }
+    const res = spawnSync(node26, [__filename, ...process.argv.slice(2)], { stdio: 'inherit' });
+    process.exit(res.status ?? 1);
+  }
+
+  try {
+    const result = installSidekick(opts);
+    spawnSync('agy', ['plugin', 'validate', result.targetPath], { stdio: 'ignore' });
+    process.stdout.write(
+      `Sidekick installed (${result.action}): ${result.sourceDir} -> ${result.targetPath}\n` +
+        'Open Antigravity Desktop and run /sk to open Sidekick.\n',
+    );
+  } catch (err) {
+    process.stderr.write(`Sidekick install failed: ${err?.message || err}\n`);
+    process.exit(1);
+  }
+}

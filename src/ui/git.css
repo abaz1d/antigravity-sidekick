@@ -1,0 +1,429 @@
+/* ==========================================================================
+   Source Control: diff editor, commit hints, graph lanes, quick diff gutter,
+   merge conflict bar and the blame hover card.
+   ========================================================================== */
+
+:root {
+  --sk-dv-del-line: rgba(255, 0, 0, 0.12);
+  --sk-dv-add-line: rgba(155, 185, 85, 0.14);
+  --sk-dv-del-char: rgba(255, 0, 0, 0.3);
+  --sk-dv-add-char: rgba(156, 204, 44, 0.3);
+  --sk-dv-empty: repeating-linear-gradient(-45deg, transparent 0 4px, rgba(204, 204, 204, 0.07) 4px 6px);
+  --sk-qd-add: #2ea043;
+  --sk-qd-mod: #0078d4;
+  --sk-qd-del: #f85149;
+}
+
+:root[data-theme="light"] {
+  --sk-dv-del-line: rgba(255, 0, 0, 0.1);
+  --sk-dv-add-line: rgba(155, 185, 85, 0.2);
+  --sk-dv-del-char: rgba(255, 0, 0, 0.22);
+  --sk-dv-add-char: rgba(156, 204, 44, 0.4);
+  --sk-dv-empty: repeating-linear-gradient(-45deg, transparent 0 4px, rgba(34, 34, 34, 0.07) 4px 6px);
+  --sk-qd-add: #2ea043;
+  --sk-qd-mod: #005fb8;
+  --sk-qd-del: #e51400;
+}
+
+/* ---- Diff editor ------------------------------------------------------------ */
+.dv {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.dv-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--sk-border);
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--sk-desc-fg);
+}
+
+.dv-labels {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.dv-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 4px;
+}
+
+.dv-count {
+  margin-right: 6px;
+}
+
+.dv-scroller {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  outline: none;
+  font-family: var(--sk-font-mono);
+  font-size: var(--sk-code-font-size, 13px);
+}
+
+.dv-spacer {
+  position: relative;
+}
+
+.dv-window {
+  position: absolute;
+  inset: 0;
+}
+
+.dv-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 20px;
+  line-height: 20px;
+  display: flex;
+}
+
+.dv-cell {
+  flex: 1 1 50%;
+  min-width: 0;
+  display: flex;
+  overflow: hidden;
+  white-space: pre;
+}
+
+.is-side .dv-cell + .dv-cell {
+  border-left: 1px solid var(--sk-border);
+}
+
+.dv-num {
+  flex: 0 0 44px;
+  padding-right: 10px;
+  text-align: right;
+  color: var(--sk-line-num, #6e7681);
+  user-select: none;
+}
+
+.dv-num[data-dv-open] {
+  cursor: pointer;
+}
+
+.dv-num[data-dv-open]:hover {
+  color: var(--sk-text-bright);
+}
+
+.dv-inline .dv-num {
+  flex-basis: 40px;
+}
+
+.dv-sign {
+  flex: 0 0 14px;
+  color: var(--sk-desc-fg);
+  user-select: none;
+}
+
+.dv-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--sk-text-bright);
+  will-change: transform;
+}
+
+.dv-del {
+  background: var(--sk-dv-del-line);
+}
+
+.dv-add {
+  background: var(--sk-dv-add-line);
+}
+
+.dv-empty {
+  background: var(--sk-dv-empty);
+}
+
+.dv-char-del {
+  background: var(--sk-dv-del-char);
+}
+
+.dv-char-add {
+  background: var(--sk-dv-add-char);
+}
+
+.dv-row.dv-focus .dv-num {
+  box-shadow: inset 2px 0 0 var(--sk-focus-border, #0078d4);
+}
+
+/* Horizontal scroll slides .dv-text left via transform: keep the gutter on top so code never runs under the numbers */
+.dv-num,
+.dv-sign {
+  position: relative;
+  z-index: 1;
+  background: var(--sk-editor-bg);
+}
+
+.dv-del > .dv-num,
+.dv-del > .dv-sign {
+  background: linear-gradient(var(--sk-dv-del-line), var(--sk-dv-del-line)), var(--sk-editor-bg);
+}
+
+.dv-add > .dv-num,
+.dv-add > .dv-sign {
+  background: linear-gradient(var(--sk-dv-add-line), var(--sk-dv-add-line)), var(--sk-editor-bg);
+}
+
+.dv-empty > .dv-num,
+.dv-empty > .dv-sign {
+  background: transparent;
+}
+
+.dv-acts {
+  position: absolute;
+  top: 1px;
+  right: 8px;
+  display: none;
+  gap: 2px;
+  z-index: 2;
+}
+
+.is-side .dv-acts {
+  right: auto;
+  left: calc(50% + 2px);
+}
+
+.dv-row.dv-hover .dv-acts,
+.dv-row.dv-focus .dv-acts {
+  display: inline-flex;
+}
+
+.dv-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--sk-border);
+  border-radius: 3px;
+  background: var(--sk-editor-bg, var(--sk-bg));
+  color: var(--sk-icon);
+  cursor: pointer;
+}
+
+.dv-act:hover {
+  background: var(--sk-toolbar-hover);
+  color: var(--sk-text-bright);
+}
+
+.dv-act svg,
+.dv-act .codicon {
+  width: 14px;
+  height: 14px;
+  font-size: 14px;
+}
+
+/* ---- Commit box hints -------------------------------------------------------- */
+.scm-hints {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: -2px 12px 6px 20px;
+  font-size: 12px;
+  color: var(--sk-desc-fg);
+}
+
+.scm-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 18px;
+  line-height: 1.35;
+}
+
+.scm-hint[hidden] {
+  display: none;
+}
+
+.scm-hint a {
+  color: var(--sk-link-fg);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.scm-hint a:hover {
+  text-decoration: underline;
+}
+
+.scm-hint-warn {
+  color: var(--sk-warning-fg);
+}
+
+.scm-hint-warn > span:nth-child(2) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scm-hint-len {
+  color: var(--sk-warning-fg);
+}
+
+.scm-hint-spinner {
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid var(--sk-desc-fg);
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: sk-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes sk-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---- Graph lanes and commit files --------------------------------------------- */
+.scm-graph-svg {
+  flex-shrink: 0;
+  overflow: visible;
+}
+
+.scm-graph-row.outgoing .scm-graph-subject::after {
+  content: ' ↑';
+  color: var(--sk-desc-fg);
+}
+
+.scm-graph-row.expanded {
+  background: var(--sk-list-inactive-bg);
+}
+
+.scm-commit-files .tree-row {
+  height: 24px;
+  line-height: 24px;
+}
+
+.scm-commit-meta {
+  padding: 2px 10px 4px 32px;
+  font-size: 12px;
+  color: var(--sk-desc-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.scm-commit-meta a {
+  color: var(--sk-link-fg);
+  text-decoration: none;
+}
+
+.tree-row.scm-selected {
+  background: var(--sk-list-inactive-bg);
+}
+
+.scm-graph-search input {
+  width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--sk-input-border, var(--sk-border));
+  border-radius: 2px;
+  background: var(--sk-input-bg);
+  color: var(--sk-text-bright);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.scm-graph-search input:focus {
+  border-color: var(--sk-focus-border, #0078d4);
+}
+
+.scm-graph-more {
+  display: block;
+  width: 100%;
+  height: 22px;
+  border: 0;
+  background: transparent;
+  color: var(--sk-link-fg);
+  font-size: 12px;
+  text-align: left;
+  padding-left: 28px;
+  cursor: pointer;
+}
+
+.scm-graph-more:hover {
+  text-decoration: underline;
+}
+
+.scm-graph-search {
+  margin: 4px 8px;
+}
+
+/* ---- Blame hover card (GitLens) ----------------------------------------------------- */
+.sk-blame-card {
+  position: fixed;
+  z-index: 1000;
+  max-width: 460px;
+  min-width: 260px;
+  padding: 8px 10px;
+  border: 1px solid var(--sk-menu-border);
+  border-radius: 4px;
+  background: var(--sk-menu-bg);
+  box-shadow: 0 2px 8px var(--sk-widget-shadow);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--sk-text);
+}
+
+.sk-blame-card .bc-head {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  margin-bottom: 4px;
+}
+
+.sk-blame-card .bc-author {
+  font-weight: 600;
+  color: var(--sk-text-bright);
+}
+
+.sk-blame-card .bc-date {
+  color: var(--sk-desc-fg);
+}
+
+.sk-blame-card .bc-msg {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+  margin-bottom: 6px;
+}
+
+.sk-blame-card .bc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-top: 6px;
+  border-top: 1px solid var(--sk-border);
+}
+
+.sk-blame-card a {
+  color: var(--sk-link-fg);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.sk-blame-card a:hover {
+  text-decoration: underline;
+}
+
+.sk-blame-card code {
+  font-family: var(--sk-font-mono);
+}

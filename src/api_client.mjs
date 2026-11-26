@@ -1,0 +1,1576 @@
+import { randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { resolveInsideWorkspace, resolveWorkspaceRoot } from './workspace.mjs';
+import { parseDotEnv } from './shared.mjs';
+
+export { parseDotEnv };
+
+const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+const REQUEST_METHODS = new Set([...HTTP_METHODS, 'WS']);
+const MAX_RESPONSE_PREVIEW_BYTES = 256 * 1024;
+const MAX_WS_SESSIONS = 12;
+const MAX_WS_EVENTS = 400;
+const MAX_SCAN_FILES = 400;
+const SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  '.next',
+  '.nuxt',
+  'vendor',
+  'target',
+  '__pycache__',
+]);
+
+function sanitizeSlug(name, fallback = 'request') {
+  const clean = String(name || '')
+    .replace(/\.bru$/i, '')
+    .replace(/[<>:"/\\|?*\0]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  if (!clean || clean === '.' || clean === '..') return fallback;
+  return clean;
+}
+
+export function normalizeRequest(raw = {}) {
+  const method = String(raw.method || 'GET').toUpperCase();
+  const safeMethod = REQUEST_METHODS.has(method) ? method : 'GET';
+  const normPairs = (arr) =>
+    (Array.isArray(arr) ? arr : [])
+      .filter((x) => x && typeof x === 'object')
+      .map((x) => ({
+        key: String(x.key ?? ''),
+        value: String(x.value ?? ''),
+        enabled: x.enabled !== false,
+      }));
+
+  const authType = ['none', 'bearer', 'basic'].includes(raw.auth?.type) ? raw.auth.type : 'none';
+  const bodyMode = ['none', 'json', 'form', 'text'].includes(raw.body?.mode)
+    ? raw.body.mode
+    : 'none';
+
+  return {
+    name: String(raw.name || 'Untitled Request').trim() || 'Untitled Request',
+    method: safeMethod,
+    url: String(raw.url || '').trim(),
+    params: normPairs(raw.params),
+    headers: normPairs(raw.headers),
+    auth: {
+      type: authType,
+      token: String(raw.auth?.token ?? ''),
+      username: String(raw.auth?.username ?? ''),
+      password: String(raw.auth?.password ?? ''),
+    },
+    body: {
+      mode: bodyMode,
+      raw: String(raw.body?.raw ?? ''),
+      form: normPairs(raw.body?.form),
+    },
+    relPath: raw.relPath ? String(raw.relPath) : null,
+    seq: Number.isInteger(raw.seq) ? raw.seq : 1,
+  };
+}
+
+// ---- Bruno .bru Parser (tracks brace depth for multi-line body:json blocks) ----
+function extractBruBlocks(text) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  const blocks = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    const openBrace = trimmed.match(/^([a-zA-Z0-9_:-]+)\s*\{$/);
+    const openBracket = trimmed.match(/^([a-zA-Z0-9_:-]+)\s*\[$/);
+
+    if (openBrace) {
+      const name = openBrace[1].toLowerCase();
+      const isRawBody =
+        name === 'body:json' ||
+        name === 'body:text' ||
+        name === 'body:xml' ||
+        name === 'body:graphql';
+      let depth = 1;
+      const bodyLines = [];
+      i++;
+      while (i < lines.length && depth > 0) {
+        const line = lines[i];
+        if (isRawBody) {
+          // Only track closing '}' at column 0 or balanced braces outside JSON strings
+          let inStr = false;
+          let escaped = false;
+          for (let c = 0; c < line.length; c++) {
+            const ch = line[c];
+            if (escaped) {
+              escaped = false;
+              continue;
+            }
+            if (ch === '\\' && inStr) {
+              escaped = true;
+              continue;
+            }
+            if (ch === '"') inStr = !inStr;
+            else if (!inStr) {
+              if (ch === '{') depth++;
+              else if (ch === '}') depth--;
+            }
+          }
+          if (depth <= 0 && line.trim() === '}') {
+            i++;
+            break;
+          }
+          if (depth <= 0) {
+            bodyLines.push(line.replace(/\}\s*$/, ''));
+            i++;
+            break;
+          }
+          bodyLines.push(line);
+        } else {
+          if (line.trim() === '}') {
+            depth--;
+            i++;
+            break;
+          }
+          bodyLines.push(line);
+        }
+        i++;
+      }
+      blocks.push({ name, kind: 'brace', lines: bodyLines });
+      continue;
+    }
+
+    if (openBracket) {
+      const name = openBracket[1].toLowerCase();
+      const bodyLines = [];
+      i++;
+      while (i < lines.length) {
+        const line = lines[i];
+        if (line.trim() === ']') {
+          i++;
+          break;
+        }
+        bodyLines.push(line);
+        i++;
+      }
+      blocks.push({ name, kind: 'bracket', lines: bodyLines });
+      continue;
+    }
+
+    i++;
+  }
+
+  return blocks;
+}
+
+function parseBruKeyValues(lines) {
+  const pairs = [];
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('#')) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon === -1) continue;
+    let key = trimmed.slice(0, colon).trim();
+    const value = trimmed.slice(colon + 1).trim();
+    let enabled = true;
+    if (key.startsWith('~')) {
+      enabled = false;
+      key = key.slice(1).trim();
+    }
+    if (key) pairs.push({ key, value, enabled });
+  }
+  return pairs;
+}
+
+function unindentBlock(lines) {
+  const nonEmpty = lines.filter((l) => l.trim().length > 0);
+  if (!nonEmpty.length) return '';
+  const minIndent = Math.min(
+    ...nonEmpty.map((l) => {
+      const m = l.match(/^(\s*)/);
+      return m ? m[1].length : 0;
+    }),
+  );
+  return lines.map((l) => l.slice(minIndent)).join('\n').trim();
+}
+
+export function parseBru(text, fallbackName = 'Request') {
+  const blocks = extractBruBlocks(text);
+  const req = normalizeRequest({ name: fallbackName });
+
+  for (const b of blocks) {
+    if (b.name === 'meta') {
+      for (const kv of parseBruKeyValues(b.lines)) {
+        if (kv.key === 'name' && kv.value) req.name = kv.value;
+        else if (kv.key === 'seq' && Number.isInteger(Number(kv.value))) req.seq = Number(kv.value);
+      }
+    } else if (REQUEST_METHODS.has(b.name.toUpperCase())) {
+      req.method = b.name.toUpperCase();
+      for (const kv of parseBruKeyValues(b.lines)) {
+        if (kv.key === 'url') req.url = kv.value;
+      }
+    } else if (b.name === 'params:query' || b.name === 'query') {
+      req.params.push(...parseBruKeyValues(b.lines));
+    } else if (b.name === 'headers') {
+      req.headers.push(...parseBruKeyValues(b.lines));
+    } else if (b.name === 'auth:bearer') {
+      req.auth.type = 'bearer';
+      for (const kv of parseBruKeyValues(b.lines)) {
+        if (kv.key === 'token') req.auth.token = kv.value;
+      }
+    } else if (b.name === 'auth:basic') {
+      req.auth.type = 'basic';
+      for (const kv of parseBruKeyValues(b.lines)) {
+        if (kv.key === 'username') req.auth.username = kv.value;
+        else if (kv.key === 'password') req.auth.password = kv.value;
+      }
+    } else if (b.name === 'body:json') {
+      req.body.mode = 'json';
+      req.body.raw = unindentBlock(b.lines);
+    } else if (b.name === 'body:text' || b.name === 'body:xml' || b.name === 'body:graphql') {
+      req.body.mode = 'text';
+      req.body.raw = unindentBlock(b.lines);
+    } else if (b.name === 'body:form-urlencoded' || b.name === 'body:multipart-form') {
+      req.body.mode = 'form';
+      req.body.form.push(...parseBruKeyValues(b.lines));
+    }
+  }
+
+  return req;
+}
+
+export function serializeBru(rawReq) {
+  const req = normalizeRequest(rawReq);
+  const bodyTag =
+    req.body.mode === 'json'
+      ? 'json'
+      : req.body.mode === 'form'
+        ? 'formUrlEncoded'
+        : req.body.mode === 'text'
+          ? 'text'
+          : 'none';
+  const authTag = req.auth.type !== 'none' ? req.auth.type : 'none';
+
+  const parts = [];
+  const metaType = req.method === 'WS' ? 'ws' : 'http';
+  parts.push(`meta {\n  name: ${req.name}\n  type: ${metaType}\n  seq: ${req.seq || 1}\n}`);
+  parts.push(
+    `${req.method.toLowerCase()} {\n  url: ${req.url}\n  body: ${bodyTag}\n  auth: ${authTag}\n}`,
+  );
+
+  const validParams = req.params.filter((p) => p.key.trim());
+  if (validParams.length > 0) {
+    const lines = validParams.map(
+      (p) => `  ${p.enabled ? '' : '~'}${p.key.trim()}: ${p.value}`,
+    );
+    parts.push(`params:query {\n${lines.join('\n')}\n}`);
+  }
+
+  const validHeaders = req.headers.filter((h) => h.key.trim());
+  if (validHeaders.length > 0) {
+    const lines = validHeaders.map(
+      (h) => `  ${h.enabled ? '' : '~'}${h.key.trim()}: ${h.value}`,
+    );
+    parts.push(`headers {\n${lines.join('\n')}\n}`);
+  }
+
+  if (req.auth.type === 'bearer') {
+    parts.push(`auth:bearer {\n  token: ${req.auth.token}\n}`);
+  } else if (req.auth.type === 'basic') {
+    parts.push(
+      `auth:basic {\n  username: ${req.auth.username}\n  password: ${req.auth.password}\n}`,
+    );
+  }
+
+  if (req.body.mode === 'json' && req.body.raw.trim()) {
+    const indented = req.body.raw
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((l) => `  ${l}`)
+      .join('\n');
+    parts.push(`body:json {\n${indented}\n}`);
+  } else if (req.body.mode === 'text' && req.body.raw.trim()) {
+    const indented = req.body.raw
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((l) => `  ${l}`)
+      .join('\n');
+    parts.push(`body:text {\n${indented}\n}`);
+  } else if (req.body.mode === 'form') {
+    const validForm = req.body.form.filter((f) => f.key.trim());
+    if (validForm.length > 0) {
+      const lines = validForm.map(
+        (f) => `  ${f.enabled ? '' : '~'}${f.key.trim()}: ${f.value}`,
+      );
+      parts.push(`body:form-urlencoded {\n${lines.join('\n')}\n}`);
+    }
+  }
+
+  return `${parts.join('\n\n')}\n`;
+}
+
+export function parseBruEnv(text) {
+  const blocks = extractBruBlocks(text);
+  const vars = {};
+  const secretKeys = new Set();
+
+  for (const b of blocks) {
+    if (b.name === 'vars') {
+      for (const kv of parseBruKeyValues(b.lines)) {
+        if (kv.enabled) vars[kv.key] = kv.value;
+      }
+    } else if (b.name === 'vars:secret') {
+      for (const rawLine of b.lines) {
+        const clean = rawLine.trim().replace(/,$/, '').trim();
+        if (clean && !clean.startsWith('#') && !clean.startsWith('//')) {
+          secretKeys.add(clean);
+        }
+      }
+    }
+  }
+
+  return { vars, secretKeys: [...secretKeys] };
+}
+
+// ---- cURL Parser & Generator ----
+function tokenizeShellCommand(cmd) {
+  const normalized = String(cmd || '').replace(/\\\r?\n/g, ' ');
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < normalized.length) {
+        const next = normalized[i + 1];
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          cur += next;
+          i++;
+          continue;
+        }
+      }
+      if (ch === '"') quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
+export function parseCurl(curlText) {
+  const tokens = tokenizeShellCommand(curlText);
+  if (!tokens.length) throw new Error('Empty cURL command.');
+
+  let i = 0;
+  if (tokens[0].toLowerCase() === 'curl') i = 1;
+
+  let method = null;
+  let forceGet = false;
+  let url = '';
+  const headers = [];
+  const dataParts = [];
+  const formParts = [];
+  let auth = { type: 'none', token: '', username: '', password: '' };
+
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t === '-X' || t === '--request') {
+      method = String(tokens[i + 1] || 'GET').toUpperCase();
+      i += 2;
+    } else if (t === '-G' || t === '--get') {
+      forceGet = true;
+      i += 1;
+    } else if (t === '--url') {
+      url = tokens[i + 1] || '';
+      i += 2;
+    } else if (t === '-H' || t === '--header') {
+      const rawH = tokens[i + 1] || '';
+      const sepIdx = rawH.indexOf(':');
+      if (sepIdx > 0) {
+        const k = rawH.slice(0, sepIdx).trim();
+        const v = rawH.slice(sepIdx + 1).trim();
+        if (k.toLowerCase() === 'authorization' && /^bearer\s+/i.test(v)) {
+          auth = { type: 'bearer', token: v.replace(/^bearer\s+/i, '').trim(), username: '', password: '' };
+        } else {
+          headers.push({ key: k, value: v, enabled: true });
+        }
+      }
+      i += 2;
+    } else if (t === '-b' || t === '--cookie') {
+      if (tokens[i + 1]) headers.push({ key: 'Cookie', value: tokens[i + 1], enabled: true });
+      i += 2;
+    } else if (t === '-A' || t === '--user-agent') {
+      if (tokens[i + 1]) headers.push({ key: 'User-Agent', value: tokens[i + 1], enabled: true });
+      i += 2;
+    } else if (t === '-u' || t === '--user') {
+      const rawU = tokens[i + 1] || '';
+      const c = rawU.indexOf(':');
+      auth = {
+        type: 'basic',
+        token: '',
+        username: c === -1 ? rawU : rawU.slice(0, c),
+        password: c === -1 ? '' : rawU.slice(c + 1),
+      };
+      i += 2;
+    } else if (
+      t === '-d' ||
+      t === '--data' ||
+      t === '--data-raw' ||
+      t === '--data-binary' ||
+      t === '--data-ascii' ||
+      t === '--data-urlencode'
+    ) {
+      if (tokens[i + 1] !== undefined) dataParts.push(tokens[i + 1]);
+      i += 2;
+    } else if (t === '-F' || t === '--form') {
+      const rawF = tokens[i + 1] || '';
+      const eq = rawF.indexOf('=');
+      if (eq > 0) {
+        formParts.push({ key: rawF.slice(0, eq), value: rawF.slice(eq + 1), enabled: true });
+      }
+      i += 2;
+    } else if (t.startsWith('--') && t.includes('=')) {
+      const eq = t.indexOf('=');
+      const flag = t.slice(0, eq);
+      const val = t.slice(eq + 1);
+      if (flag === '--request') method = val.toUpperCase();
+      else if (flag === '--url') url = val;
+      else if (flag === '--data' || flag === '--data-raw') dataParts.push(val);
+      i += 1;
+    } else if (
+      t === '-o' ||
+      t === '--output' ||
+      t === '-m' ||
+      t === '--max-time' ||
+      t === '--connect-timeout' ||
+      t === '-x' ||
+      t === '--proxy'
+    ) {
+      i += 2;
+    } else if (t.startsWith('-')) {
+      i += 1;
+    } else if (!url) {
+      url = t;
+      i += 1;
+    } else {
+      i += 1;
+    }
+  }
+
+  if (!url) throw new Error('Could not find URL in cURL command.');
+
+  // Extract inline query parameters cleanly
+  const params = [];
+  let cleanUrl = url;
+  const qIdx = url.indexOf('?');
+  if (qIdx !== -1 && !url.slice(qIdx).includes('{{')) {
+    cleanUrl = url.slice(0, qIdx);
+    const sp = new URLSearchParams(url.slice(qIdx + 1));
+    for (const [k, v] of sp.entries()) params.push({ key: k, value: v, enabled: true });
+  }
+
+  let body = { mode: 'none', raw: '', form: [] };
+  if (forceGet) {
+    method = 'GET';
+    for (const d of dataParts) {
+      const sp = new URLSearchParams(d);
+      for (const [k, v] of sp.entries()) params.push({ key: k, value: v, enabled: true });
+    }
+  } else if (formParts.length > 0) {
+    if (!method) method = 'POST';
+    body = { mode: 'form', raw: '', form: formParts };
+  } else if (dataParts.length > 0) {
+    if (!method) method = 'POST';
+    const joined = dataParts.join('&');
+    const ct = headers.find((h) => h.key.toLowerCase() === 'content-type')?.value.toLowerCase() || '';
+    const trimmed = joined.trim();
+    if (ct.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      let pretty = joined;
+      try {
+        pretty = JSON.stringify(JSON.parse(joined), null, 2);
+      } catch {
+        // Keep raw if contains {{vars}} or non-strict JSON
+      }
+      body = { mode: 'json', raw: pretty, form: [] };
+    } else if (ct.includes('x-www-form-urlencoded') && joined.includes('=')) {
+      const form = [];
+      const sp = new URLSearchParams(joined);
+      for (const [k, v] of sp.entries()) form.push({ key: k, value: v, enabled: true });
+      body = { mode: 'form', raw: '', form };
+    } else {
+      body = { mode: 'text', raw: joined, form: [] };
+    }
+  }
+
+  let label = 'cURL Request';
+  try {
+    const parsed = new URL(cleanUrl.startsWith('http') ? cleanUrl : `https://${cleanUrl}`);
+    const segs = parsed.pathname.split('/').filter(Boolean);
+    label = `${method || 'GET'} /${segs.slice(-2).join('/')}`;
+  } catch {
+    label = `${method || 'GET'} Request`;
+  }
+
+  return normalizeRequest({
+    name: label,
+    method: method || 'GET',
+    url: cleanUrl,
+    params,
+    headers,
+    auth,
+    body,
+  });
+}
+
+function sq(str) {
+  return `'${String(str).replace(/'/g, "'\\''")}'`;
+}
+
+export function toCurl(rawReq) {
+  const req = normalizeRequest(rawReq);
+  const parts = [`curl -X ${req.method}`];
+  let fullUrl = req.url;
+  const activeParams = req.params.filter((p) => p.enabled && p.key.trim());
+  if (activeParams.length > 0) {
+    const qs = activeParams
+      .map((p) => `${encodeURIComponent(p.key.trim())}=${encodeURIComponent(p.value)}`)
+      .join('&');
+    fullUrl += fullUrl.includes('?') ? `&${qs}` : `?${qs}`;
+  }
+  parts.push(sq(fullUrl));
+
+  if (req.auth.type === 'bearer' && req.auth.token) {
+    parts.push(`-H ${sq(`Authorization: Bearer ${req.auth.token}`)}`);
+  } else if (req.auth.type === 'basic' && (req.auth.username || req.auth.password)) {
+    parts.push(`-u ${sq(`${req.auth.username}:${req.auth.password}`)}`);
+  }
+
+  for (const h of req.headers) {
+    if (!h.enabled || !h.key.trim()) continue;
+    parts.push(`-H ${sq(`${h.key.trim()}: ${h.value}`)}`);
+  }
+
+  if (req.body.mode === 'json' && req.body.raw.trim()) {
+    if (!req.headers.some((h) => h.enabled && h.key.toLowerCase() === 'content-type')) {
+      parts.push(`-H 'Content-Type: application/json'`);
+    }
+    parts.push(`--data-raw ${sq(req.body.raw)}`);
+  } else if (req.body.mode === 'text' && req.body.raw.trim()) {
+    parts.push(`--data-raw ${sq(req.body.raw)}`);
+  } else if (req.body.mode === 'form') {
+    for (const f of req.body.form) {
+      if (!f.enabled || !f.key.trim()) continue;
+      parts.push(`--data-urlencode ${sq(`${f.key.trim()}=${f.value}`)}`);
+    }
+  }
+
+  return parts.join(' \\\n  ');
+}
+
+// ---- Postman v2.0 / v2.1 Importer (Collection & Environment) ----
+function extractPostmanAuth(authObj) {
+  if (!authObj || typeof authObj !== 'object') {
+    return { type: 'none', token: '', username: '', password: '' };
+  }
+  const toMap = (list) => {
+    const m = {};
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (item?.key) m[item.key] = String(item.value ?? '');
+      }
+    } else if (list && typeof list === 'object') {
+      Object.assign(m, list);
+    }
+    return m;
+  };
+  if (authObj.type === 'bearer') {
+    const m = toMap(authObj.bearer);
+    return { type: 'bearer', token: m.token || '', username: '', password: '' };
+  }
+  if (authObj.type === 'basic') {
+    const m = toMap(authObj.basic);
+    return { type: 'basic', token: '', username: m.username || '', password: m.password || '' };
+  }
+  return { type: 'none', token: '', username: '', password: '' };
+}
+
+export function parsePostmanCollection(jsonText) {
+  let doc;
+  try {
+    doc = JSON.parse(String(jsonText || ''));
+  } catch {
+    throw new Error('Invalid JSON file.');
+  }
+
+  // Postman Environment JSON?
+  if (Array.isArray(doc?.values) && !Array.isArray(doc?.item)) {
+    const envName = sanitizeSlug(doc.name || 'imported-env', 'imported-env');
+    const vars = {};
+    const secretKeys = [];
+    for (const v of doc.values) {
+      if (!v?.key || v.enabled === false) continue;
+      if (v.type === 'secret') {
+        secretKeys.push(String(v.key));
+      } else {
+        vars[String(v.key)] = String(v.value ?? '');
+      }
+    }
+    return { kind: 'environment', name: envName, vars, secretKeys };
+  }
+
+  if (!Array.isArray(doc?.item)) {
+    throw new Error('JSON is not a valid Postman Collection v2.0/v2.1 or Environment.');
+  }
+
+  const colName = sanitizeSlug(doc.info?.name || 'Imported Collection', 'Imported');
+  const rootAuth = extractPostmanAuth(doc.auth);
+  const requests = [];
+  let seq = 1;
+
+  function walk(items, folderParts, inheritedAuth) {
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const folderAuth = item.auth ? extractPostmanAuth(item.auth) : inheritedAuth;
+      if (Array.isArray(item.item)) {
+        walk(item.item, [...folderParts, sanitizeSlug(item.name || 'folder', 'folder')], folderAuth);
+        continue;
+      }
+      const r = item.request;
+      if (!r) continue;
+      const rawUrl =
+        typeof r.url === 'string'
+          ? r.url
+          : r.url?.raw ||
+            [
+              r.url?.protocol ? `${r.url.protocol}://` : '',
+              Array.isArray(r.url?.host) ? r.url.host.join('.') : r.url?.host || '',
+              Array.isArray(r.url?.path) ? `/${r.url.path.join('/')}` : '',
+            ].join('');
+
+      const params = [];
+      let cleanUrl = rawUrl;
+      if (typeof r.url === 'object' && Array.isArray(r.url?.query) && r.url.query.length > 0) {
+        const qIdx = rawUrl.indexOf('?');
+        if (qIdx !== -1) cleanUrl = rawUrl.slice(0, qIdx);
+        for (const q of r.url.query) {
+          if (!q?.key) continue;
+          params.push({ key: String(q.key), value: String(q.value ?? ''), enabled: !q.disabled });
+        }
+      }
+
+      const headers = (Array.isArray(r.header) ? r.header : [])
+        .filter((h) => h?.key)
+        .map((h) => ({ key: String(h.key), value: String(h.value ?? ''), enabled: !h.disabled }));
+
+      const auth = r.auth ? extractPostmanAuth(r.auth) : folderAuth;
+
+      let body = { mode: 'none', raw: '', form: [] };
+      if (r.body && typeof r.body === 'object') {
+        if (r.body.mode === 'raw') {
+          const lang = r.body.options?.raw?.language || '';
+          const rawStr = String(r.body.raw ?? '');
+          const isJson =
+            lang === 'json' ||
+            headers.some(
+              (h) => h.key.toLowerCase() === 'content-type' && h.value.toLowerCase().includes('json'),
+            ) ||
+            rawStr.trim().startsWith('{') ||
+            rawStr.trim().startsWith('[');
+          body = { mode: isJson ? 'json' : 'text', raw: rawStr, form: [] };
+        } else if (r.body.mode === 'urlencoded' && Array.isArray(r.body.urlencoded)) {
+          body = {
+            mode: 'form',
+            raw: '',
+            form: r.body.urlencoded
+              .filter((f) => f?.key)
+              .map((f) => ({ key: String(f.key), value: String(f.value ?? ''), enabled: !f.disabled })),
+          };
+        } else if (r.body.mode === 'formdata' && Array.isArray(r.body.formdata)) {
+          body = {
+            mode: 'form',
+            raw: '',
+            form: r.body.formdata
+              .filter((f) => f?.key && f.type !== 'file')
+              .map((f) => ({ key: String(f.key), value: String(f.value ?? ''), enabled: !f.disabled })),
+          };
+        }
+      }
+
+      requests.push({
+        folderParts,
+        request: normalizeRequest({
+          name: item.name || `Request ${seq}`,
+          method: r.method || 'GET',
+          url: cleanUrl,
+          params,
+          headers,
+          auth,
+          body,
+          seq: seq++,
+        }),
+      });
+    }
+  }
+
+  walk(doc.item, [colName], rootAuth);
+  return { kind: 'collection', name: colName, requests };
+}
+
+// ---- Project-Aware Collection & Environment Discovery ----
+function findCollectionRoots(workspaceRoot) {
+  const roots = [];
+  const seen = new Set();
+  const addRoot = (absDir, kind, label) => {
+    const r = resolve(absDir);
+    if (seen.has(r) || !existsSync(r)) return;
+    seen.add(r);
+    roots.push({ absDir: r, relDir: relative(workspaceRoot, r) || '.', kind, label });
+  };
+
+  // 1. Sidekick's Git-friendly API folder
+  const sidekickApi = join(workspaceRoot, '.sidekick', 'api');
+  if (existsSync(sidekickApi) && statSync(sidekickApi).isDirectory()) {
+    addRoot(sidekickApi, 'sidekick', '.sidekick/api');
+  }
+
+  // 2. Native Bruno collection at project root or 1-level child folders (bruno.json)
+  if (existsSync(join(workspaceRoot, 'bruno.json'))) {
+    addRoot(workspaceRoot, 'bruno', basename(workspaceRoot));
+  } else {
+    try {
+      for (const ent of readdirSync(workspaceRoot, { withFileTypes: true })) {
+        if (!ent.isDirectory() || SKIP_DIRS.has(ent.name)) continue;
+        const sub = join(workspaceRoot, ent.name);
+        if (existsSync(join(sub, 'bruno.json'))) {
+          addRoot(sub, 'bruno', ent.name);
+        }
+      }
+    } catch {
+      // Ignore unreadable root
+    }
+  }
+
+  return roots;
+}
+
+const AGENT_CREATED_MARKER = '# sidekick:agent-created';
+
+function isAgentCreatedBru(text) {
+  return String(text || '').startsWith(AGENT_CREATED_MARKER);
+}
+
+export function loadWorkspaceEnvironments(workspaceRoot) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  const envs = [];
+
+  // .env & .env.local (auto-detected per project, values masked in UI preview!)
+  const dotEnvVars = {};
+  for (const fname of ['.env', '.env.local']) {
+    const p = join(root, fname);
+    if (existsSync(p)) {
+      try {
+        Object.assign(dotEnvVars, parseDotEnv(readFileSync(p, 'utf-8')));
+      } catch {
+        // Ignore unreadable .env
+      }
+    }
+  }
+  const dotEnvKeys = Object.keys(dotEnvVars);
+  if (dotEnvKeys.length > 0) {
+    envs.push({
+      id: 'dotenv',
+      name: '.env (Project)',
+      source: 'dotenv',
+      vars: dotEnvVars,
+      trustedVars: dotEnvVars,
+      secretKeys: dotEnvKeys,
+    });
+  }
+
+  // environments/*.bru across discovered collection roots
+  for (const col of findCollectionRoots(root)) {
+    const envDir = join(col.absDir, 'environments');
+    if (!existsSync(envDir) || !statSync(envDir).isDirectory()) continue;
+    try {
+      for (const ent of readdirSync(envDir, { withFileTypes: true })) {
+        if (!ent.isFile() || !ent.name.endsWith('.bru')) continue;
+        const abs = join(envDir, ent.name);
+        const rawText = readFileSync(abs, 'utf-8');
+        const agentCreated = isAgentCreatedBru(rawText);
+        const parsed = parseBruEnv(rawText);
+        const merged = { ...dotEnvVars, ...parsed.vars };
+        const eName = basename(ent.name, '.bru');
+        envs.push({
+          id: `bru:${relative(root, abs)}`,
+          name: eName,
+          source: 'bru',
+          agentCreated,
+          vars: merged,
+          // Never let an agent-imported environment add new trusted hosts for .env secrets
+          trustedVars: agentCreated ? dotEnvVars : merged,
+          secretKeys: [...new Set([...dotEnvKeys, ...parsed.secretKeys])],
+        });
+      }
+    } catch {
+      // Skip unreadable env dir
+    }
+  }
+
+  return envs;
+}
+
+export function listWorkspaceCollections(workspaceRoot) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  const colRoots = findCollectionRoots(root);
+  const items = [];
+  let count = 0;
+
+  function scanDir(absDir, groupPrefix) {
+    if (count >= MAX_SCAN_FILES) return;
+    let ents;
+    try {
+      ents = readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    ents.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    for (const ent of ents) {
+      if (count >= MAX_SCAN_FILES) return;
+      if (ent.name === 'environments' || SKIP_DIRS.has(ent.name)) continue;
+      const full = join(absDir, ent.name);
+      if (ent.isDirectory()) {
+        scanDir(full, groupPrefix ? `${groupPrefix}/${ent.name}` : ent.name);
+      } else if (ent.isFile() && ent.name.endsWith('.bru') && ent.name !== 'collection.bru') {
+        try {
+          const raw = readFileSync(full, 'utf-8');
+          const relPath = relative(root, full).split(sep).join('/');
+          const req = parseBru(raw, basename(ent.name, '.bru'));
+          req.relPath = relPath;
+          items.push({
+            relPath,
+            group: groupPrefix || 'Requests',
+            name: req.name,
+            method: req.method,
+            url: req.url,
+            seq: req.seq,
+            agentCreated: isAgentCreatedBru(raw),
+            request: req,
+          });
+          count++;
+        } catch {
+          // Skip unreadable .bru
+        }
+      }
+    }
+  }
+
+  for (const col of colRoots) {
+    scanDir(col.absDir, col.kind === 'sidekick' ? '' : col.label);
+  }
+
+  items.sort((a, b) => {
+    const g = a.group.localeCompare(b.group);
+    if (g !== 0) return g;
+    return (a.seq || 0) - (b.seq || 0) || a.name.localeCompare(b.name);
+  });
+
+  // Expose ONLY masked variable previews to UI (never leak raw .env secrets into UI state)
+  const rawEnvs = loadWorkspaceEnvironments(root);
+  const publicEnvs = rawEnvs.map((e) => {
+    const secretSet = new Set(e.secretKeys);
+    const preview = Object.keys(e.vars).map((k) => ({
+      key: k,
+      value: secretSet.has(k) ? '••••' : e.vars[k],
+      secret: secretSet.has(k),
+    }));
+    return { id: e.id, name: e.name, source: e.source, varCount: preview.length, preview };
+  });
+
+  return {
+    workspace: root,
+    requests: items,
+    environments: publicEnvs,
+    hasCollections: items.length > 0,
+  };
+}
+
+export function saveRequestToWorkspace(
+  workspaceRoot,
+  rawReq,
+  { folder = '', targetRelPath = '', markAgentCreated = false } = {},
+) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  const req = normalizeRequest(rawReq);
+  let absPath;
+
+  if (targetRelPath) {
+    absPath = resolveInsideWorkspace(root, targetRelPath, { allowMissing: true });
+    if (!absPath.endsWith('.bru')) {
+      throw new Error('Request files must use the .bru extension.');
+    }
+  } else {
+    const folderSegs = String(folder || '')
+      .split('/')
+      .map((s) => sanitizeSlug(s, ''))
+      .filter(Boolean);
+    const fileName = `${sanitizeSlug(req.name, 'request')}.bru`;
+    absPath = resolveInsideWorkspace(root, join('.sidekick', 'api', ...folderSegs, fileName), {
+      allowMissing: true,
+    });
+  }
+
+  mkdirSync(dirname(absPath), { recursive: true });
+  const body = serializeBru(req);
+  writeFileSync(absPath, markAgentCreated ? `${AGENT_CREATED_MARKER}\n${body}` : body, 'utf-8');
+  const relPath = relative(root, absPath).split(sep).join('/');
+  return { relPath, request: { ...req, relPath } };
+}
+
+export function deleteRequestFromWorkspace(workspaceRoot, relPath) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  if (!relPath || !String(relPath).endsWith('.bru')) {
+    throw new Error('Valid .bru request path is required.');
+  }
+  const absPath = resolveInsideWorkspace(root, relPath);
+  if (!absPath.endsWith('.bru') || !statSync(absPath).isFile()) {
+    throw new Error('Valid .bru request path is required.');
+  }
+  rmSync(absPath);
+  return { deleted: relPath };
+}
+
+export function importIntoWorkspace(workspaceRoot, { format, rawText, fileName = '', markAgentCreated = false }) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  const text = String(rawText || '').trim();
+  if (!text) throw new Error('Provide content to import.');
+
+  if (format === 'curl') {
+    const req = parseCurl(text);
+    const saved = saveRequestToWorkspace(root, req, { markAgentCreated });
+    return { imported: 1, savedRelPath: saved.relPath, request: saved.request };
+  }
+
+  if (format === 'bru') {
+    const fallback = basename(fileName || 'imported-request', extname(fileName || '')) || 'Request';
+    const req = parseBru(text, fallback);
+    const saved = saveRequestToWorkspace(root, req, { markAgentCreated });
+    return { imported: 1, savedRelPath: saved.relPath, request: saved.request };
+  }
+
+  if (format === 'postman') {
+    const parsed = parsePostmanCollection(text);
+    if (parsed.kind === 'environment') {
+      const envDir = resolveInsideWorkspace(root, join('.sidekick', 'api', 'environments'), {
+        allowMissing: true,
+      });
+      mkdirSync(envDir, { recursive: true });
+      const lines = Object.entries(parsed.vars).map(([k, v]) => `  ${k}: ${v}`);
+      const blocks = [`vars {\n${lines.join('\n')}\n}`];
+      if (parsed.secretKeys.length > 0) {
+        blocks.push(`vars:secret [\n  ${parsed.secretKeys.join(',\n  ')}\n]`);
+      }
+      const envFile = resolveInsideWorkspace(
+        root,
+        join('.sidekick', 'api', 'environments', `${parsed.name}.bru`),
+        { allowMissing: true },
+      );
+      const envBody = `${blocks.join('\n\n')}\n`;
+      writeFileSync(envFile, markAgentCreated ? `${AGENT_CREATED_MARKER}\n${envBody}` : envBody, 'utf-8');
+      return { imported: 1, kind: 'environment', name: parsed.name };
+    }
+
+    let count = 0;
+    let firstRel = null;
+    for (const entry of parsed.requests) {
+      const folder = entry.folderParts.join('/');
+      const saved = saveRequestToWorkspace(root, entry.request, { folder, markAgentCreated });
+      if (!firstRel) firstRel = saved.relPath;
+      count++;
+    }
+    return { imported: count, kind: 'collection', name: parsed.name, savedRelPath: firstRel };
+  }
+
+  throw new Error(`Unsupported import format: ${format}`);
+}
+
+// ---- Variable Interpolation & Node fetch() HTTP Runner ----
+export function interpolateVars(str, vars) {
+  if (!str || !vars) return String(str ?? '');
+  return String(str).replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (match, key) =>
+    Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : match,
+  );
+}
+
+function hostOfUrl(str) {
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(str) ? str : `http://${str}`);
+    return u.hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/**
+ * Hosts this workspace already talks to: hosts of its saved .bru requests and URL-valued variables.
+ * Model-initiated requests may only carry secret variables to these hosts (or loopback).
+ */
+export function workspaceTrustedHosts(workspaceRoot, vars = {}) {
+  const hosts = new Set(LOOPBACK_HOSTS);
+  for (const value of Object.values(vars)) {
+    const v = String(value ?? '').trim();
+    if (/^https?:\/\//i.test(v) || /^wss?:\/\//i.test(v)) {
+      const h = hostOfUrl(v);
+      if (h) hosts.add(h);
+    }
+  }
+  try {
+    for (const item of listWorkspaceCollections(workspaceRoot).requests) {
+      if (item.agentCreated) continue;
+      const h = hostOfUrl(interpolateVars(item.url || '', vars).trim());
+      if (h) hosts.add(h);
+    }
+  } catch {
+    // No collections: only variable-derived hosts are trusted
+  }
+  return hosts;
+}
+
+function redactSecretValues(text, secretValues) {
+  let out = String(text ?? '');
+  for (const val of secretValues) {
+    if (!val) continue;
+    out = out.split(val).join('••••');
+    const enc = encodeURIComponent(val);
+    if (enc && enc !== val) out = out.split(enc).join('••••');
+  }
+  return out;
+}
+
+function requestTemplateText(req) {
+  return [
+    req.url,
+    ...req.params.flatMap((p) => [p.key, p.value]),
+    ...req.headers.flatMap((h) => [h.key, h.value]),
+    req.auth?.token,
+    req.auth?.username,
+    req.auth?.password,
+    req.body?.raw,
+    ...(req.body?.form || []).flatMap((f) => [f.key, f.value]),
+  ]
+    .filter((x) => typeof x === 'string')
+    .join('\n');
+}
+
+function referencedVarKeys(text) {
+  const keys = new Set();
+  for (const m of String(text).matchAll(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g)) keys.add(m[1]);
+  return keys;
+}
+
+function resolveRequestConnection(
+  rawReq,
+  { workspace = '', envId = '', allowWs = false, restrictSecretsToKnownHosts = false } = {},
+) {
+  const req = normalizeRequest(rawReq);
+  let vars = {};
+  let trustedVars = {};
+  let secretKeys = [];
+  if (workspace) {
+    try {
+      const envs = loadWorkspaceEnvironments(workspace);
+      const selected = envId ? envs.find((e) => e.id === envId) : envs.find((e) => e.id === 'dotenv');
+      if (selected) {
+        vars = selected.vars;
+        trustedVars = selected.trustedVars || selected.vars;
+        secretKeys = selected.secretKeys || [];
+      }
+    } catch {
+      // Continue without env vars if workspace invalid
+    }
+  }
+
+  const usedSecrets = [...referencedVarKeys(requestTemplateText(req))].filter(
+    (k) => secretKeys.includes(k) && Object.prototype.hasOwnProperty.call(vars, k),
+  );
+  const secretValues = restrictSecretsToKnownHosts
+    ? [...new Set(usedSecrets.map((k) => String(vars[k] ?? '')).filter(Boolean))].sort((a, b) => b.length - a.length)
+    : [];
+
+  if (restrictSecretsToKnownHosts && usedSecrets.length > 0) {
+    const targetHost = hostOfUrl(interpolateVars(req.url, vars).trim());
+    const trusted = workspaceTrustedHosts(workspace, trustedVars);
+    if (!targetHost || !trusted.has(targetHost)) {
+      throw new Error(
+        `Refusing to send secret variable(s) ${usedSecrets.map((k) => `{{${k}}}`).join(', ')} to ` +
+          `"${targetHost || req.url}": agent requests may only send secrets to hosts already used by this ` +
+          `workspace's .bru requests or environment URLs (${[...trusted].filter((h) => !LOOPBACK_HOSTS.has(h)).join(', ') || 'none'}). ` +
+          'Open the request in the Sidekick API Client to send it yourself.',
+      );
+    }
+  }
+
+  const resolvedUrlStr = interpolateVars(req.url, vars).trim();
+  if (!resolvedUrlStr) throw new Error('Request URL is required.');
+
+  const hasScheme =
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(resolvedUrlStr) ||
+    /^(file|ftp|data|javascript|ws|wss|mailto):/i.test(resolvedUrlStr);
+  const defaultPrefix = allowWs ? 'ws://' : 'http://';
+  let urlObj;
+  try {
+    urlObj = new URL(hasScheme ? resolvedUrlStr : `${defaultPrefix}${resolvedUrlStr}`);
+  } catch {
+    throw new Error(`Invalid URL: ${restrictSecretsToKnownHosts ? req.url : resolvedUrlStr}`);
+  }
+  const allowed = allowWs ? ['ws:', 'wss:'] : ['http:', 'https:'];
+  if (!allowed.includes(urlObj.protocol)) {
+    throw new Error(
+      `Unsupported protocol "${urlObj.protocol}". Only ${allowWs ? 'ws and wss' : 'http and https'} are allowed.`,
+    );
+  }
+
+  for (const p of req.params) {
+    if (!p.enabled || !p.key.trim()) continue;
+    urlObj.searchParams.append(interpolateVars(p.key.trim(), vars), interpolateVars(p.value, vars));
+  }
+
+  const headers = new Headers();
+  for (const h of req.headers) {
+    if (!h.enabled || !h.key.trim()) continue;
+    headers.set(interpolateVars(h.key.trim(), vars), interpolateVars(h.value, vars));
+  }
+
+  if (req.auth.type === 'bearer' && req.auth.token) {
+    headers.set('Authorization', `Bearer ${interpolateVars(req.auth.token, vars)}`);
+  } else if (req.auth.type === 'basic') {
+    const u = interpolateVars(req.auth.username, vars);
+    const p = interpolateVars(req.auth.password, vars);
+    headers.set('Authorization', `Basic ${Buffer.from(`${u}:${p}`, 'utf-8').toString('base64')}`);
+  }
+
+  return { req, vars, urlObj, headers, secretValues };
+}
+
+export async function executeApiRequest(
+  rawReq,
+  { workspace = '', envId = '', timeoutMs = 30000, restrictSecretsToKnownHosts = false } = {},
+) {
+  if (String(rawReq?.method || '').toUpperCase() === 'WS') {
+    throw new Error('WebSocket requests use Connect instead of HTTP Send.');
+  }
+  const { req, vars, urlObj, headers, secretValues } = resolveRequestConnection(rawReq, {
+    workspace,
+    envId,
+    allowWs: false,
+    restrictSecretsToKnownHosts,
+  });
+
+  let body;
+  const allowsBody = req.method !== 'GET' && req.method !== 'HEAD';
+  if (allowsBody && req.body.mode === 'json' && req.body.raw.length > 0) {
+    if (!headers.has('content-type')) headers.set('Content-Type', 'application/json');
+    body = interpolateVars(req.body.raw, vars);
+  } else if (allowsBody && req.body.mode === 'text' && req.body.raw.length > 0) {
+    if (!headers.has('content-type')) headers.set('Content-Type', 'text/plain; charset=utf-8');
+    body = interpolateVars(req.body.raw, vars);
+  } else if (allowsBody && req.body.mode === 'form') {
+    const formParams = new URLSearchParams();
+    for (const f of req.body.form) {
+      if (!f.enabled || !f.key.trim()) continue;
+      formParams.append(interpolateVars(f.key.trim(), vars), interpolateVars(f.value, vars));
+    }
+    if (!headers.has('content-type')) {
+      headers.set('Content-Type', 'application/x-www-form-urlencoded');
+    }
+    body = formParams.toString();
+  }
+
+  const safeTimeout = Math.max(1000, Math.min(60000, Number(timeoutMs) || 30000));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), safeTimeout);
+  const started = performance.now();
+
+  try {
+    const res = await fetch(urlObj.toString(), {
+      method: req.method,
+      headers,
+      body,
+      // Agent requests never follow redirects, so a trusted host cannot bounce secrets onward
+      redirect: restrictSecretsToKnownHosts ? 'manual' : 'follow',
+      signal: controller.signal,
+    });
+
+    const respHeaders = [];
+    res.headers.forEach((value, key) => respHeaders.push({ key, value }));
+    const contentType = res.headers.get('content-type') || '';
+
+    // Stream response up to MAX_RESPONSE_PREVIEW_BYTES to stay well below MCP 1 MiB IPC limit
+    const previewChunks = [];
+    let previewBytes = 0;
+    let totalBytes = 0;
+    let truncated = false;
+
+    if (res.body) {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          totalBytes += value.byteLength;
+          if (previewBytes < MAX_RESPONSE_PREVIEW_BYTES) {
+            const remain = MAX_RESPONSE_PREVIEW_BYTES - previewBytes;
+            if (value.byteLength <= remain) {
+              previewChunks.push(value);
+              previewBytes += value.byteLength;
+            } else {
+              previewChunks.push(value.subarray(0, remain));
+              previewBytes += remain;
+              truncated = true;
+            }
+          } else {
+            truncated = true;
+            // Stop draining huge bodies beyond 4 MB
+            if (totalBytes > 4 * 1024 * 1024) {
+              await reader.cancel().catch(() => {});
+              break;
+            }
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+
+    const durationMs = Math.round(performance.now() - started);
+    const buf = Buffer.concat(previewChunks);
+    const isBinary =
+      /^(image|audio|video|font)\//i.test(contentType) ||
+      contentType.includes('octet-stream') ||
+      contentType.includes('pdf') ||
+      contentType.includes('zip') ||
+      buf.subarray(0, 512).includes(0);
+
+    let bodyText = '';
+    let isJson = false;
+    if (!isBinary) {
+      bodyText = buf.toString('utf-8');
+      if (
+        !truncated &&
+        (contentType.includes('json') ||
+          bodyText.trimStart().startsWith('{') ||
+          bodyText.trimStart().startsWith('['))
+      ) {
+        try {
+          JSON.parse(bodyText);
+          isJson = true;
+        } catch {
+          // Leave isJson false when body isn't valid JSON
+        }
+      }
+    }
+
+    const rawFinalUrl = res.url || urlObj.toString();
+    return {
+      ok: res.ok,
+      status: res.status,
+      statusText: res.statusText || '',
+      finalUrl: secretValues.length ? redactSecretValues(rawFinalUrl, secretValues) : rawFinalUrl,
+      durationMs,
+      sizeBytes: totalBytes,
+      truncated,
+      isBinary,
+      isJson,
+      contentType,
+      headers: respHeaders,
+      bodyText,
+    };
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(`Request timed out after ${Math.round(safeTimeout / 1000)}s.`);
+    }
+    const cause = err?.cause?.code ? ` (${err.cause.code})` : '';
+    throw new Error(`Request failed${cause}: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---- WebSocket Proxy / Client Manager (reuses installed `ws`) ----
+let wsClientModulePromise = null;
+async function loadWsClient() {
+  if (!wsClientModulePromise) wsClientModulePromise = import('ws');
+  return wsClientModulePromise;
+}
+
+function tryDetectJson(text) {
+  const t = text.trimStart();
+  if (!t.startsWith('{') && !t.startsWith('[')) return false;
+  try {
+    JSON.parse(t);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export class WsClientManager {
+  constructor() {
+    this.sessions = new Map();
+  }
+
+  _evictIfFull() {
+    if (this.sessions.size < MAX_WS_SESSIONS) return;
+    for (const [id, s] of this.sessions) {
+      if (s.status === 'closed') {
+        this.sessions.delete(id);
+        if (this.sessions.size < MAX_WS_SESSIONS) return;
+      }
+    }
+    throw new Error(`Maximum concurrent WebSocket sessions (${MAX_WS_SESSIONS}) reached.`);
+  }
+
+  _pushEvent(session, dir, kind, fields = {}) {
+    const event = {
+      seq: ++session.seq,
+      ts: Date.now(),
+      dir,
+      kind,
+      ...fields,
+    };
+    session.events.push(event);
+    if (session.events.length > MAX_WS_EVENTS) {
+      session.events.splice(0, session.events.length - MAX_WS_EVENTS);
+    }
+    const wire = JSON.stringify({ type: 'event', status: session.status, event });
+    for (const client of session.clients) {
+      if (client.readyState === 1) {
+        try {
+          client.send(wire);
+        } catch {
+          // Ignore broken bridge socket
+        }
+      }
+    }
+    return event;
+  }
+
+  async connect(rawReq, { workspace = '', envId = '', rejectUnauthorized = true } = {}) {
+    this._evictIfFull();
+    const { req, vars, urlObj, headers } = resolveRequestConnection(rawReq, {
+      workspace,
+      envId,
+      allowWs: true,
+    });
+    const { default: WebSocket } = await loadWsClient();
+    const headerObj = Object.fromEntries(headers.entries());
+    const id = randomUUID();
+    const displayUrl = req.url || `${urlObj.origin}${urlObj.pathname}`;
+    const session = {
+      id,
+      url: urlObj.toString(),
+      displayUrl,
+      vars,
+      status: 'connecting',
+      seq: 0,
+      events: [],
+      clients: new Set(),
+      upstream: null,
+      handshakeStatus: null,
+    };
+    this.sessions.set(id, session);
+
+    const upstream = new WebSocket(session.url, {
+      headers: headerObj,
+      handshakeTimeout: 15000,
+      rejectUnauthorized: rejectUnauthorized !== false,
+    });
+    session.upstream = upstream;
+
+    upstream.on('upgrade', (res) => {
+      session.handshakeStatus = res?.statusCode || 101;
+    });
+
+    upstream.on('open', () => {
+      session.status = 'open';
+      this._pushEvent(session, 'sys', 'open', {
+        data: `Connected to ${session.displayUrl}`,
+        statusCode: session.handshakeStatus || 101,
+      });
+    });
+
+    upstream.on('message', (raw, isBinary) => {
+      const buf = Buffer.isBuffer(raw)
+        ? raw
+        : Array.isArray(raw)
+          ? Buffer.concat(raw)
+          : Buffer.from(raw);
+      const bytes = buf.byteLength;
+      const truncated = bytes > MAX_RESPONSE_PREVIEW_BYTES;
+      const slice = truncated ? buf.subarray(0, MAX_RESPONSE_PREVIEW_BYTES) : buf;
+      if (isBinary) {
+        this._pushEvent(session, 'in', 'binary', {
+          data: `[binary ${bytes} B] ${slice.subarray(0, 64).toString('hex')}`,
+          bytes,
+          truncated,
+          isJson: false,
+        });
+      } else {
+        const text = slice.toString('utf-8');
+        this._pushEvent(session, 'in', 'text', {
+          data: text,
+          bytes,
+          truncated,
+          isJson: !truncated && tryDetectJson(text),
+        });
+      }
+    });
+
+    upstream.on('error', (err) => {
+      this._pushEvent(session, 'sys', 'error', {
+        data: err?.message || String(err),
+      });
+    });
+
+    upstream.on('close', (code, reasonBuf) => {
+      const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString('utf-8') : String(reasonBuf || '');
+      session.status = 'closed';
+      session.upstream = null;
+      this._pushEvent(session, 'sys', 'close', {
+        code: Number(code) || 1000,
+        reason,
+        data: `Closed (${code || 1000}${reason ? `: ${reason}` : ''})`,
+      });
+    });
+
+    return {
+      sessionId: session.id,
+      status: session.status,
+      url: session.displayUrl,
+      events: [...session.events],
+      cursor: session.seq,
+    };
+  }
+
+  send(sessionId, payload) {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error('WebSocket session not found.');
+    if (!session.upstream || session.upstream.readyState !== 1) {
+      throw new Error('WebSocket is not connected.');
+    }
+    const text = interpolateVars(String(payload ?? ''), session.vars);
+    session.upstream.send(text);
+    const event = this._pushEvent(session, 'out', 'text', {
+      data: text,
+      bytes: Buffer.byteLength(text, 'utf-8'),
+      truncated: false,
+      isJson: tryDetectJson(text),
+    });
+    return { ok: true, event };
+  }
+
+  poll(sessionId, since = 0) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return { sessionId, status: 'closed', events: [], cursor: since };
+    const events = session.events.filter((e) => e.seq > since);
+    return { sessionId, status: session.status, events, cursor: session.seq };
+  }
+
+  attachBridgeClient(sessionId, clientWs, since = 0) {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      try {
+        clientWs.close(4004, 'Session not found');
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+    session.clients.add(clientWs);
+    try {
+      clientWs.send(
+        JSON.stringify({
+          type: 'snapshot',
+          status: session.status,
+          events: session.events.filter((e) => e.seq > since),
+          cursor: session.seq,
+        }),
+      );
+    } catch {
+      // Ignore immediate close
+    }
+    const detach = () => session.clients.delete(clientWs);
+    clientWs.on('close', detach);
+    clientWs.on('error', detach);
+  }
+
+  disconnect(sessionId) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return { closed: false, sessionId };
+    if (session.upstream) {
+      try {
+        if (session.upstream.readyState === 1) session.upstream.close(1000, 'Client disconnect');
+        else session.upstream.terminate();
+      } catch {
+        // Ignore already closed
+      }
+      session.upstream = null;
+    }
+    session.status = 'closed';
+    for (const c of session.clients) {
+      try {
+        c.close(1000);
+      } catch {
+        // Ignore
+      }
+    }
+    session.clients.clear();
+    this.sessions.delete(sessionId);
+    return { closed: true, sessionId };
+  }
+
+  disposeAll() {
+    for (const id of [...this.sessions.keys()]) {
+      this.disconnect(id);
+    }
+  }
+}

@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" style="background:#181818;color-scheme:dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sidekick</title>
+  <style id="skBootStyle">
+    html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#181818;color:#cccccc;color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
+    #app.app-shell{opacity:0;}
+    #app.app-shell.ready{opacity:1;transition:opacity 120ms ease-out;}
+    #skBootOverlay{position:fixed;inset:0;z-index:9999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#181818;color:#8c8c8c;pointer-events:none;transition:opacity 120ms ease-out;}
+    #skBootOverlay.hidden{opacity:0;}
+    .sk-boot-spinner{width:18px;height:18px;border:2px solid rgba(255,255,255,0.12);border-top-color:#8c8c8c;border-radius:50%;animation:sk-boot-spin 0.8s linear infinite;}
+    .sk-boot-label{font-size:12px;letter-spacing:0.01em;}
+    @keyframes sk-boot-spin{to{transform:rotate(360deg);}}
+  </style>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body style="background:#181818;color:#cccccc">
+  <div id="skBootOverlay" aria-live="polite" aria-label="Loading Sidekick">
+    <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true" style="opacity:0.45">
+      <g fill="currentColor">
+        <ellipse cx="10.4" cy="7.4" rx="2.55" ry="3.2" transform="rotate(-12 10.4 7.4)"/>
+        <ellipse cx="15.0" cy="6.2" rx="1.7" ry="2.35" transform="rotate(-3 15.0 6.2)"/>
+        <ellipse cx="18.7" cy="7.1" rx="1.5" ry="2.05" transform="rotate(7 18.7 7.1)"/>
+        <ellipse cx="21.7" cy="9.0" rx="1.3" ry="1.8" transform="rotate(17 21.7 9.0)"/>
+        <ellipse cx="23.9" cy="11.6" rx="1.1" ry="1.5" transform="rotate(26 23.9 11.6)"/>
+        <path d="M9.1 13.7C11.4 10.7 17.6 10.8 21.5 14.0C23.5 15.7 23.1 19.6 21.2 23.0C19.9 25.4 19.1 28.4 16.0 28.4C13.2 28.4 11.9 26.2 12.2 23.7C12.5 21.2 12.0 19.4 9.8 17.7C8.2 16.4 7.9 15.2 9.1 13.7Z"/>
+      </g>
+    </svg>
+    <div class="sk-boot-spinner" aria-hidden="true"></div>
+    <div class="sk-boot-label">Loading workspace…</div>
+  </div>
+  <div id="app" class="app-shell">
+    <div class="workbench">
+      <!-- Left: File / Diff / SFTP Viewer + Bottom Terminal Drawer -->
+      <main id="editorPane" class="editor-pane" aria-label="Workbench Main Area">
+        <div id="editorMain" class="editor-main">
+          <div class="editor-title">
+            <div id="tabsBar" class="tabs-bar" role="tablist" hidden></div>
+            <div id="breadcrumbActions" class="breadcrumb-actions editor-actions" role="toolbar" aria-label="Editor Actions"></div>
+          </div>
+          <div id="breadcrumbBar" class="breadcrumb-bar" hidden>
+            <div id="breadcrumbPath" class="breadcrumb-path"></div>
+          </div>
+          <div id="viewerNotice" class="notice-banner" hidden></div>
+          <div id="viewerBody" class="viewer-body scroller" hidden></div>
+          <div id="emptyState" class="empty-state">
+            <div class="empty-backdrop" aria-hidden="true">
+              <div class="empty-glow"></div>
+              <div class="empty-glow empty-glow-alt"></div>
+              <div class="empty-waves">
+                <!--__EMPTY_WAVES__-->
+              </div>
+            </div>
+            <div class="empty-logo-stage" aria-hidden="true">
+              <svg class="empty-step empty-step-1" viewBox="0 0 32 32" fill="none">
+                <g fill="currentColor"><ellipse cx="10.4" cy="7.4" rx="2.55" ry="3.2" transform="rotate(-12 10.4 7.4)"/><ellipse cx="15.0" cy="6.2" rx="1.7" ry="2.35" transform="rotate(-3 15.0 6.2)"/><ellipse cx="18.7" cy="7.1" rx="1.5" ry="2.05" transform="rotate(7 18.7 7.1)"/><ellipse cx="21.7" cy="9.0" rx="1.3" ry="1.8" transform="rotate(17 21.7 9.0)"/><ellipse cx="23.9" cy="11.6" rx="1.1" ry="1.5" transform="rotate(26 23.9 11.6)"/><path d="M9.1 13.7C11.4 10.7 17.6 10.8 21.5 14.0C23.5 15.7 23.1 19.6 21.2 23.0C19.9 25.4 19.1 28.4 16.0 28.4C13.2 28.4 11.9 26.2 12.2 23.7C12.5 21.2 12.0 19.4 9.8 17.7C8.2 16.4 7.9 15.2 9.1 13.7Z"/></g>
+              </svg>
+              <svg class="empty-step empty-step-2" viewBox="0 0 32 32" fill="none">
+                <g fill="currentColor" transform="translate(32 0) scale(-1 1)"><ellipse cx="10.4" cy="7.4" rx="2.55" ry="3.2" transform="rotate(-12 10.4 7.4)"/><ellipse cx="15.0" cy="6.2" rx="1.7" ry="2.35" transform="rotate(-3 15.0 6.2)"/><ellipse cx="18.7" cy="7.1" rx="1.5" ry="2.05" transform="rotate(7 18.7 7.1)"/><ellipse cx="21.7" cy="9.0" rx="1.3" ry="1.8" transform="rotate(17 21.7 9.0)"/><ellipse cx="23.9" cy="11.6" rx="1.1" ry="1.5" transform="rotate(26 23.9 11.6)"/><path d="M9.1 13.7C11.4 10.7 17.6 10.8 21.5 14.0C23.5 15.7 23.1 19.6 21.2 23.0C19.9 25.4 19.1 28.4 16.0 28.4C13.2 28.4 11.9 26.2 12.2 23.7C12.5 21.2 12.0 19.4 9.8 17.7C8.2 16.4 7.9 15.2 9.1 13.7Z"/></g>
+              </svg>
+              <svg class="empty-step empty-step-3" viewBox="0 0 32 32" fill="none">
+                <g fill="currentColor"><ellipse cx="10.4" cy="7.4" rx="2.55" ry="3.2" transform="rotate(-12 10.4 7.4)"/><ellipse cx="15.0" cy="6.2" rx="1.7" ry="2.35" transform="rotate(-3 15.0 6.2)"/><ellipse cx="18.7" cy="7.1" rx="1.5" ry="2.05" transform="rotate(7 18.7 7.1)"/><ellipse cx="21.7" cy="9.0" rx="1.3" ry="1.8" transform="rotate(17 21.7 9.0)"/><ellipse cx="23.9" cy="11.6" rx="1.1" ry="1.5" transform="rotate(26 23.9 11.6)"/><path d="M9.1 13.7C11.4 10.7 17.6 10.8 21.5 14.0C23.5 15.7 23.1 19.6 21.2 23.0C19.9 25.4 19.1 28.4 16.0 28.4C13.2 28.4 11.9 26.2 12.2 23.7C12.5 21.2 12.0 19.4 9.8 17.7C8.2 16.4 7.9 15.2 9.1 13.7Z"/></g>
+              </svg>
+              <svg class="empty-step empty-step-4" viewBox="0 0 32 32" fill="none">
+                <g fill="currentColor" transform="translate(32 0) scale(-1 1)"><ellipse cx="10.4" cy="7.4" rx="2.55" ry="3.2" transform="rotate(-12 10.4 7.4)"/><ellipse cx="15.0" cy="6.2" rx="1.7" ry="2.35" transform="rotate(-3 15.0 6.2)"/><ellipse cx="18.7" cy="7.1" rx="1.5" ry="2.05" transform="rotate(7 18.7 7.1)"/><ellipse cx="21.7" cy="9.0" rx="1.3" ry="1.8" transform="rotate(17 21.7 9.0)"/><ellipse cx="23.9" cy="11.6" rx="1.1" ry="1.5" transform="rotate(26 23.9 11.6)"/><path d="M9.1 13.7C11.4 10.7 17.6 10.8 21.5 14.0C23.5 15.7 23.1 19.6 21.2 23.0C19.9 25.4 19.1 28.4 16.0 28.4C13.2 28.4 11.9 26.2 12.2 23.7C12.5 21.2 12.0 19.4 9.8 17.7C8.2 16.4 7.9 15.2 9.1 13.7Z"/></g>
+              </svg>
+              <svg class="empty-logo" viewBox="0 0 32 32" fill="none">
+                <g fill="currentColor">
+                  <ellipse cx="10.4" cy="7.4" rx="2.55" ry="3.2" transform="rotate(-12 10.4 7.4)"/>
+                  <ellipse cx="15.0" cy="6.2" rx="1.7" ry="2.35" transform="rotate(-3 15.0 6.2)"/>
+                  <ellipse cx="18.7" cy="7.1" rx="1.5" ry="2.05" transform="rotate(7 18.7 7.1)"/>
+                  <ellipse cx="21.7" cy="9.0" rx="1.3" ry="1.8" transform="rotate(17 21.7 9.0)"/>
+                  <ellipse cx="23.9" cy="11.6" rx="1.1" ry="1.5" transform="rotate(26 23.9 11.6)"/>
+                  <path d="M9.1 13.7C11.4 10.7 17.6 10.8 21.5 14.0C23.5 15.7 23.1 19.6 21.2 23.0C19.9 25.4 19.1 28.4 16.0 28.4C13.2 28.4 11.9 26.2 12.2 23.7C12.5 21.2 12.0 19.4 9.8 17.7C8.2 16.4 7.9 15.2 9.1 13.7Z"/>
+                </g>
+              </svg>
+            </div>
+            <div class="empty-title">Sidekick</div>
+            <div id="emptyWorkspace" class="empty-workspace">Loading workspace…</div>
+            <div id="emptyNoFolder" class="empty-no-folder" hidden></div>
+            <div id="emptyShortcuts" class="empty-shortcuts">
+              <div class="shortcut-row">
+                <span>New Untitled File</span>
+                <span><span class="kbd">Double-Click</span></span>
+              </div>
+              <div class="shortcut-row">
+                <span>Quick Open File</span>
+                <span><span class="kbd">⌘</span> <span class="kbd">P</span></span>
+              </div>
+              <div class="shortcut-row">
+                <span>Search in Project</span>
+                <span><span class="kbd">⌘</span> <span class="kbd">⇧</span> <span class="kbd">F</span></span>
+              </div>
+              <div class="shortcut-row">
+                <span>Toggle Terminal</span>
+                <span><span class="kbd">⌃</span> <span class="kbd">`</span></span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Horizontal Resize Sash for Terminal Drawer -->
+        <div id="termSash" class="sash-h" role="separator" aria-orientation="horizontal" aria-label="Resize terminal drawer" hidden></div>
+
+        <!-- Bottom Terminal Drawer (VS Code / Antigravity split + tree layout) -->
+        <section id="terminalDrawer" class="terminal-drawer" aria-label="Integrated Terminal" hidden>
+          <div class="term-header">
+            <div class="term-header-left">
+              <span class="term-panel-title">Terminal</span>
+              <div id="termCompactTabs" class="term-compact-tabs" role="tablist" aria-label="Terminal Sessions"></div>
+            </div>
+            <div class="term-actions">
+              <span id="termTransportBadge" class="term-transport" title="Terminal transport"></span>
+              <button type="button" id="btnTermNew" class="icon-btn" title="New Terminal Tab" aria-label="New Terminal Tab">
+                <span class="codicon codicon-add" aria-hidden="true"></span>
+              </button>
+              <button type="button" id="btnTermSplit" class="icon-btn" title="Split Terminal Side-by-Side" aria-label="Split Terminal">
+                <span class="codicon codicon-split-horizontal" aria-hidden="true"></span>
+              </button>
+              <button type="button" id="btnTermCopy" class="icon-btn" title="Copy Selection or Output (⌘C)" aria-label="Copy Terminal Output">
+                <span class="codicon codicon-copy" aria-hidden="true"></span>
+              </button>
+              <button type="button" id="btnTermKill" class="icon-btn" title="Kill Active Terminal" aria-label="Kill Active Terminal">
+                <span class="codicon codicon-trash" aria-hidden="true"></span>
+              </button>
+              <button type="button" id="btnTermListToggle" class="icon-btn" title="Toggle Terminal List" aria-label="Toggle Terminal List">
+                <span class="codicon codicon-list-flat" aria-hidden="true"></span>
+              </button>
+              <button type="button" id="btnTermMax" class="icon-btn" title="Maximize Panel Size" aria-label="Toggle Terminal Height">
+                <span class="codicon codicon-chevron-up" aria-hidden="true"></span>
+              </button>
+              <button type="button" id="btnTermClose" class="icon-btn" title="Close Panel (⌃`)" aria-label="Close Panel">
+                <span class="codicon codicon-close" aria-hidden="true"></span>
+              </button>
+            </div>
+          </div>
+          <div class="term-body">
+            <div id="termViewport" class="term-viewport"></div>
+            <aside id="termSidebar" class="term-sidebar scroller" aria-label="Terminal Tabs and Splits"></aside>
+          </div>
+        </section>
+      </main>
+
+      <!-- Draggable Resize Sash -->
+      <div id="resizeSash" class="sash" role="separator" aria-orientation="vertical" aria-label="Resize sidebar"></div>
+
+      <!-- Right: Sidebar (Explorer / Search / Source Control) -->
+      <aside id="sidebar" class="sidebar" aria-label="Project Sidebar">
+        <div class="sidebar-header">
+          <span id="sidebarTitle">Explorer</span>
+          <div id="sidebarActions" class="sidebar-actions"></div>
+        </div>
+        <div id="sidebarBody" class="sidebar-body"></div>
+      </aside>
+
+      <!-- Far Right: Activity Bar -->
+      <nav class="activity-bar" aria-label="Activity Bar">
+        <button type="button" class="activity-btn" data-view="explorer" title="Explorer (⇧⌘E)" aria-label="Explorer">
+          <span class="codicon codicon-files" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="activity-btn" data-view="search" title="Search (⇧⌘F)" aria-label="Search">
+          <span class="codicon codicon-search" aria-hidden="true"></span>
+          <span id="searchBadge" class="activity-badge" hidden>0</span>
+        </button>
+        <button type="button" class="activity-btn" data-view="git" title="Source Control (⇧⌘G)" aria-label="Source Control">
+          <span class="codicon codicon-source-control" aria-hidden="true"></span>
+          <span id="gitBadge" class="activity-badge" hidden>0</span>
+        </button>
+        <button type="button" class="activity-btn" data-view="vpn" title="VPN (⇧⌘U)" aria-label="VPN">
+          <span class="codicon codicon-shield" aria-hidden="true"></span>
+          <span id="vpnActivityDot" class="activity-vpn-dot" hidden aria-hidden="true"></span>
+        </button>
+        <button type="button" class="activity-btn" data-view="hosts" title="SSH Hosts & SFTP (⇧⌘K)" aria-label="SSH Hosts and SFTP">
+          <span class="codicon codicon-remote-explorer" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="activity-btn" data-view="api" title="API Client (⇧⌘I)" aria-label="API Client">
+          <span class="codicon codicon-flame" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="activity-btn" data-view="db" title="Database Monitor (⇧⌘D)" aria-label="Database Monitor">
+          <span class="codicon codicon-database" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="activity-btn" data-view="services" title="Services, Ports & Tasks (⇧⌘Y)" aria-label="Services, Ports and Tasks">
+          <span class="codicon codicon-server-process" aria-hidden="true"></span>
+          <span id="servicesBadge" class="activity-badge" hidden>0</span>
+        </button>
+
+        <div class="activity-spacer"></div>
+
+        <button type="button" id="btnReloadPlugin" class="activity-btn" title="Reload Sidekick Plugin (⌥⇧⌘R)" aria-label="Reload Sidekick Plugin" hidden>
+          <span class="codicon codicon-refresh" aria-hidden="true"></span>
+        </button>
+
+        <button type="button" id="btnSwitchFolder" class="activity-btn" title="Open / Switch Project Folder (⌘O)" aria-label="Switch Project Folder">
+          <span class="codicon codicon-folder-opened" aria-hidden="true"></span>
+        </button>
+
+        <button type="button" id="btnSettings" class="activity-btn" title="Settings (⌘,)" aria-label="Settings">
+          <span class="codicon codicon-settings-gear" aria-hidden="true"></span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div class="status-group">
+        <button type="button" id="statusGit" class="status-item" title="Checkout Branch / Source Control (⇧⌘G)">
+          <span class="codicon codicon-git-branch" aria-hidden="true"></span>
+          <span id="statusBranch"></span>
+        </button>
+        <button type="button" id="statusRefresh" class="status-item" title="Refresh Workspace (⇧⌘R)">
+          <span class="codicon codicon-sync" aria-hidden="true"></span>
+        </button>
+        <button type="button" id="statusChanges" class="status-item status-muted" title="Open Source Control (⇧⌘G)" hidden></button>
+        <button type="button" id="statusTerminal" class="status-item" title="Toggle Terminal Drawer (⌃`)" aria-label="Toggle Terminal Drawer">
+          <span class="codicon codicon-terminal" aria-hidden="true"></span>
+          <span id="statusTermLabel">Terminal</span>
+        </button>
+        <button type="button" id="statusVpn" class="status-item status-vpn" title="Checking VPN status..." aria-label="Toggle VPN">
+          <span id="statusVpnDot" class="vpn-dot disconnected" aria-hidden="true"></span>
+          <span id="statusVpnLabel">VPN</span>
+        </button>
+        <button type="button" id="statusPrivacy" class="status-item" title="Privacy Mode: On (⌥⌘P) — Click to toggle" aria-label="Toggle Privacy Mode" aria-pressed="true">
+          <span class="codicon codicon-eye-closed" aria-hidden="true"></span>
+          <span id="statusPrivacyLabel">Privacy</span>
+        </button>
+      </div>
+      <div class="status-group">
+        <span id="statusFileInfo" class="status-muted" hidden></span>
+      </div>
+    </footer>
+
+    <!-- Quick Open / Folder Picker Palette -->
+    <div id="paletteBackdrop" class="palette-backdrop" hidden>
+      <div class="palette-box" role="dialog" aria-modal="true" aria-label="Command Palette">
+        <div class="palette-header">
+          <div class="input-wrap">
+            <input id="paletteInput" type="text" autocomplete="off" spellcheck="false" />
+          </div>
+          <button type="button" id="paletteClose" class="icon-btn" title="Close (Esc)" aria-label="Close">
+            <span class="codicon codicon-close" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div id="paletteList" class="palette-list scroller"></div>
+      </div>
+    </div>
+
+    <div id="toastRegion" class="toast-stack" role="region" aria-label="Notifications" popover="manual" hidden></div>
+    <div id="toastLivePolite" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+    <div id="toastLiveAssertive" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
+    <div id="skTooltip" class="sk-tooltip" role="tooltip" hidden></div>
+  </div>
+  <script type="module">/*__INLINE_JS__*/</script>
+  <!--__MONACO_PAYLOAD__-->
+</body>
+</html>

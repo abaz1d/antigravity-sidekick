@@ -1,0 +1,43 @@
+{
+  "label": "b0-before-use",
+  "at": "2026-11-23T02:49:11.457Z",
+  "samples": 3,
+  "groups": {
+    "antigravity_desktop": {
+      "mb": 1889.5,
+      "peakMB": 1893.6,
+      "procs": 14
+    },
+    "antigravity_ide": {
+      "mb": 0,
+      "peakMB": 0,
+      "procs": 0
+    },
+    "sidekick": {
+      "mb": 124.4,
+      "peakMB": 124.4,
+      "procs": 2
+    },
+    "postman": {
+      "mb": 0,
+      "peakMB": 0,
+      "procs": 0
+    },
+    "termius": {
+      "mb": 0,
+      "peakMB": 0,
+      "procs": 0
+    },
+    "wireguard": {
+      "mb": 22.4,
+      "peakMB": 22.4,
+      "procs": 1
+    },
+    "pgadmin": {
+      "mb": 0,
+      "peakMB": 0,
+      "procs": 0
+    }
+  },
+  "systemUsedMB": 6527
+}

@@ -1,0 +1,1139 @@
+/* ==========================================================================
+   VS Code / Antigravity IDE parity layer
+   Metrics and colours taken from Antigravity IDE 1.107 (Default Dark Modern /
+   Default Light Modern themes + workbench.desktop.main.css). Loaded after
+   styles.css so it wins on equal specificity.
+   ========================================================================== */
+
+html,
+body {
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+/* ---- Icons --------------------------------------------------------------- */
+.codicon {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  font: normal normal normal 16px/1 codicon;
+  text-align: center;
+  text-decoration: none;
+  text-rendering: auto;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.codicon-modifier-spin,
+.is-reloading > .codicon,
+.loading > .codicon-sync,
+.loading > .codicon-refresh {
+  animation: sk-codicon-spin 1.5s steps(30) infinite;
+}
+
+@keyframes sk-codicon-spin {
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+.tree-icon {
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  color: var(--sk-icon);
+}
+
+/* ---- Scrollbars (monaco-scrollable-element sliders) ------------------------ */
+.scroller,
+.scroller * {
+  scrollbar-color: auto;
+  scrollbar-width: auto;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 0;
+}
+
+*:hover::-webkit-scrollbar-thumb,
+.scroller:hover::-webkit-scrollbar-thumb {
+  background: var(--sk-scrollbar-thumb);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--sk-scrollbar-thumb-hover) !important;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: var(--sk-scrollbar-thumb-active) !important;
+}
+
+/* ---- Focus ---------------------------------------------------------------- */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 1px solid var(--sk-focus);
+  outline-offset: -1px;
+}
+
+/* ---- Activity bar (42px, 18px codicons, rounded active indicator) ---------- */
+.activity-bar {
+  width: 42px;
+  padding: 0;
+  gap: 0;
+  background: var(--sk-activity-bg);
+  border-left: 1px solid var(--sk-border);
+}
+
+.activity-btn {
+  width: 42px;
+  height: 42px;
+  border-radius: 0;
+  color: var(--sk-activity-inactive);
+  background: transparent;
+  transition: none;
+}
+
+.activity-btn .codicon {
+  position: relative;
+  z-index: 1;
+  width: 18px;
+  height: 18px;
+  font-size: 18px;
+}
+
+.activity-btn:hover,
+.activity-btn:focus-visible {
+  color: var(--sk-activity-fg);
+  background: transparent;
+}
+
+.activity-btn.active {
+  color: var(--sk-activity-fg);
+  background: transparent;
+}
+
+.activity-btn.active::before {
+  content: '';
+  position: absolute;
+  inset: 6px;
+  z-index: 0;
+  border-radius: 4px;
+  background: var(--sk-toolbar-hover);
+}
+
+.activity-badge {
+  top: 22px;
+  right: 8px;
+  bottom: auto;
+  z-index: 2;
+  min-width: 6px;
+  height: 12px;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 12px;
+}
+
+.activity-vpn-dot {
+  top: 24px;
+  right: 9px;
+  bottom: auto;
+  z-index: 2;
+  width: 7px;
+  height: 7px;
+}
+
+/* ---- Side bar ------------------------------------------------------------- */
+.sidebar {
+  background: var(--sk-sidebar-bg);
+}
+
+/* Part title: 35px, 12px label, Antigravity uses sentence case + weight 500 */
+.sidebar-header {
+  height: 35px;
+  padding: 0 8px 0 20px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: normal;
+  text-transform: none;
+  color: var(--sk-text);
+}
+
+.sidebar-actions {
+  gap: 0;
+}
+
+/* monaco-action-bar action-label: 16px codicon, 3px padding, 5px radius */
+.icon-btn {
+  width: 22px;
+  height: 22px;
+  padding: 3px;
+  border-radius: 5px;
+  color: var(--sk-icon);
+}
+
+.icon-btn:hover {
+  background: var(--sk-toolbar-hover);
+  color: var(--sk-icon);
+}
+
+.icon-btn:active {
+  background: var(--sk-toolbar-active);
+}
+
+.icon-btn.active {
+  background: var(--sk-option-active-bg);
+  color: var(--sk-icon-active);
+  outline: 1px solid var(--sk-option-active-border);
+  outline-offset: -1px;
+}
+
+.sidebar-actions .icon-btn + .icon-btn {
+  margin-left: 0;
+}
+
+/* Pane header: Antigravity colours/weights, but roomier than VS Code's 22px / 11px
+   (deliberate user preference: the compact header felt too cramped) */
+.section-header {
+  height: 28px;
+  padding: 0 10px 0 6px;
+  gap: 4px;
+  background: var(--sk-sidebar-bg);
+  border-top: 1px solid var(--sk-border);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: normal;
+  text-transform: none;
+  color: var(--sk-text);
+}
+
+.section-header > span:not(.tree-chevron):not(.section-count):not(.row-actions) {
+  font-weight: 600;
+}
+
+.section-header:hover {
+  background: var(--sk-sidebar-bg);
+}
+
+.section-header .tree-chevron {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  color: var(--sk-icon);
+}
+
+/* monaco-count-badge */
+.section-header .section-count,
+.sk-count-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 3px 5px;
+  border-radius: 11px;
+  background: var(--sk-count-badge-bg);
+  color: var(--sk-count-badge-fg);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 11px;
+  text-align: center;
+}
+
+.section-header .row-actions .icon-btn,
+.row-action-btn {
+  width: 22px;
+  height: 22px;
+  padding: 3px;
+  border-radius: 5px;
+  color: var(--sk-icon);
+}
+
+.row-action-btn:hover {
+  background: var(--sk-toolbar-hover);
+  color: var(--sk-icon);
+}
+
+.sidebar-empty {
+  padding: 10px 20px;
+  font-size: 13px;
+  color: var(--sk-text);
+  line-height: 1.4;
+}
+
+/* ---- Lists & trees (22px rows) -------------------------------------------- */
+.tree-list {
+  padding: 0 0 8px;
+}
+
+.tree-row {
+  height: 22px;
+  gap: 0;
+  padding-right: 12px;
+  font-size: 13px;
+  line-height: 22px;
+  color: var(--sk-text);
+}
+
+.tree-row:hover {
+  background: var(--sk-hover);
+}
+
+.tree-row.selected {
+  background: var(--sk-list-active-bg);
+  color: var(--sk-list-active-fg);
+  outline: 1px solid var(--sk-list-focus-outline);
+  outline-offset: -1px;
+}
+
+.tree-chevron {
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  color: var(--sk-icon);
+}
+
+.tree-guide {
+  background: var(--sk-tree-guide);
+  opacity: 0;
+  transition: opacity 0.1s linear;
+}
+
+.sidebar-body:hover .tree-guide,
+.tree-list:hover .tree-guide {
+  opacity: 0.4;
+}
+
+.tree-dir-hint {
+  font-size: 0.9em;
+  color: var(--sk-desc-fg);
+  opacity: 0.95;
+}
+
+.git-code {
+  font-size: 12px;
+  margin-left: 6px;
+}
+
+/* ---- Editor title: tabs + editor actions on one 35px row ------------------- */
+.editor-title {
+  display: flex;
+  align-items: stretch;
+  height: 35px;
+  flex-shrink: 0;
+  background: var(--sk-tabbar-bg);
+  box-shadow: inset 0 -1px 0 var(--sk-border);
+}
+
+.editor-title:has(> .tabs-bar[hidden]) {
+  display: none;
+}
+
+.tabs-bar {
+  flex: 1;
+  min-width: 0;
+  height: 35px;
+  background: transparent;
+  border-bottom: none;
+}
+
+.tab-item {
+  gap: 0;
+  height: 35px;
+  min-width: 80px;
+  padding: 0 0 0 10px;
+  border-right: 1px solid var(--sk-border);
+  background: var(--sk-tabbar-bg);
+  color: var(--sk-tab-inactive-fg);
+  font-size: 13px;
+}
+
+.tab-item > .tree-icon {
+  margin-right: 6px;
+}
+
+.tab-item:hover {
+  background: var(--sk-editor-bg);
+  color: var(--sk-tab-inactive-fg);
+}
+
+.tab-item.active {
+  background: var(--sk-editor-bg);
+  color: var(--sk-text-bright);
+}
+
+.tab-item.active::before {
+  height: 1px;
+  background: var(--sk-tab-active-border);
+}
+
+.tab-label {
+  line-height: 35px;
+}
+
+.tab-badge {
+  margin-left: 6px;
+  font-size: 10px;
+}
+
+.tab-item .git-code {
+  margin-left: 6px;
+}
+
+/* Close action lives in a 28px slot; visible on the active tab and on hover */
+.tab-close {
+  width: 20px;
+  height: 20px;
+  margin: 0 4px 0 4px;
+  padding: 2px;
+  border-radius: 5px;
+  color: var(--sk-icon);
+}
+
+.tab-close:hover {
+  background: var(--sk-toolbar-hover);
+  color: var(--sk-icon);
+}
+
+.tab-item:not(.active):not(:hover):not(.is-dirty):not(.is-pinned) .tab-close {
+  opacity: 0;
+}
+
+.editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px 0 6px;
+  flex-shrink: 0;
+}
+
+.editor-actions:empty {
+  display: none;
+}
+
+.action-chip.editor-action {
+  width: 22px;
+  height: 22px;
+  padding: 3px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--sk-icon);
+}
+
+.action-chip.editor-action:hover {
+  background: var(--sk-toolbar-hover);
+  color: var(--sk-icon);
+}
+
+.action-chip.editor-action.is-checked {
+  background: var(--sk-option-active-bg);
+  color: var(--sk-option-active-fg);
+  outline: 1px solid var(--sk-option-active-border);
+  outline-offset: -1px;
+}
+
+/* Text action chips elsewhere (API / VPN / preview) behave like small secondary buttons */
+.action-chip:not(.editor-action) {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: var(--sk-button-secondary-bg);
+  color: var(--sk-button-secondary-fg);
+  font-size: 12px;
+}
+
+.action-chip:not(.editor-action):hover {
+  background: var(--sk-button-secondary-hover-bg);
+  color: var(--sk-button-secondary-fg);
+}
+
+.action-chip.primary:not(.editor-action) {
+  background: var(--sk-option-active-bg);
+  border-color: var(--sk-option-active-border);
+  color: var(--sk-option-active-fg);
+}
+
+/* Breadcrumbs: 22px, no border */
+.breadcrumb-bar {
+  height: 22px;
+  padding: 0 12px 0 14px;
+  border-bottom: none;
+  background: var(--sk-editor-bg);
+  font-size: 13px;
+  color: var(--sk-text);
+}
+
+.breadcrumb-path {
+  gap: 0;
+  opacity: 0.8;
+}
+
+.breadcrumb-path .crumb,
+.breadcrumb-path .crumb-file {
+  color: var(--sk-text);
+}
+
+.breadcrumb-path .crumb-sep {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 2px;
+  color: var(--sk-icon);
+}
+
+/* ---- Buttons (monaco-text-button) ------------------------------------------ */
+.btn-sm {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  font-size: 12px;
+  font-weight: 400;
+  gap: 4px;
+}
+
+.btn-sm.primary {
+  background: var(--sk-badge-bg);
+  border-color: var(--sk-button-border);
+  color: var(--sk-badge-fg);
+}
+
+.btn-sm.primary:hover:not(:disabled) {
+  background: var(--sk-button-hover-bg);
+  filter: none;
+}
+
+.btn-sm.secondary {
+  background: var(--sk-button-secondary-bg);
+  border-color: var(--sk-button-border);
+  color: var(--sk-button-secondary-fg);
+}
+
+.btn-sm.secondary:hover:not(:disabled) {
+  background: var(--sk-button-secondary-hover-bg);
+  color: var(--sk-button-secondary-fg);
+}
+
+.btn-sm.danger:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.btn-sm:disabled {
+  opacity: 0.4;
+}
+
+.explorer-open-btn,
+.scm-primary-btn,
+.empty-open-btn {
+  height: 26px;
+  min-height: 26px;
+  border: 1px solid var(--sk-button-border);
+  border-radius: 2px;
+  background: var(--sk-badge-bg);
+  color: var(--sk-badge-fg);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+}
+
+.scm-primary-btn {
+  border-radius: 2px 0 0 2px;
+}
+
+.scm-primary-btn.full-radius {
+  border-radius: 2px;
+}
+
+.explorer-open-btn:hover,
+.scm-primary-btn:hover:not(:disabled),
+.empty-open-btn:hover {
+  background: var(--sk-button-hover-bg);
+  filter: none;
+  scale: none;
+}
+
+.scm-split-chevron {
+  height: 26px;
+  border-radius: 0 2px 2px 0;
+  background: var(--sk-badge-bg);
+  border-left: 1px solid rgba(255, 255, 255, 0.4);
+}
+
+.scm-split-chevron:hover {
+  background: var(--sk-button-hover-bg);
+}
+
+.empty-secondary-btn {
+  height: 26px;
+  border-radius: 2px;
+  border: 1px solid var(--sk-button-border);
+  background: var(--sk-button-secondary-bg);
+  color: var(--sk-button-secondary-fg);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.empty-secondary-btn:hover {
+  background: var(--sk-button-secondary-hover-bg);
+  scale: none;
+}
+
+/* ---- Inputs (monaco-inputbox) ---------------------------------------------- */
+.input-wrap {
+  height: 26px;
+  padding: 0 2px 0 6px;
+  gap: 2px;
+  background: var(--sk-input-bg);
+  border: 1px solid var(--sk-input-border);
+  border-radius: 4px;
+}
+
+.input-wrap input {
+  font-size: 13px;
+  color: var(--sk-text);
+}
+
+.input-wrap input::placeholder,
+input::placeholder,
+textarea::placeholder {
+  color: var(--sk-placeholder);
+}
+
+/* monaco-custom-toggle (Aa / ab / .*) */
+.toggle-pill {
+  width: 20px;
+  min-width: 20px;
+  height: 20px;
+  padding: 1px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: var(--sk-icon);
+  font-family: var(--sk-font-sans);
+}
+
+.toggle-pill:hover {
+  background: var(--sk-toolbar-hover);
+  color: var(--sk-icon);
+}
+
+.toggle-pill.active {
+  background: var(--sk-option-active-bg);
+  border-color: var(--sk-option-active-border);
+  color: var(--sk-option-active-fg);
+}
+
+.toggle-whole-word {
+  text-decoration: none;
+}
+
+.scm-msg-wrap {
+  border-radius: 4px;
+  background: var(--sk-input-bg);
+  border-color: var(--sk-input-border);
+}
+
+.scm-msg-input {
+  font-size: 13px;
+  color: var(--sk-text);
+}
+
+select {
+  border-radius: 2px;
+}
+
+/* ---- Search view ------------------------------------------------------------ */
+.search-replace-toggle {
+  width: 16px;
+  border-radius: 0;
+  color: var(--sk-icon);
+}
+
+.search-replace-toggle:hover {
+  background: var(--sk-toolbar-hover);
+}
+
+.search-summary {
+  padding: 4px 12px 4px 20px;
+  font-size: 13px;
+  color: var(--sk-desc-fg);
+}
+
+.search-file-row,
+.search-match-row {
+  height: 22px;
+  font-size: 13px;
+}
+
+/* ---- Context menu (monaco-menu) ----------------------------------------------- */
+.sk-menu {
+  min-width: 160px;
+  padding: 4px 0;
+  background: var(--sk-menu-bg);
+  border: 1px solid var(--sk-menu-border);
+  border-radius: 5px;
+  box-shadow: 0 2px 8px var(--sk-widget-shadow);
+}
+
+.sk-menu-item {
+  width: calc(100% - 8px);
+  height: 24px;
+  margin: 0 4px;
+  padding: 0 24px 0 24px;
+  border-radius: 3px;
+  font-size: 13px;
+  color: var(--sk-text);
+}
+
+.sk-menu-item:hover:not(:disabled),
+.sk-menu-item:focus-visible {
+  background: var(--sk-menu-sel-bg);
+  color: var(--sk-menu-sel-fg);
+  outline: none;
+}
+
+.sk-menu-item.danger {
+  color: var(--sk-text);
+}
+
+.sk-menu-item.danger:hover:not(:disabled) {
+  background: var(--sk-menu-sel-bg);
+  color: var(--sk-menu-sel-fg);
+}
+
+.sk-menu-sep {
+  height: 1px;
+  margin: 5px 10px;
+  background: var(--sk-menu-border);
+}
+
+/* ---- Hover / tooltip (workbench-hover) ---------------------------------------- */
+.sk-tooltip {
+  padding: 4px 8px;
+  border-radius: 3px;
+  background: var(--sk-hover-widget-bg);
+  border: 1px solid var(--sk-hover-widget-border);
+  color: var(--sk-text);
+  font-size: 13px;
+  line-height: 1.5;
+  box-shadow: 0 2px 8px var(--sk-widget-shadow);
+}
+
+.sk-tooltip-shortcut {
+  color: var(--sk-desc-fg);
+  font-size: 12px;
+}
+
+/* ---- Quick input (Quick Open / folder picker) --------------------------------- */
+.palette-backdrop {
+  align-items: flex-start;
+  padding-top: 8px;
+  background: transparent;
+}
+
+.palette-box {
+  width: min(600px, 100%);
+  padding: 6px 0;
+  background: var(--sk-quick-input-bg);
+  border: 1px solid var(--sk-widget-border);
+  border-radius: 6px;
+  box-shadow: 0 0 8px 2px var(--sk-widget-shadow);
+}
+
+.palette-header {
+  padding: 0 6px 6px;
+  border-bottom: none;
+}
+
+.palette-header .input-wrap {
+  height: 26px;
+}
+
+.palette-list {
+  padding: 0 6px;
+}
+
+.palette-section-label {
+  padding: 6px 6px 2px;
+  font-size: 11px;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--sk-desc-fg);
+}
+
+.palette-row {
+  min-height: 28px;
+  height: auto;
+  margin-bottom: 2px;
+  padding: 3px 8px;
+  gap: 6px;
+  border-radius: 3px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--sk-text);
+}
+
+.palette-row-action {
+  line-height: 16px;
+  padding: 2px 8px;
+}
+
+.palette-row:hover {
+  background: var(--sk-hover);
+  color: var(--sk-text);
+}
+
+.palette-row.active {
+  background: var(--sk-list-active-bg);
+  color: var(--sk-list-active-fg);
+  outline: 1px solid var(--sk-list-focus-outline);
+  outline-offset: -1px;
+}
+
+.palette-sub {
+  font-size: 0.9em;
+  color: var(--sk-desc-fg);
+}
+
+.palette-row.active .palette-sub {
+  color: inherit;
+  opacity: 0.8;
+}
+
+/* ---- Notification toast ---------------------------------------------------------- */
+/* Notification toast styling lives in styles.css (.toast-stack / .toast) */
+
+/* ---- Inline confirms & banners ---------------------------------------------------- */
+.inline-confirm {
+  background: var(--sk-widget-bg);
+  border: 1px solid var(--sk-widget-border);
+  border-radius: 4px;
+  box-shadow: 0 0 8px 2px var(--sk-widget-shadow);
+  font-size: 13px;
+}
+
+.notice-banner {
+  font-size: 12px;
+  background: var(--sk-editor-bg);
+}
+
+/* ---- Status bar (22px) ------------------------------------------------------------- */
+.statusbar {
+  height: 22px;
+  padding: 0;
+  gap: 0;
+  background: var(--sk-statusbar-bg);
+  border-top: 1px solid var(--sk-border);
+  color: var(--sk-statusbar-fg);
+  font-size: 12px;
+}
+
+.status-group {
+  gap: 0;
+}
+
+.status-group:first-child {
+  padding-left: 4px;
+}
+
+.status-group:last-child {
+  padding-right: 4px;
+}
+
+.status-item,
+.status-group > span {
+  height: 22px;
+  margin: 0 3px;
+  padding: 0 5px;
+  gap: 4px;
+  line-height: 22px;
+  color: var(--sk-statusbar-fg);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-item .codicon {
+  width: 14px;
+  height: 14px;
+  font-size: 14px;
+}
+
+.status-item:hover {
+  background: var(--sk-statusbar-hover);
+  color: var(--sk-statusbar-hover-fg);
+}
+
+.status-muted {
+  color: var(--sk-statusbar-fg);
+}
+
+/* ---- Panel (terminal drawer) ---------------------------------------------------------- */
+.terminal-drawer {
+  background: var(--sk-panel-bg);
+  border-top: 1px solid var(--sk-border);
+}
+
+.term-header {
+  height: 35px;
+  padding: 0 8px 0 8px;
+  background: var(--sk-panel-bg);
+  border-bottom: none;
+}
+
+/* Panel title tab: uppercase 11px with 1px active border */
+.term-panel-title {
+  height: 35px;
+  margin: 0 0 0 4px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: normal;
+  text-transform: uppercase;
+  color: var(--sk-text);
+  border-bottom: none;
+  position: relative;
+}
+
+.term-panel-title::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  height: 1px;
+  background: var(--sk-tab-active-border);
+}
+
+.term-actions {
+  gap: 2px;
+}
+
+.term-actions .icon-btn {
+  width: 22px;
+  height: 22px;
+}
+
+.term-tree-row {
+  height: 22px;
+  font-size: 13px;
+}
+
+.term-tree-row.active {
+  background: var(--sk-list-active-bg);
+  color: var(--sk-list-active-fg);
+}
+
+.sash::after {
+  background: transparent;
+}
+
+.sash:hover::after,
+.sash.dragging::after {
+  width: 4px;
+  margin-left: -2px;
+  background: var(--sk-focus);
+  transition-delay: 0.2s;
+}
+
+.sidebar {
+  border-left: 1px solid var(--sk-border);
+}
+
+.input-wrap input:focus,
+.input-wrap input:focus-visible {
+  outline: none;
+}
+
+.input-wrap:focus-within {
+  border-color: var(--sk-focus);
+}
+
+/* ---- Form controls in views (monaco-inputbox / monaco-select-box) ------------------ */
+.hosts-input,
+.hosts-textarea {
+  border-radius: 4px;
+  background: var(--sk-input-bg);
+  border: 1px solid var(--sk-input-border);
+  color: var(--sk-text);
+  font-size: 13px;
+}
+
+.hosts-input {
+  height: 26px;
+  padding: 4px 6px;
+}
+
+.hosts-input:focus,
+.hosts-textarea:focus {
+  outline: none;
+  border-color: var(--sk-focus);
+}
+
+.hosts-select,
+.scm-graph-select,
+.sidebar select:not([class]),
+.viewer-body select:not([class]) {
+  height: 26px;
+  padding: 0 22px 0 6px;
+  border: 1px solid var(--sk-dropdown-border);
+  border-radius: 2px;
+  background-color: var(--sk-dropdown-bg);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='%23999' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.5 6.5L8 10l3.5-3.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 3px center;
+  color: var(--sk-text);
+  font-size: 13px;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.scm-graph-select {
+  height: 20px;
+  font-size: 11px;
+}
+
+.hosts-select:focus,
+.scm-graph-select:focus,
+.sidebar select:not([class]):focus,
+.viewer-body select:not([class]):focus {
+  outline: none;
+  border-color: var(--sk-focus);
+}
+
+/* ---- Source Control: multi-repo rows (VS Code "Repositories" style) --------------- */
+.scm-repo-header {
+  height: 28px;
+  gap: 4px;
+  padding: 0 10px 0 6px;
+  border-top: none;
+  font-size: 13px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.scm-repo-header + .scm-repo-header,
+.scm-commit-box + .scm-repo-header,
+.git-group + .scm-repo-header,
+.section-header + .scm-repo-header {
+  border-top: 1px solid var(--sk-border);
+}
+
+.scm-repo-header:hover {
+  background: var(--sk-hover);
+}
+
+.section-header > span.scm-repo-name {
+  font-weight: 600;
+  color: var(--sk-text);
+}
+
+.scm-repo-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 45%;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--sk-desc-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scm-repo-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scm-repo-chip:hover {
+  background: var(--sk-toolbar-hover);
+  color: var(--sk-text);
+}
+
+.scm-repo-header .section-count {
+  margin-left: 2px;
+}
+
+/* Commit box: VS Code SCM input + button spacing */
+.scm-commit-box {
+  padding: 4px 12px 8px 20px;
+  border-bottom: none;
+}
+
+.git-branch-bar {
+  height: 22px;
+  padding: 0 12px 0 20px;
+  border-bottom: none;
+  font-size: 13px;
+}
+
+.git-branch-btn:hover,
+.git-meta-pill.clickable:hover {
+  background: var(--sk-toolbar-hover);
+}
+
+.git-meta-pill {
+  font-family: var(--sk-font-sans);
+  font-size: 12px;
+  color: var(--sk-desc-fg);
+}
+
+/* Nest each repo's groups/files one level under its repo row */
+.scm-repos-pane.is-multi-repo .section-header:not(.scm-repo-header) {
+  padding-left: 14px;
+  border-top: none;
+}
+
+.scm-repos-pane.is-multi-repo .tree-row {
+  padding-left: 30px !important;
+}
+
+.scm-repos-pane.is-multi-repo .scm-commit-box {
+  padding-left: 28px;
+}
+
+/* File & folder icons (Symbols theme, 16px) */
+.tree-icon .fi,
+.palette-row .fi {
+  width: 16px;
+  height: 16px;
+}
+
+.tab-item > .tree-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Code editor: bounded height + always-visible scrollbar (the global rule only shows thumbs on hover) */
+.viewer-body:has(> .sk-editor-wrap) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.viewer-body > .sk-editor-wrap {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 0;
+}
+

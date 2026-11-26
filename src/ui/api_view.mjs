@@ -1,0 +1,1621 @@
+import { esc, highlightLine } from '../highlight.mjs';
+import { isSensitiveHeaderKey } from './settings_view.mjs';
+import { ci } from './codicons.mjs';
+
+const API_ICONS = {
+  importIcon: ci('cloud-download'),
+  wsIcon: ci('plug'),
+  trash: ci('trash'),
+};
+
+const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'WS'];
+
+function shortMethod(m) {
+  const up = String(m || 'GET').toUpperCase();
+  return up === 'DELETE' ? 'DEL' : up === 'OPTIONS' ? 'OPT' : up;
+}
+
+function methodClass(m) {
+  const up = String(m || 'GET').toUpperCase();
+  if (up === 'WS') return 'm-ws';
+  if (up === 'GET' || up === 'HEAD') return 'm-get';
+  if (up === 'POST') return 'm-post';
+  if (up === 'PUT' || up === 'PATCH') return 'm-put';
+  if (up === 'DELETE') return 'm-del';
+  return 'm-other';
+}
+
+function formatWsTime(ts) {
+  const d = new Date(ts || Date.now());
+  const p2 = (n) => String(n).padStart(2, '0');
+  const p3 = (n) => String(n).padStart(3, '0');
+  return `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}.${p3(d.getMilliseconds())}`;
+}
+
+function formatResponseBody(r, pretty) {
+  if (!r) return '';
+  if (!r.isJson || !pretty) return r.bodyText || '';
+  if (r._prettyCache !== undefined) return r._prettyCache;
+  try {
+    r._prettyCache = JSON.stringify(JSON.parse(r.bodyText), null, 2);
+  } catch {
+    r._prettyCache = r.bodyText || '';
+  }
+  return r._prettyCache;
+}
+
+function formatBytes(n) {
+  const bytes = Number(n) || 0;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function cloneRequest(req) {
+  return {
+    name: req?.name || 'New Request',
+    method: req?.method || 'GET',
+    url: req?.url || '',
+    params: (req?.params || []).map((p) => ({ ...p })),
+    headers: (req?.headers || []).map((h) => ({ ...h })),
+    auth: {
+      type: req?.auth?.type || 'none',
+      token: req?.auth?.token || '',
+      username: req?.auth?.username || '',
+      password: req?.auth?.password || '',
+    },
+    body: {
+      mode: req?.body?.mode || 'none',
+      raw: req?.body?.raw || '',
+      form: (req?.body?.form || []).map((f) => ({ ...f })),
+    },
+    relPath: req?.relPath || null,
+    seq: req?.seq || 1,
+  };
+}
+
+let draftSeq = 1;
+
+export function createApiController({
+  callTool,
+  ICONS,
+  getWorkspace,
+  showToast,
+  openApiTabInWorkbench,
+  closeApiTabByKey,
+  rerenderSidebar,
+  rerenderViewer,
+}) {
+  const apiState = {
+    workspace: '',
+    loaded: false,
+    loading: false,
+    error: null,
+    requests: [],
+    environments: [],
+    activeEnvId: '',
+    showEnvVars: false,
+    filter: '',
+    collapsedGroups: new Set(),
+    history: [], // [{ id, name, method, url, status, durationMs, request }]
+
+    // Sidebar inline import/delete state
+    importOpen: false,
+    importFormat: 'postman',
+    importText: '',
+    importFileName: '',
+    importError: null,
+    importBusy: false,
+    confirmDeleteRel: null,
+  };
+
+  async function loadCollections({ force = false } = {}) {
+    const ws = getWorkspace();
+    if (!ws) return;
+    if (apiState.workspace !== ws) {
+      apiState.workspace = ws;
+      apiState.loaded = false;
+      apiState.activeEnvId = '';
+      apiState.confirmDeleteRel = null;
+    }
+    if (apiState.loading || (apiState.loaded && !force)) return;
+    apiState.loading = true;
+    apiState.error = null;
+    rerenderSidebar();
+    try {
+      const res = await callTool('sidekick_api', { action: 'list', workspace: ws });
+      apiState.requests = res.requests || [];
+      apiState.environments = res.environments || [];
+      if (
+        apiState.activeEnvId &&
+        !apiState.environments.some((e) => e.id === apiState.activeEnvId)
+      ) {
+        apiState.activeEnvId = '';
+      }
+      if (!apiState.activeEnvId && apiState.environments.length > 0) {
+        apiState.activeEnvId = apiState.environments[0].id;
+      }
+      apiState.loaded = true;
+    } catch (err) {
+      apiState.error = err.message;
+    } finally {
+      apiState.loading = false;
+      rerenderSidebar();
+    }
+  }
+
+  function createTabApiState(req) {
+    const isWs = String(req?.method || '').toUpperCase() === 'WS';
+    const cloned = cloneRequest(req);
+    if (isWs && cloned.body.mode !== 'json' && cloned.body.mode !== 'text') {
+      cloned.body.mode = 'json';
+    }
+    return {
+      request: cloned,
+      dirty: !req?.relPath,
+      reqSubTab: isWs ? 'message' : 'params', // 'message' | 'params' | 'auth' | 'headers' | 'body'
+      resSubTab: 'body', // 'body' | 'headers'
+      resPretty: true,
+      sending: false,
+      response: null,
+      error: null,
+      savePromptOpen: false,
+      saveFolder: '',
+      saveError: null,
+      ws: {
+        sessionId: null,
+        status: 'closed', // 'closed' | 'connecting' | 'open'
+        bridge: null,
+        pollTimer: null,
+        cursor: 0,
+        events: [],
+        filterDir: 'all',
+        filterText: '',
+        expandedSeq: null,
+        error: null,
+      },
+    };
+  }
+
+  function openNewRequestTab(prefill = null) {
+    const req = cloneRequest(
+      prefill || {
+        name: `Request ${draftSeq++}`,
+        method: 'GET',
+        url: '',
+      },
+    );
+    const key = req.relPath ? `api:${getWorkspace()}::${req.relPath}` : `api:draft:${Date.now()}_${draftSeq++}`;
+    openApiTabInWorkbench(key, req, createTabApiState(req));
+  }
+
+  function openNewWsTab() {
+    openNewRequestTab({
+      name: `WebSocket ${draftSeq++}`,
+      method: 'WS',
+      url: '',
+      body: { mode: 'json', raw: '', form: [] },
+    });
+  }
+
+  function openSavedRequest(item) {
+    const ws = getWorkspace();
+    const key = `api:${ws}::${item.relPath}`;
+    openApiTabInWorkbench(key, item.request, createTabApiState(item.request));
+  }
+
+  function getSidebarHeaderActionsHtml() {
+    return `
+      <button type="button" class="icon-btn" id="actApiNew" title="New HTTP Request" aria-label="New HTTP Request">${ICONS.plus}</button>
+      <button type="button" class="icon-btn" id="actApiNewWs" title="New WebSocket Request" aria-label="New WebSocket Request">${API_ICONS.wsIcon}</button>
+      <button type="button" class="icon-btn" id="actApiImport" title="Import Postman JSON, Bruno .bru, or cURL" aria-label="Import API Requests">${API_ICONS.importIcon}</button>
+      <button type="button" class="icon-btn" id="actApiRefresh" title="Refresh API Collections" aria-label="Refresh API Collections">${ICONS.refresh}</button>
+    `;
+  }
+
+  function bindSidebarHeaderActions() {
+    const btnNew = document.getElementById('actApiNew');
+    if (btnNew) btnNew.onclick = () => openNewRequestTab();
+    const btnNewWs = document.getElementById('actApiNewWs');
+    if (btnNewWs) btnNewWs.onclick = () => openNewWsTab();
+    const btnImp = document.getElementById('actApiImport');
+    if (btnImp) {
+      btnImp.onclick = () => {
+        apiState.importOpen = !apiState.importOpen;
+        apiState.importError = null;
+        rerenderSidebar();
+      };
+    }
+    const btnRef = document.getElementById('actApiRefresh');
+    if (btnRef) btnRef.onclick = () => loadCollections({ force: true });
+  }
+
+  function renderImportPanelHtml() {
+    const ph =
+      apiState.importFormat === 'curl'
+        ? "curl -X POST 'https://api.example.com/v1/items' -H 'Content-Type: application/json' -d '{\"name\":\"demo\"}'"
+        : apiState.importFormat === 'bru'
+          ? 'meta {\n  name: Get Users\n  type: http\n}\n\nget {\n  url: {{BASE_URL}}/users\n}'
+          : '{"info":{"name":"My API","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},"item":[...]}';
+    return `
+      <form id="apiImportForm" class="hosts-form" novalidate>
+        <div class="hosts-form-title">
+          <span>Import API Collection / Request</span>
+          <button type="button" class="icon-btn" id="apiImportCancelTop" title="Close Import (Esc)" aria-label="Close Import">${ICONS.clear}</button>
+        </div>
+        <div class="hosts-field">
+          <label for="aiFormat">Source Format</label>
+          <select id="aiFormat" class="hosts-select">
+            <option value="postman" ${apiState.importFormat === 'postman' ? 'selected' : ''}>Postman Collection v2.1 / Environment (.json)</option>
+            <option value="bru" ${apiState.importFormat === 'bru' ? 'selected' : ''}>Bruno Request (.bru)</option>
+            <option value="curl" ${apiState.importFormat === 'curl' ? 'selected' : ''}>cURL Command</option>
+          </select>
+        </div>
+        <div class="hosts-field">
+          <label for="aiFile">Choose file (optional)</label>
+          <input id="aiFile" type="file" accept=".json,.bru,.txt" />
+        </div>
+        <div class="hosts-field">
+          <label for="aiText">Or paste JSON / .bru / cURL</label>
+          <textarea id="aiText" class="hosts-textarea" placeholder="${esc(ph)}" spellcheck="false">${esc(apiState.importText)}</textarea>
+        </div>
+        ${apiState.importError ? `<div class="hosts-error" role="alert">${esc(apiState.importError)}</div>` : ''}
+        <div class="hosts-form-actions">
+          <button type="submit" class="btn-sm primary" ${apiState.importBusy ? 'disabled' : ''}>${apiState.importBusy ? 'Importing…' : 'Import'}</button>
+          <button type="button" class="btn-sm secondary" id="apiImportCancel">Cancel</button>
+        </div>
+      </form>
+    `;
+  }
+
+  function renderApiSidebarBody(container) {
+    const ws = getWorkspace();
+    if (ws && (!apiState.loaded || apiState.workspace !== ws) && !apiState.loading) {
+      queueMicrotask(() => loadCollections());
+    }
+
+    const activeEnv = apiState.environments.find((e) => e.id === apiState.activeEnvId) || null;
+    const envOptions = [
+      `<option value="" ${!apiState.activeEnvId ? 'selected' : ''}>No Environment</option>`,
+      ...apiState.environments.map(
+        (e) =>
+          `<option value="${esc(e.id)}" ${e.id === apiState.activeEnvId ? 'selected' : ''}>${esc(e.name)} (${e.varCount})</option>`,
+      ),
+    ].join('');
+
+    const envVarsHtml =
+      apiState.showEnvVars && activeEnv
+        ? `
+      <div class="api-env-preview">
+        ${
+          activeEnv.preview.length === 0
+            ? '<div class="status-muted">No variables in this environment.</div>'
+            : activeEnv.preview
+                .slice(0, 30)
+                .map(
+                  (v) =>
+                    `<div class="api-env-var-row"><span class="api-env-key">{{${esc(v.key)}}}</span><span class="api-env-val sk-sensitive">${esc(v.value)}</span></div>`,
+                )
+                .join('')
+        }
+      </div>`
+        : '';
+
+    const confirmDelHtml = apiState.confirmDeleteRel
+      ? `
+      <div class="inline-confirm">
+        <div>Delete "${esc(apiState.confirmDeleteRel)}" from disk?</div>
+        <div class="inline-confirm-actions">
+          <button type="button" class="btn-sm danger" id="apiDelYes">Delete</button>
+          <button type="button" class="btn-sm secondary" id="apiDelNo">Cancel</button>
+        </div>
+      </div>`
+      : '';
+
+    const q = apiState.filter.trim().toLowerCase();
+    const filtered = apiState.requests.filter((r) => {
+      if (!q) return true;
+      return (
+        r.name.toLowerCase().includes(q) ||
+        r.method.toLowerCase().includes(q) ||
+        r.url.toLowerCase().includes(q) ||
+        r.group.toLowerCase().includes(q)
+      );
+    });
+
+    const parts = [];
+    if (apiState.loading && !apiState.loaded) {
+      parts.push('<div class="sidebar-empty">Scanning .sidekick/api and Bruno collections…</div>');
+    } else if (apiState.error) {
+      parts.push(`
+        <div class="sidebar-empty">
+          <div style="color:var(--sk-git-deleted);margin-bottom:8px">${esc(apiState.error)}</div>
+          <button type="button" class="btn-sm secondary" id="btnApiRetry">Retry</button>
+        </div>
+      `);
+    } else if (apiState.requests.length === 0) {
+      parts.push(`
+        <div class="sidebar-empty vpn-empty-state">
+          <div class="vpn-empty-title">No API collections yet</div>
+          <div>Saved requests live as Git-friendly .bru files in .sidekick/api/ or an existing Bruno folder.</div>
+          <div class="vpn-empty-actions">
+            <button type="button" class="btn-sm primary" id="btnApiEmptyNew">New Request</button>
+            <button type="button" class="btn-sm secondary" id="btnApiEmptyNewWs">New WebSocket</button>
+            <button type="button" class="btn-sm secondary" id="btnApiEmptyImport">Import Postman / Bruno / cURL</button>
+          </div>
+        </div>
+      `);
+    } else if (filtered.length === 0) {
+      parts.push('<div class="sidebar-empty">No saved requests match your filter.</div>');
+    } else {
+      const groups = new Map();
+      for (const r of filtered) {
+        if (!groups.has(r.group)) groups.set(r.group, []);
+        groups.get(r.group).push(r);
+      }
+      for (const [gName, items] of groups) {
+        const isOpen = !apiState.collapsedGroups.has(gName);
+        parts.push(`
+          <div class="section-header" role="button" tabindex="0" data-api-group="${esc(gName)}">
+            <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
+            <span class="tree-name">${esc(gName)}</span>
+            <span class="section-count">${items.length}</span>
+          </div>
+        `);
+        if (isOpen) {
+          for (const item of items) {
+            parts.push(`
+              <div class="api-req-row" role="button" tabindex="0" data-api-open="${esc(item.relPath)}" title="${esc(item.method)} ${esc(item.url)} (${esc(item.relPath)})">
+                <span class="api-method-tag ${methodClass(item.method)}">${esc(shortMethod(item.method))}</span>
+                <span class="tree-name">${esc(item.name)}</span>
+                <span class="row-actions">
+                  <button type="button" class="row-action-btn" data-api-del="${esc(item.relPath)}" title="Delete Request File" aria-label="Delete ${esc(item.name)}">${API_ICONS.trash}</button>
+                </span>
+              </div>
+            `);
+          }
+        }
+      }
+    }
+
+    // Recent History section
+    if (apiState.history.length > 0) {
+      const hKey = '__history__';
+      const hOpen = !apiState.collapsedGroups.has(hKey);
+      parts.push(`
+        <div class="section-header" role="button" tabindex="0" data-api-group="${hKey}">
+          <span class="tree-chevron">${hOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
+          <span>History</span>
+          <span class="section-count">${apiState.history.length}</span>
+        </div>
+      `);
+      if (hOpen) {
+        for (let i = 0; i < apiState.history.length; i++) {
+          const h = apiState.history[i];
+          const stCls =
+            h.status === 'WS'
+              ? 'm-ws'
+              : h.status >= 200 && h.status < 300
+                ? 'ok'
+                : h.status >= 400
+                  ? 'err'
+                  : 'warn';
+          parts.push(`
+            <button type="button" class="api-req-row" data-api-hist="${i}" title="${esc(h.method)} ${esc(h.url)}">
+              <span class="api-method-tag ${methodClass(h.method)}">${esc(shortMethod(h.method))}</span>
+              <span class="tree-name">${esc(h.name || h.url)}</span>
+              <span class="api-hist-status ${stCls}">${h.status || 'ERR'}</span>
+            </button>
+          `);
+        }
+      }
+    }
+
+    container.innerHTML = `
+      <div class="api-env-bar">
+        <label for="apiEnvSelect" class="sr-only">Active Environment</label>
+        <select id="apiEnvSelect" class="hosts-select" aria-label="Active Environment">${envOptions}</select>
+        ${
+          activeEnv
+            ? `<button type="button" id="btnApiToggleVars" class="btn-sm ${apiState.showEnvVars ? 'primary' : 'secondary'}" title="Inspect active environment variables">Vars</button>`
+            : ''
+        }
+      </div>
+      ${envVarsHtml}
+      ${
+        apiState.requests.length > 0
+          ? `
+      <div class="hosts-controls" style="padding:6px 8px">
+        <div class="input-wrap">
+          <input id="apiFilterInput" type="text" placeholder="Filter requests..." value="${esc(apiState.filter)}" autocomplete="off" spellcheck="false" aria-label="Filter saved requests" />
+        </div>
+      </div>`
+          : ''
+      }
+      ${apiState.importOpen ? renderImportPanelHtml() : ''}
+      ${confirmDelHtml}
+      <div id="apiList" class="tree-list scroller">${parts.join('')}</div>
+    `;
+
+    // Wire Environment selector
+    const envSel = document.getElementById('apiEnvSelect');
+    if (envSel) {
+      envSel.onchange = () => {
+        apiState.activeEnvId = envSel.value;
+        rerenderSidebar();
+      };
+    }
+    const varsBtn = document.getElementById('btnApiToggleVars');
+    if (varsBtn) {
+      varsBtn.onclick = () => {
+        apiState.showEnvVars = !apiState.showEnvVars;
+        rerenderSidebar();
+      };
+    }
+
+    const filterInp = document.getElementById('apiFilterInput');
+    if (filterInp) {
+      filterInp.oninput = () => {
+        apiState.filter = filterInp.value;
+        const caret = filterInp.selectionStart;
+        renderApiSidebarBody(container);
+        const ref = document.getElementById('apiFilterInput');
+        if (ref) {
+          ref.focus();
+          ref.setSelectionRange(caret, caret);
+        }
+      };
+    }
+
+    const retryBtn = document.getElementById('btnApiRetry');
+    if (retryBtn) retryBtn.onclick = () => loadCollections({ force: true });
+    const empNew = document.getElementById('btnApiEmptyNew');
+    if (empNew) empNew.onclick = () => openNewRequestTab();
+    const empNewWs = document.getElementById('btnApiEmptyNewWs');
+    if (empNewWs) empNewWs.onclick = () => openNewWsTab();
+    const empImp = document.getElementById('btnApiEmptyImport');
+    if (empImp) {
+      empImp.onclick = () => {
+        apiState.importOpen = true;
+        rerenderSidebar();
+      };
+    }
+
+    // Wire Import form
+    const impForm = document.getElementById('apiImportForm');
+    if (impForm) {
+      const closeImp = () => {
+        apiState.importOpen = false;
+        apiState.importError = null;
+        rerenderSidebar();
+      };
+      document.getElementById('apiImportCancel').onclick = closeImp;
+      document.getElementById('apiImportCancelTop').onclick = closeImp;
+      document.getElementById('aiFormat').onchange = (e) => {
+        apiState.importFormat = e.target.value;
+        rerenderSidebar();
+      };
+      document.getElementById('aiText').oninput = (e) => {
+        apiState.importText = e.target.value;
+      };
+      document.getElementById('aiFile').onchange = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        apiState.importFileName = file.name;
+        apiState.importText = await file.text();
+        if (file.name.toLowerCase().endsWith('.bru')) apiState.importFormat = 'bru';
+        else if (file.name.toLowerCase().endsWith('.json')) apiState.importFormat = 'postman';
+        rerenderSidebar();
+      };
+      impForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const rawText = document.getElementById('aiText')?.value || apiState.importText;
+        apiState.importText = rawText;
+        let fmt = apiState.importFormat;
+        if (rawText.trim().toLowerCase().startsWith('curl ')) fmt = 'curl';
+        if (!rawText.trim()) {
+          apiState.importError = 'Paste JSON, .bru, or cURL text, or choose a file above.';
+          rerenderSidebar();
+          return;
+        }
+        apiState.importBusy = true;
+        apiState.importError = null;
+        rerenderSidebar();
+        try {
+          const res = await callTool('sidekick_api', {
+            action: 'import',
+            workspace: getWorkspace(),
+            format: fmt,
+            rawText,
+            fileName: apiState.importFileName || undefined,
+          });
+          apiState.requests = res.requests || apiState.requests;
+          apiState.environments = res.environments || apiState.environments;
+          apiState.importText = '';
+          apiState.importFileName = '';
+          apiState.importOpen = false;
+          showToast(`Imported ${res.imported} item(s)`);
+          if (res.savedRelPath) {
+            const found = apiState.requests.find((r) => r.relPath === res.savedRelPath);
+            if (found) openSavedRequest(found);
+          }
+        } catch (err) {
+          apiState.importError = err.message;
+        } finally {
+          apiState.importBusy = false;
+          rerenderSidebar();
+        }
+      };
+    }
+
+    // Wire delete confirm
+    const delYes = document.getElementById('apiDelYes');
+    if (delYes && apiState.confirmDeleteRel) {
+      delYes.onclick = async () => {
+        const rel = apiState.confirmDeleteRel;
+        apiState.confirmDeleteRel = null;
+        try {
+          const res = await callTool('sidekick_api', {
+            action: 'delete',
+            workspace: getWorkspace(),
+            relPath: rel,
+          });
+          apiState.requests = res.requests || [];
+          closeApiTabByKey(`api:${getWorkspace()}::${rel}`);
+          showToast(`Deleted ${rel}`, 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+        rerenderSidebar();
+      };
+    }
+    const delNo = document.getElementById('apiDelNo');
+    if (delNo) {
+      delNo.onclick = () => {
+        apiState.confirmDeleteRel = null;
+        rerenderSidebar();
+      };
+    }
+
+    // Wire collection tree & history clicks
+    const listEl = document.getElementById('apiList');
+    if (listEl) {
+      listEl.onclick = (e) => {
+        const delBtn = e.target.closest('[data-api-del]');
+        if (delBtn) {
+          e.stopPropagation();
+          apiState.confirmDeleteRel = delBtn.dataset.apiDel;
+          apiState.importOpen = false;
+          rerenderSidebar();
+          return;
+        }
+        const grp = e.target.closest('[data-api-group]');
+        if (grp) {
+          const k = grp.dataset.apiGroup;
+          if (apiState.collapsedGroups.has(k)) apiState.collapsedGroups.delete(k);
+          else apiState.collapsedGroups.add(k);
+          renderApiSidebarBody(container);
+          return;
+        }
+        const histBtn = e.target.closest('[data-api-hist]');
+        if (histBtn) {
+          const h = apiState.history[Number(histBtn.dataset.apiHist)];
+          if (h) openNewRequestTab(h.request);
+          return;
+        }
+        const row = e.target.closest('[data-api-open]');
+        if (row) {
+          const item = apiState.requests.find((r) => r.relPath === row.dataset.apiOpen);
+          if (item) openSavedRequest(item);
+        }
+      };
+      listEl.onkeydown = (e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target.getAttribute('role') === 'button') {
+          e.preventDefault();
+          e.target.click();
+        }
+      };
+    }
+  }
+
+  // ---- Main Left Pane: Postman-Style Request Builder + Response Viewer ----
+  function renderKvTableHtml(kind, rows) {
+    const rowsHtml = rows
+      .map(
+        (r, i) => `
+      <div class="api-kv-row" data-kv-kind="${kind}" data-kv-idx="${i}">
+        <input type="checkbox" data-kv-enabled="${i}" ${r.enabled !== false ? 'checked' : ''} aria-label="Enable row ${i + 1}" />
+        <div class="input-wrap"><input type="text" data-kv-key="${i}" placeholder="Key" value="${esc(r.key)}" autocomplete="off" spellcheck="false" aria-label="Key ${i + 1}" /></div>
+        <div class="input-wrap"><input type="text" class="${kind === 'headers' && isSensitiveHeaderKey(r.key) ? 'sk-sensitive' : ''}" data-kv-val="${i}" placeholder="Value" value="${esc(r.value)}" autocomplete="off" spellcheck="false" aria-label="Value ${i + 1}" /></div>
+        <button type="button" class="icon-btn" data-kv-del="${i}" title="Remove row" aria-label="Remove row ${i + 1}">${API_ICONS.trash}</button>
+      </div>
+    `,
+      )
+      .join('');
+
+    return `
+      <div class="api-kv-wrap">
+        ${rows.length === 0 ? `<div class="status-muted" style="font-size:12px">No ${kind} added.</div>` : rowsHtml}
+        <div><button type="button" class="btn-sm secondary" data-kv-add="${kind}">+ Add ${kind === 'params' ? 'Param' : kind === 'headers' ? 'Header' : 'Field'}</button></div>
+      </div>
+    `;
+  }
+
+  function stopWsTransport(wsState) {
+    if (!wsState) return;
+    if (wsState.pollTimer) {
+      clearInterval(wsState.pollTimer);
+      wsState.pollTimer = null;
+    }
+    if (wsState.bridge) {
+      try {
+        wsState.bridge.onopen = null;
+        wsState.bridge.onmessage = null;
+        wsState.bridge.onerror = null;
+        wsState.bridge.onclose = null;
+        wsState.bridge.close();
+      } catch {
+        // Ignore already closed bridge
+      }
+      wsState.bridge = null;
+    }
+  }
+
+  let wsEventUid = 1;
+
+  function appendWsEvents(wsState, incoming) {
+    if (!Array.isArray(incoming) || incoming.length === 0) return false;
+    let added = false;
+    for (const ev of incoming) {
+      if (!ev || (typeof ev.seq === 'number' && ev.seq <= wsState.cursor)) continue;
+      if (typeof ev.seq === 'number') wsState.cursor = ev.seq;
+      wsState.events.push({ ...ev, _uid: wsEventUid++ });
+      added = true;
+    }
+    if (wsState.events.length > 400) {
+      wsState.events.splice(0, wsState.events.length - 400);
+    }
+    return added;
+  }
+
+  function renderWsEventsHtml(wsState) {
+    const q = wsState.filterText.trim().toLowerCase();
+    const list = wsState.events.filter((ev) => {
+      if (wsState.filterDir !== 'all' && ev.dir !== wsState.filterDir) return false;
+      if (q && !String(ev.data || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (wsState.error && list.length === 0) {
+      return `<div class="sidebar-empty" style="color:var(--sk-git-deleted)">${esc(wsState.error)}</div>`;
+    }
+    if (list.length === 0) {
+      return `<div class="sidebar-empty">${
+        wsState.events.length === 0
+          ? 'Click Connect to open a WebSocket session (custom headers, auth & {{ENV}} supported).'
+          : 'No messages match the current filter.'
+      }</div>`;
+    }
+
+    return `
+      ${wsState.error ? `<div class="notice-banner" style="color:var(--sk-git-deleted)">${esc(wsState.error)}</div>` : ''}
+      <div class="ws-events-list">
+        ${list
+          .map((ev) => {
+            const arrow = ev.dir === 'in' ? '↓' : ev.dir === 'out' ? '↑' : '•';
+            const dirCls = ev.dir === 'in' ? 'ws-in' : ev.dir === 'out' ? 'ws-out' : ev.kind === 'error' ? 'ws-err' : 'ws-sys';
+            const raw = String(ev.data ?? '');
+            const preview = raw.replace(/\s+/g, ' ').slice(0, 160);
+            const isOpen = wsState.expandedSeq === ev._uid;
+            let detailHtml = '';
+            if (isOpen) {
+              let display = raw;
+              if (ev.isJson) {
+                try {
+                  display = JSON.stringify(JSON.parse(raw), null, 2);
+                } catch {
+                  display = raw;
+                }
+              }
+              const formatted = ev.isJson
+                ? display.split(/\r?\n/).map((l) => highlightLine(l, 'json')).join('\n')
+                : esc(display);
+              detailHtml = `
+                <div class="ws-event-detail">
+                  <div class="ws-event-detail-bar">
+                    <span>${ev.dir === 'in' ? 'Received' : ev.dir === 'out' ? 'Sent' : 'System'}${ev.bytes != null ? ` · ${esc(formatBytes(ev.bytes))}` : ''}${ev.truncated ? ' (truncated to 256 KB)' : ''}</span>
+                    <button type="button" class="action-chip" data-ws-copy="${ev._uid}">Copy</button>
+                  </div>
+                  <pre class="api-res-code">${formatted}</pre>
+                </div>`;
+            }
+            return `
+              <div class="ws-event-item ${dirCls} ${isOpen ? 'expanded' : ''}">
+                <button type="button" class="ws-event-row" data-ws-toggle="${ev._uid}" aria-expanded="${isOpen}">
+                  <span class="ws-dir-badge ${dirCls}">${arrow}</span>
+                  <span class="ws-event-time">${esc(formatWsTime(ev.ts))}</span>
+                  <span class="ws-event-preview">${esc(preview || '(empty)')}</span>
+                  ${ev.bytes != null ? `<span class="ws-event-bytes">${esc(formatBytes(ev.bytes))}</span>` : ''}
+                </button>
+                ${detailHtml}
+              </div>`;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  function bindWsLogInteractions(logEl, tab) {
+    if (!logEl) return;
+    const wsState = tab.api.ws;
+    logEl.onclick = async (e) => {
+      const copyBtn = e.target.closest('[data-ws-copy]');
+      if (copyBtn) {
+        e.stopPropagation();
+        const uid = Number(copyBtn.dataset.wsCopy);
+        const ev = wsState.events.find((x) => x._uid === uid);
+        if (ev) {
+          await navigator.clipboard.writeText(String(ev.data ?? '')).catch(() => {});
+          showToast('Copied message');
+        }
+        return;
+      }
+      const row = e.target.closest('[data-ws-toggle]');
+      if (row) {
+        const uid = Number(row.dataset.wsToggle);
+        wsState.expandedSeq = wsState.expandedSeq === uid ? null : uid;
+        patchWsUi(tab, { scrollBottom: false });
+      }
+    };
+  }
+
+  function patchWsUi(tab, { scrollBottom = true } = {}) {
+    const wb = document.querySelector(`.api-workbench[data-ws-tab-key="${CSS.escape(tab.key)}"]`);
+    if (!wb) return;
+    const wsState = tab.api.ws;
+
+    const pill = wb.querySelector('#apiWsStatusPill');
+    if (pill) {
+      const cls = wsState.status === 'open' ? 'ok' : wsState.status === 'connecting' ? 'warn' : '';
+      pill.className = `api-status-pill ${cls}`;
+      pill.textContent =
+        wsState.status === 'open'
+          ? 'Connected'
+          : wsState.status === 'connecting'
+            ? 'Connecting…'
+            : 'Disconnected';
+    }
+    const connBtn = wb.querySelector('#btnApiConnect');
+    if (connBtn) {
+      const active = wsState.status === 'open' || wsState.status === 'connecting';
+      connBtn.className = `btn-sm ${active ? 'danger' : 'primary'}`;
+      connBtn.textContent = active ? 'Disconnect' : 'Connect';
+    }
+    const sendBtn = wb.querySelector('#btnApiWsSend');
+    if (sendBtn) sendBtn.disabled = wsState.status !== 'open';
+    const countEl = wb.querySelector('#apiWsCount');
+    if (countEl) countEl.textContent = `${wsState.events.length} msg`;
+
+    const logEl = wb.querySelector('#apiWsLogBody');
+    if (logEl) {
+      const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 48;
+      logEl.innerHTML = renderWsEventsHtml(wsState);
+      bindWsLogInteractions(logEl, tab);
+      if (scrollBottom && nearBottom) {
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+    }
+  }
+
+  function startWsPollFallback(tab) {
+    const wsState = tab.api.ws;
+    if (wsState.pollTimer || !wsState.sessionId) return;
+    wsState.pollTimer = setInterval(async () => {
+      if (!wsState.sessionId) {
+        stopWsTransport(wsState);
+        return;
+      }
+      try {
+        const res = await callTool('sidekick_api', {
+          action: 'ws_poll',
+          sessionId: wsState.sessionId,
+          since: wsState.cursor,
+        });
+        const prevStatus = wsState.status;
+        wsState.status = res.status || 'closed';
+        const added = appendWsEvents(wsState, res.events);
+        if (added || prevStatus !== wsState.status) patchWsUi(tab);
+        if (wsState.status === 'closed') {
+          stopWsTransport(wsState);
+          wsState.sessionId = null;
+        }
+      } catch {
+        stopWsTransport(wsState);
+      }
+    }, 1200);
+  }
+
+  async function disconnectWs(tab, { silent = false } = {}) {
+    const wsState = tab?.api?.ws;
+    if (!wsState) return;
+    const sid = wsState.sessionId;
+    stopWsTransport(wsState);
+    wsState.sessionId = null;
+    wsState.status = 'closed';
+    if (sid) {
+      try {
+        await callTool('sidekick_api', { action: 'ws_disconnect', sessionId: sid });
+      } catch {
+        // Ignore disconnect error on already closed session
+      }
+      if (!silent) {
+        wsState.events.push({
+          seq: ++wsState.cursor,
+          _uid: wsEventUid++,
+          ts: Date.now(),
+          dir: 'sys',
+          kind: 'close',
+          data: 'Disconnected',
+        });
+        patchWsUi(tab);
+      }
+    }
+  }
+
+  async function connectWs(tab) {
+    const a = tab.api;
+    const wsState = a.ws;
+    if (wsState.status === 'open' || wsState.status === 'connecting') {
+      await disconnectWs(tab);
+      return;
+    }
+    if (!a.request.url.trim()) {
+      wsState.error = 'Enter a WebSocket URL first (e.g. wss://echo.websocket.org).';
+      rerenderViewer();
+      return;
+    }
+    stopWsTransport(wsState);
+    wsState.error = null;
+    wsState.status = 'connecting';
+    wsState.disposed = false;
+    wsState.cursor = 0;
+    patchWsUi(tab);
+
+    try {
+      const res = await callTool('sidekick_api', {
+        action: 'ws_connect',
+        workspace: getWorkspace() || undefined,
+        envId: apiState.activeEnvId || undefined,
+        request: a.request,
+      });
+      if (wsState.disposed || a.request.method !== 'WS') {
+        callTool('sidekick_api', { action: 'ws_disconnect', sessionId: res.sessionId }).catch(() => {});
+        return;
+      }
+      wsState.sessionId = res.sessionId;
+      wsState.status = res.status || 'connecting';
+      appendWsEvents(wsState, res.events);
+
+      apiState.history.unshift({
+        name: a.request.name,
+        method: 'WS',
+        url: a.request.url,
+        status: 'WS',
+        durationMs: 0,
+        request: cloneRequest(a.request),
+      });
+      if (apiState.history.length > 15) apiState.history.length = 15;
+      rerenderSidebar();
+      patchWsUi(tab);
+
+      if (res.wsUrl && typeof WebSocket !== 'undefined') {
+        const bridge = new WebSocket(res.wsUrl);
+        wsState.bridge = bridge;
+        bridge.onmessage = (e) => {
+          try {
+            const msg = JSON.parse(String(e.data || '{}'));
+            if (msg.status) wsState.status = msg.status;
+            if (msg.type === 'snapshot') appendWsEvents(wsState, msg.events);
+            else if (msg.type === 'event' && msg.event) appendWsEvents(wsState, [msg.event]);
+            if (wsState.status === 'closed') {
+              wsState.sessionId = null;
+              stopWsTransport(wsState);
+            }
+            patchWsUi(tab);
+          } catch {
+            // Ignore malformed frame
+          }
+        };
+        bridge.onerror = () => {
+          if (wsState.sessionId && wsState.status !== 'closed') {
+            stopWsTransport(wsState);
+            startWsPollFallback(tab);
+          }
+        };
+        bridge.onclose = () => {
+          if (wsState.bridge === bridge) wsState.bridge = null;
+          if (wsState.sessionId && wsState.status !== 'closed') {
+            startWsPollFallback(tab);
+          }
+        };
+      } else {
+        startWsPollFallback(tab);
+      }
+    } catch (err) {
+      wsState.status = 'closed';
+      wsState.sessionId = null;
+      wsState.error = err.message;
+      patchWsUi(tab);
+    }
+  }
+
+  async function sendWsMessage(tab) {
+    const a = tab.api;
+    const wsState = a.ws;
+    if (!wsState.sessionId || wsState.status !== 'open') {
+      showToast('Connect to a WebSocket server first');
+      return;
+    }
+    try {
+      const res = await callTool('sidekick_api', {
+        action: 'ws_send',
+        sessionId: wsState.sessionId,
+        payload: a.request.body.raw || '',
+      });
+      if (res?.event) {
+        appendWsEvents(wsState, [res.event]);
+        patchWsUi(tab);
+      }
+    } catch (err) {
+      wsState.error = err.message;
+      patchWsUi(tab);
+    }
+  }
+
+  function disposeApiTab(tab) {
+    if (tab?.api?.ws) tab.api.ws.disposed = true;
+    if (tab?.api?.ws?.sessionId || tab?.api?.ws?.bridge || tab?.api?.ws?.pollTimer) {
+      disconnectWs(tab, { silent: true });
+    }
+  }
+
+  async function sendRequest(tab) {
+    const a = tab.api;
+    if (a.sending) return;
+    if (!a.request.url.trim()) {
+      a.error = 'Enter a request URL first (e.g. https://httpbin.org/get).';
+      rerenderViewer();
+      return;
+    }
+    a.sending = true;
+    a.error = null;
+    rerenderViewer();
+    try {
+      const res = await callTool('sidekick_api', {
+        action: 'send',
+        workspace: getWorkspace() || undefined,
+        envId: apiState.activeEnvId || undefined,
+        request: a.request,
+      });
+      a.response = res;
+      apiState.history.unshift({
+        name: a.request.name,
+        method: a.request.method,
+        url: a.request.url,
+        status: res.status,
+        durationMs: res.durationMs,
+        request: cloneRequest(a.request),
+      });
+      if (apiState.history.length > 15) apiState.history.length = 15;
+    } catch (err) {
+      a.error = err.message;
+      a.response = null;
+    } finally {
+      a.sending = false;
+      rerenderViewer();
+      rerenderSidebar();
+    }
+  }
+
+  async function saveTabRequest(tab, { name, folder } = {}) {
+    const a = tab.api;
+    if (name) a.request.name = name;
+    try {
+      const res = await callTool('sidekick_api', {
+        action: 'save',
+        workspace: getWorkspace(),
+        request: a.request,
+        folder: folder || '',
+        targetRelPath: a.request.relPath || undefined,
+      });
+      a.request.relPath = res.relPath;
+      a.dirty = false;
+      a.savePromptOpen = false;
+      a.saveError = null;
+      tab.name = a.request.name;
+      tab.relPath = res.relPath;
+      apiState.requests = res.requests || apiState.requests;
+      showToast(`Saved ${res.relPath}`);
+      rerenderSidebar();
+      rerenderViewer();
+    } catch (err) {
+      a.saveError = err.message;
+      rerenderViewer();
+    }
+  }
+
+  function renderApiTabBody(tab, body) {
+    const a = tab.api;
+    if (!a) {
+      body.classList.add('api-mode');
+      body.innerHTML = `<div class="sidebar-empty">${tab.error ? esc(tab.error) : `Loading ${esc(tab.name)}…`}</div>`;
+      return;
+    }
+    const req = a.request;
+    const isWs = req.method === 'WS';
+    const wsState = a.ws;
+    body.classList.add('api-mode');
+
+    const activeParams = req.params.filter((p) => p.enabled && p.key.trim()).length;
+    const activeHeaders = req.headers.filter((h) => h.enabled && h.key.trim()).length;
+    const hasAuth = req.auth.type !== 'none';
+    const hasBody = req.body.mode !== 'none';
+
+    const saveStripHtml = a.savePromptOpen
+      ? `
+      <form id="apiSaveForm" class="sftp-inline-bar" novalidate>
+        <div class="input-wrap" style="max-width:190px">
+          <input id="apiSaveName" type="text" placeholder="Request name" value="${esc(req.name)}" autocomplete="off" aria-label="Request name" />
+        </div>
+        <div class="input-wrap" style="max-width:160px">
+          <input id="apiSaveFolder" type="text" placeholder="Folder (optional)" value="${esc(a.saveFolder)}" autocomplete="off" aria-label="Folder inside .sidekick/api" />
+        </div>
+        <button type="submit" class="btn-sm primary">Save .bru</button>
+        <button type="button" class="btn-sm secondary" id="apiSaveCancel">Cancel</button>
+        ${a.saveError ? `<span class="hosts-error">${esc(a.saveError)}</span>` : ''}
+      </form>`
+      : '';
+
+    let reqTabBodyHtml = '';
+    if (isWs && a.reqSubTab === 'message') {
+      const msgMode = req.body.mode === 'text' ? 'text' : 'json';
+      reqTabBodyHtml = `
+        <div class="api-body-panel">
+          <div class="api-body-toolbar">
+            <label for="apiBodyMode" class="status-muted" style="font-size:12px">Format</label>
+            <select id="apiBodyMode" class="hosts-select" style="width:120px;height:24px;padding:0 6px">
+              <option value="json" ${msgMode === 'json' ? 'selected' : ''}>JSON</option>
+              <option value="text" ${msgMode === 'text' ? 'selected' : ''}>Raw Text</option>
+            </select>
+            ${
+              msgMode === 'json'
+                ? '<button type="button" id="btnApiFormatJson" class="btn-sm secondary">Format JSON</button>'
+                : ''
+            }
+            <button type="button" id="btnApiWsSend" class="btn-sm primary" style="margin-left:auto" ${wsState.status !== 'open' ? 'disabled' : ''} title="Send message (⌘Enter)">Send</button>
+          </div>
+          <textarea id="apiBodyRaw" class="api-body-textarea" placeholder="${msgMode === 'json' ? '{\n  "type": "ping"\n}' : 'Message payload...'}" spellcheck="false" aria-label="WebSocket Message">${esc(req.body.raw)}</textarea>
+        </div>
+      `;
+    } else if (a.reqSubTab === 'params') {
+      reqTabBodyHtml = renderKvTableHtml('params', req.params);
+    } else if (a.reqSubTab === 'headers') {
+      reqTabBodyHtml = renderKvTableHtml('headers', req.headers);
+    } else if (a.reqSubTab === 'auth') {
+      reqTabBodyHtml = `
+        <div class="api-auth-panel">
+          <div class="hosts-field" style="max-width:220px">
+            <label for="apiAuthType">Authorization Type</label>
+            <select id="apiAuthType" class="hosts-select">
+              <option value="none" ${req.auth.type === 'none' ? 'selected' : ''}>No Auth</option>
+              <option value="bearer" ${req.auth.type === 'bearer' ? 'selected' : ''}>Bearer Token</option>
+              <option value="basic" ${req.auth.type === 'basic' ? 'selected' : ''}>Basic Auth</option>
+            </select>
+          </div>
+          ${
+            req.auth.type === 'bearer'
+              ? `
+          <div class="hosts-field">
+            <label for="apiAuthToken">Token (use {{VAR}} from .env to keep secrets out of Git)</label>
+            <div class="input-wrap"><input id="apiAuthToken" class="sk-sensitive" type="text" placeholder="{{API_TOKEN}}" value="${esc(req.auth.token)}" autocomplete="off" spellcheck="false" /></div>
+          </div>`
+              : req.auth.type === 'basic'
+                ? `
+          <div class="hosts-field-row" style="grid-template-columns:1fr 1fr">
+            <div class="hosts-field">
+              <label for="apiAuthUser">Username</label>
+              <div class="input-wrap"><input id="apiAuthUser" type="text" placeholder="{{API_USER}}" value="${esc(req.auth.username)}" autocomplete="off" spellcheck="false" /></div>
+            </div>
+            <div class="hosts-field">
+              <label for="apiAuthPass">Password</label>
+              <div class="input-wrap"><input id="apiAuthPass" type="password" placeholder="{{API_PASS}}" value="${esc(req.auth.password)}" autocomplete="new-password" /></div>
+            </div>
+          </div>`
+                : '<div class="status-muted" style="font-size:12px">This request does not send an Authorization header unless added manually under Headers.</div>'
+          }
+        </div>
+      `;
+    } else if (a.reqSubTab === 'body') {
+      reqTabBodyHtml = `
+        <div class="api-body-panel">
+          <div class="api-body-toolbar">
+            <label for="apiBodyMode" class="status-muted" style="font-size:12px">Mode</label>
+            <select id="apiBodyMode" class="hosts-select" style="width:165px;height:24px;padding:0 6px">
+              <option value="none" ${req.body.mode === 'none' ? 'selected' : ''}>None</option>
+              <option value="json" ${req.body.mode === 'json' ? 'selected' : ''}>JSON</option>
+              <option value="form" ${req.body.mode === 'form' ? 'selected' : ''}>Form URL-Encoded</option>
+              <option value="text" ${req.body.mode === 'text' ? 'selected' : ''}>Raw Text</option>
+            </select>
+            ${
+              req.body.mode === 'json'
+                ? '<button type="button" id="btnApiFormatJson" class="btn-sm secondary">Format JSON</button>'
+                : ''
+            }
+          </div>
+          ${
+            req.body.mode === 'none'
+              ? '<div class="status-muted" style="font-size:12px">This request has no body.</div>'
+              : req.body.mode === 'form'
+                ? renderKvTableHtml('form', req.body.form)
+                : `<textarea id="apiBodyRaw" class="api-body-textarea" placeholder="${req.body.mode === 'json' ? '{\n  "key": "value"\n}' : 'Request body text...'}" spellcheck="false" aria-label="Request Body">${esc(req.body.raw)}</textarea>`
+          }
+        </div>
+      `;
+    }
+
+    // Response / Live Stream Pane HTML
+    let responseHtml = '';
+    if (isWs) {
+      const stCls = wsState.status === 'open' ? 'ok' : wsState.status === 'connecting' ? 'warn' : '';
+      const stLabel =
+        wsState.status === 'open'
+          ? 'Connected'
+          : wsState.status === 'connecting'
+            ? 'Connecting…'
+            : 'Disconnected';
+      responseHtml = `
+        <div class="api-res-head">
+          <div class="api-subtabs" role="tablist">
+            <button type="button" class="api-subtab ${wsState.filterDir === 'all' ? 'active' : ''}" data-ws-dir="all" role="tab" aria-selected="${wsState.filterDir === 'all'}">All</button>
+            <button type="button" class="api-subtab ${wsState.filterDir === 'in' ? 'active' : ''}" data-ws-dir="in" role="tab" aria-selected="${wsState.filterDir === 'in'}">Received</button>
+            <button type="button" class="api-subtab ${wsState.filterDir === 'out' ? 'active' : ''}" data-ws-dir="out" role="tab" aria-selected="${wsState.filterDir === 'out'}">Sent</button>
+          </div>
+          <div class="api-res-meta">
+            <span id="apiWsStatusPill" class="api-status-pill ${stCls}">${stLabel}</span>
+            <span id="apiWsCount">${wsState.events.length} msg</span>
+            <div class="input-wrap ws-filter-wrap">
+              <input id="apiWsFilter" type="text" placeholder="Filter…" value="${esc(wsState.filterText)}" autocomplete="off" spellcheck="false" aria-label="Filter WebSocket messages" />
+            </div>
+            <button type="button" id="btnApiWsClear" class="action-chip">Clear</button>
+          </div>
+        </div>
+        <div id="apiWsLogBody" class="api-res-body scroller">${renderWsEventsHtml(wsState)}</div>
+      `;
+    } else if (a.sending) {
+      responseHtml = `<div class="sidebar-empty">Sending ${esc(req.method)} ${esc(req.url)}…</div>`;
+    } else if (a.error) {
+      responseHtml = `<div class="sidebar-empty" style="color:var(--sk-git-deleted)">${esc(a.error)}</div>`;
+    } else if (!a.response) {
+      responseHtml =
+        '<div class="sidebar-empty">Click Send or press ⌘Enter to execute this request via Node fetch (no CORS limit).</div>';
+    } else {
+      const r = a.response;
+      const stCls = r.status >= 200 && r.status < 300 ? 'ok' : r.status >= 400 ? 'err' : 'warn';
+      let resContent = '';
+      if (a.resSubTab === 'headers') {
+        resContent = `
+          <div class="api-res-headers">
+            ${r.headers
+              .map(
+                (h) =>
+                  `<div class="api-res-hrow"><span class="api-res-hkey">${esc(h.key)}</span><span class="api-res-hval">${esc(h.value)}</span></div>`,
+              )
+              .join('')}
+          </div>`;
+      } else if (r.isBinary) {
+        resContent = `<div class="sidebar-empty">Binary response (${esc(r.contentType || 'application/octet-stream')}, ${esc(formatBytes(r.sizeBytes))}).</div>`;
+      } else {
+        const display = formatResponseBody(r, a.resPretty);
+        const lines = display.split(/\r?\n/);
+        resContent = `
+          ${r.truncated ? `<div class="notice-banner">Response truncated to 256 KB preview (total ${esc(formatBytes(r.sizeBytes))}).</div>` : ''}
+          <pre class="api-res-code">${
+            r.isJson
+              ? lines.map((l) => highlightLine(l, 'json')).join('\n')
+              : esc(display || '(empty response body)')
+          }</pre>`;
+      }
+
+      responseHtml = `
+        <div class="api-res-head">
+          <div class="api-subtabs" role="tablist">
+            <button type="button" class="api-subtab ${a.resSubTab === 'body' ? 'active' : ''}" data-res-tab="body" role="tab" aria-selected="${a.resSubTab === 'body'}">Body</button>
+            <button type="button" class="api-subtab ${a.resSubTab === 'headers' ? 'active' : ''}" data-res-tab="headers" role="tab" aria-selected="${a.resSubTab === 'headers'}">Headers (${r.headers.length})</button>
+          </div>
+          <div class="api-res-meta">
+            <span class="api-status-pill ${stCls}">${r.status} ${esc(r.statusText)}</span>
+            <span>${r.durationMs} ms</span>
+            <span>${esc(formatBytes(r.sizeBytes))}</span>
+            ${
+              r.isJson && a.resSubTab === 'body'
+                ? `<button type="button" id="btnApiPrettyToggle" class="action-chip">${a.resPretty ? 'Raw' : 'Pretty'}</button>`
+                : ''
+            }
+            ${
+              !r.isBinary && a.resSubTab === 'body'
+                ? '<button type="button" id="btnApiCopyRes" class="action-chip">Copy</button>'
+                : ''
+            }
+          </div>
+        </div>
+        <div class="api-res-body scroller">${resContent}</div>
+      `;
+    }
+
+    const wsActive = wsState.status === 'open' || wsState.status === 'connecting';
+    body.innerHTML = `
+      <div class="api-workbench" ${isWs ? `data-ws-tab-key="${esc(tab.key)}"` : ''}>
+        <div class="api-url-bar">
+          <div class="api-method-wrap">
+            <select id="apiMethodSel" class="hosts-select api-method-sel ${methodClass(req.method)}" aria-label="Request Protocol or Method">
+              ${METHODS.map((m) => `<option value="${m}" ${m === req.method ? 'selected' : ''}>${m}</option>`).join('')}
+            </select>
+            <svg class="api-method-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.5 6.25L8 9.75L11.5 6.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div class="input-wrap api-url-input-wrap">
+            <input id="apiUrlInput" type="text" placeholder="${isWs ? 'wss://echo.websocket.org  (or ws://localhost:8080/ws)' : 'https://api.example.com/v1/users  (or paste cURL)'}" value="${esc(req.url)}" autocomplete="off" spellcheck="false" aria-label="${isWs ? 'WebSocket URL' : 'Request URL or paste cURL'}" />
+          </div>
+          ${
+            isWs
+              ? `<button type="button" id="btnApiConnect" class="btn-sm ${wsActive ? 'danger' : 'primary'}">${wsActive ? 'Disconnect' : 'Connect'}</button>`
+              : `<button type="button" id="btnApiSend" class="btn-sm primary" ${a.sending ? 'disabled' : ''}>${a.sending ? 'Sending…' : 'Send'}</button>`
+          }
+          <button type="button" id="btnApiSave" class="btn-sm secondary" title="Save to .sidekick/api/ (.bru)">${a.dirty ? 'Save*' : 'Save'}</button>
+          ${isWs ? '' : '<button type="button" id="btnApiCopyCurl" class="btn-sm secondary" title="Copy request as cURL">cURL</button>'}
+        </div>
+        ${saveStripHtml}
+
+        <div class="api-req-section">
+          <div class="api-subtabs" role="tablist">
+            ${
+              isWs
+                ? `<button type="button" class="api-subtab ${a.reqSubTab === 'message' ? 'active' : ''}" data-req-tab="message" role="tab" aria-selected="${a.reqSubTab === 'message'}">Message</button>`
+                : ''
+            }
+            <button type="button" class="api-subtab ${a.reqSubTab === 'params' ? 'active' : ''}" data-req-tab="params" role="tab" aria-selected="${a.reqSubTab === 'params'}">Params${activeParams ? ` (${activeParams})` : ''}</button>
+            <button type="button" class="api-subtab ${a.reqSubTab === 'auth' ? 'active' : ''}" data-req-tab="auth" role="tab" aria-selected="${a.reqSubTab === 'auth'}">Auth${hasAuth ? ' ·' : ''}</button>
+            <button type="button" class="api-subtab ${a.reqSubTab === 'headers' ? 'active' : ''}" data-req-tab="headers" role="tab" aria-selected="${a.reqSubTab === 'headers'}">Headers${activeHeaders ? ` (${activeHeaders})` : ''}</button>
+            ${
+              isWs
+                ? ''
+                : `<button type="button" class="api-subtab ${a.reqSubTab === 'body' ? 'active' : ''}" data-req-tab="body" role="tab" aria-selected="${a.reqSubTab === 'body'}">Body${hasBody ? ' ·' : ''}</button>`
+            }
+          </div>
+          <div class="api-req-pane scroller">${reqTabBodyHtml}</div>
+        </div>
+
+        <div class="api-res-section">${responseHtml}</div>
+      </div>
+    `;
+
+    // Wire Method & URL (with auto Paste cURL detection!)
+    const methodSel = document.getElementById('apiMethodSel');
+    if (methodSel) {
+      methodSel.onchange = () => {
+        const prev = req.method;
+        req.method = methodSel.value;
+        a.dirty = true;
+        if (prev === 'WS' && req.method !== 'WS') {
+          disposeApiTab(tab);
+          if (a.reqSubTab === 'message') a.reqSubTab = 'params';
+        } else if (prev !== 'WS' && req.method === 'WS') {
+          a.reqSubTab = 'message';
+          if (req.body.mode !== 'json' && req.body.mode !== 'text') req.body.mode = 'json';
+        }
+        rerenderViewer();
+      };
+    }
+
+    const urlInput = document.getElementById('apiUrlInput');
+    if (urlInput) {
+      urlInput.oninput = () => {
+        req.url = urlInput.value;
+        a.dirty = true;
+      };
+      urlInput.onpaste = async (e) => {
+        const pasted = e.clipboardData?.getData('text') || '';
+        if (/^\s*curl\s+/i.test(pasted)) {
+          e.preventDefault();
+          try {
+            const res = await callTool('sidekick_api', { action: 'parse_curl', rawText: pasted });
+            if (res?.request) {
+              if (req.method === 'WS') disposeApiTab(tab);
+              const prevRel = req.relPath;
+              Object.assign(a.request, cloneRequest(res.request), { relPath: prevRel });
+              if (a.reqSubTab === 'message') a.reqSubTab = 'params';
+              a.dirty = true;
+              tab.name = a.request.name;
+              showToast('Parsed pasted cURL command');
+              rerenderViewer();
+            }
+          } catch (err) {
+            showToast(`cURL parse failed: ${err.message}`);
+          }
+        }
+      };
+      urlInput.onkeydown = (e) => {
+        if ((e.metaKey || e.ctrlKey || !e.shiftKey) && e.key === 'Enter') {
+          e.preventDefault();
+          if (isWs) connectWs(tab);
+          else sendRequest(tab);
+        }
+      };
+    }
+
+    const btnSend = document.getElementById('btnApiSend');
+    if (btnSend) btnSend.onclick = () => sendRequest(tab);
+    const btnConnect = document.getElementById('btnApiConnect');
+    if (btnConnect) btnConnect.onclick = () => connectWs(tab);
+    const btnWsSend = document.getElementById('btnApiWsSend');
+    if (btnWsSend) btnWsSend.onclick = () => sendWsMessage(tab);
+    document.getElementById('btnApiSave').onclick = () => {
+      if (req.relPath) {
+        saveTabRequest(tab);
+      } else {
+        a.savePromptOpen = !a.savePromptOpen;
+        a.saveError = null;
+        rerenderViewer();
+        requestAnimationFrame(() => document.getElementById('apiSaveName')?.focus());
+      }
+    };
+    const btnCopyCurl = document.getElementById('btnApiCopyCurl');
+    if (btnCopyCurl) {
+      btnCopyCurl.onclick = async () => {
+        try {
+          const res = await callTool('sidekick_api', { action: 'to_curl', request: req });
+          if (res?.curl) {
+            await navigator.clipboard.writeText(res.curl).catch(() => {});
+            showToast('Copied cURL command');
+          }
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      };
+    }
+
+    if (isWs) {
+      bindWsLogInteractions(document.getElementById('apiWsLogBody'), tab);
+      body.querySelectorAll('[data-ws-dir]').forEach((btn) => {
+        btn.onclick = () => {
+          wsState.filterDir = btn.dataset.wsDir;
+          body.querySelectorAll('[data-ws-dir]').forEach((b) => {
+            const act = b.dataset.wsDir === wsState.filterDir;
+            b.classList.toggle('active', act);
+            b.setAttribute('aria-selected', String(act));
+          });
+          patchWsUi(tab, { scrollBottom: false });
+        };
+      });
+      const wsFilter = document.getElementById('apiWsFilter');
+      if (wsFilter) {
+        wsFilter.oninput = () => {
+          wsState.filterText = wsFilter.value;
+          patchWsUi(tab, { scrollBottom: false });
+        };
+      }
+      const wsClear = document.getElementById('btnApiWsClear');
+      if (wsClear) {
+        wsClear.onclick = () => {
+          wsState.events = [];
+          wsState.expandedSeq = null;
+          wsState.error = null;
+          patchWsUi(tab, { scrollBottom: false });
+        };
+      }
+    }
+
+    const saveForm = document.getElementById('apiSaveForm');
+    if (saveForm) {
+      document.getElementById('apiSaveCancel').onclick = () => {
+        a.savePromptOpen = false;
+        rerenderViewer();
+      };
+      saveForm.onsubmit = (e) => {
+        e.preventDefault();
+        const name = document.getElementById('apiSaveName')?.value.trim() || req.name;
+        const folder = document.getElementById('apiSaveFolder')?.value.trim() || '';
+        a.saveFolder = folder;
+        saveTabRequest(tab, { name, folder });
+      };
+    }
+
+    // Wire Request & Response sub-tabs
+    body.querySelectorAll('[data-req-tab]').forEach((btn) => {
+      btn.onclick = () => {
+        a.reqSubTab = btn.dataset.reqTab;
+        rerenderViewer();
+      };
+    });
+    body.querySelectorAll('[data-res-tab]').forEach((btn) => {
+      btn.onclick = () => {
+        a.resSubTab = btn.dataset.resTab;
+        rerenderViewer();
+      };
+    });
+
+    // Wire Auth controls
+    const authTypeSel = document.getElementById('apiAuthType');
+    if (authTypeSel) {
+      authTypeSel.onchange = () => {
+        req.auth.type = authTypeSel.value;
+        a.dirty = true;
+        rerenderViewer();
+      };
+    }
+    const authTok = document.getElementById('apiAuthToken');
+    if (authTok) {
+      authTok.oninput = () => {
+        req.auth.token = authTok.value;
+        a.dirty = true;
+      };
+    }
+    const authUser = document.getElementById('apiAuthUser');
+    if (authUser) {
+      authUser.oninput = () => {
+        req.auth.username = authUser.value;
+        a.dirty = true;
+      };
+    }
+    const authPass = document.getElementById('apiAuthPass');
+    if (authPass) {
+      authPass.oninput = () => {
+        req.auth.password = authPass.value;
+        a.dirty = true;
+      };
+    }
+
+    // Wire Body controls
+    const bodyModeSel = document.getElementById('apiBodyMode');
+    if (bodyModeSel) {
+      bodyModeSel.onchange = () => {
+        req.body.mode = bodyModeSel.value;
+        a.dirty = true;
+        rerenderViewer();
+      };
+    }
+    const bodyRaw = document.getElementById('apiBodyRaw');
+    if (bodyRaw) {
+      bodyRaw.oninput = () => {
+        req.body.raw = bodyRaw.value;
+        a.dirty = true;
+      };
+      bodyRaw.onkeydown = (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          if (isWs) sendWsMessage(tab);
+          else sendRequest(tab);
+        }
+      };
+    }
+    const fmtBtn = document.getElementById('btnApiFormatJson');
+    if (fmtBtn) {
+      fmtBtn.onclick = () => {
+        try {
+          req.body.raw = JSON.stringify(JSON.parse(req.body.raw), null, 2);
+          a.dirty = true;
+          rerenderViewer();
+        } catch (err) {
+          showToast(`Invalid JSON: ${err.message}`);
+        }
+      };
+    }
+
+    // Wire KV tables (Params / Headers / Form)
+    const getListForKind = (kind) =>
+      kind === 'params' ? req.params : kind === 'headers' ? req.headers : req.body.form;
+
+    body.querySelectorAll('[data-kv-add]').forEach((btn) => {
+      btn.onclick = () => {
+        getListForKind(btn.dataset.kvAdd).push({ key: '', value: '', enabled: true });
+        a.dirty = true;
+        rerenderViewer();
+      };
+    });
+    body.querySelectorAll('.api-kv-row').forEach((row) => {
+      const kind = row.dataset.kvKind;
+      const idx = Number(row.dataset.kvIdx);
+      const list = getListForKind(kind);
+      const chk = row.querySelector('[data-kv-enabled]');
+      const kInp = row.querySelector('[data-kv-key]');
+      const vInp = row.querySelector('[data-kv-val]');
+      const del = row.querySelector('[data-kv-del]');
+      if (chk) {
+        chk.onchange = () => {
+          list[idx].enabled = chk.checked;
+          a.dirty = true;
+        };
+      }
+      if (kInp) {
+        kInp.oninput = () => {
+          list[idx].key = kInp.value;
+          if (kind === 'headers' && vInp) {
+            vInp.classList.toggle('sk-sensitive', isSensitiveHeaderKey(kInp.value));
+          }
+          a.dirty = true;
+        };
+      }
+      if (vInp) {
+        vInp.oninput = () => {
+          list[idx].value = vInp.value;
+          a.dirty = true;
+        };
+      }
+      if (del) {
+        del.onclick = () => {
+          list.splice(idx, 1);
+          a.dirty = true;
+          rerenderViewer();
+        };
+      }
+    });
+
+    // Wire Response actions
+    const prettyBtn = document.getElementById('btnApiPrettyToggle');
+    if (prettyBtn) {
+      prettyBtn.onclick = () => {
+        a.resPretty = !a.resPretty;
+        rerenderViewer();
+      };
+    }
+    const copyResBtn = document.getElementById('btnApiCopyRes');
+    if (copyResBtn && a.response) {
+      copyResBtn.onclick = async () => {
+        const txt = formatResponseBody(a.response, a.resPretty);
+        await navigator.clipboard.writeText(txt).catch(() => {});
+        showToast('Copied response body');
+      };
+    }
+  }
+
+  async function hydrateApiTab(tab) {
+    if (!tab?.relPath) throw new Error('API request path missing');
+    const ws = tab.workspace || getWorkspace();
+    if (!ws) throw new Error('Workspace unavailable');
+    if (apiState.workspace !== ws || !apiState.loaded) {
+      await loadCollections({ force: true });
+    }
+    const match = apiState.requests.find((r) => r.relPath === tab.relPath);
+    if (!match?.request) {
+      throw new Error(`Saved request not found: ${tab.relPath}`);
+    }
+    tab.api = createTabApiState(match.request);
+    tab.name = match.request.name || tab.name;
+    tab.stale = false;
+  }
+
+  return {
+    loadCollections,
+    hydrateApiTab,
+    openNewRequestTab,
+    openNewWsTab,
+    disposeApiTab,
+    getSidebarHeaderActionsHtml,
+    bindSidebarHeaderActions,
+    renderApiSidebarBody,
+    renderApiTabBody,
+    hasInlinePanel: () => apiState.importOpen,
+    closeInlinePanel: () => {
+      apiState.importOpen = false;
+      apiState.importError = null;
+      rerenderSidebar();
+    },
+    onWorkspaceChanged: () => {
+      apiState.loaded = false;
+      apiState.requests = [];
+      apiState.environments = [];
+      apiState.activeEnvId = '';
+    },
+  };
+}

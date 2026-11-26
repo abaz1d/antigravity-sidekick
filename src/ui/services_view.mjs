@@ -1,0 +1,507 @@
+import { esc } from '../highlight.mjs';
+import { ci } from './codicons.mjs';
+
+const SVC_ICONS = {
+  play: ci('play'),
+  stop: ci('debug-stop'),
+  restart: ci('debug-restart'),
+  logs: ci('output'),
+  external: ci('link-external'),
+  kill: ci('trash'),
+};
+
+export function createServicesController({
+  callTool,
+  ICONS,
+  getWorkspaces,
+  runCommandInTerminal,
+  openExternalUrl,
+  showToast,
+  rerenderSidebar,
+  onBadgeChange,
+}) {
+  const svcState = {
+    loaded: false,
+    loading: false,
+    error: null,
+    taskGroups: [],
+    portsAvailable: true,
+    portsError: null,
+    ports: [],
+    portFilter: '',
+    confirmKillPid: null,
+    confirmDockerStopId: null,
+    dockerAvailable: true,
+    dockerError: null,
+    containers: [],
+    busyDockerIds: new Set(),
+    collapsed: new Set(), // 'tasks' | 'ports' | 'docker' (expanded by default)
+  };
+
+  function getWorkspaceList() {
+    const ws = getWorkspaces?.();
+    if (Array.isArray(ws)) return ws.filter(Boolean);
+    return ws ? [ws] : [];
+  }
+
+  function updateBadge() {
+    const runningContainers = svcState.containers.filter((c) => c.running).length;
+    onBadgeChange?.({
+      ports: svcState.ports.length,
+      runningContainers,
+    });
+  }
+
+  async function refresh({ silent = false } = {}) {
+    if (svcState.loading) return;
+    svcState.loading = true;
+    svcState.error = null;
+    if (!silent) rerenderSidebar();
+
+    try {
+      const res = await callTool('sidekick_services', {
+        action: 'snapshot',
+        workspaces: getWorkspaceList(),
+      });
+      svcState.taskGroups = Array.isArray(res.tasks?.groups) ? res.tasks.groups : [];
+      svcState.portsAvailable = res.ports?.available !== false;
+      svcState.portsError = res.ports?.error || null;
+      svcState.ports = Array.isArray(res.ports?.ports) ? res.ports.ports : [];
+      svcState.dockerAvailable = res.docker?.available !== false;
+      svcState.dockerError = res.docker?.error || null;
+      svcState.containers = Array.isArray(res.docker?.containers) ? res.docker.containers : [];
+      if (svcState.confirmKillPid !== null && !svcState.ports.some((p) => p.pid === svcState.confirmKillPid)) {
+        svcState.confirmKillPid = null;
+      }
+      if (
+        svcState.confirmDockerStopId !== null &&
+        !svcState.containers.some((c) => c.id === svcState.confirmDockerStopId)
+      ) {
+        svcState.confirmDockerStopId = null;
+      }
+      svcState.loaded = true;
+      updateBadge();
+    } catch (err) {
+      svcState.error = err.message || 'Failed to load services snapshot.';
+    } finally {
+      svcState.loading = false;
+      rerenderSidebar();
+    }
+  }
+
+  async function runTask(workspace, task) {
+    if (!task?.command) return;
+    await runCommandInTerminal({
+      cwd: workspace,
+      title: task.name,
+      command: task.command,
+    });
+    showToast(`Running "${task.command}" in terminal`);
+  }
+
+  async function killPort(pid, signal = 'SIGTERM') {
+    try {
+      await callTool('sidekick_services', {
+        action: 'kill_port',
+        pid: Number(pid),
+        signal,
+      });
+      svcState.confirmKillPid = null;
+      showToast(`Sent ${signal} to PID ${pid}`);
+      await refresh({ silent: true });
+    } catch (err) {
+      showToast(`Kill failed: ${err.message}`);
+    }
+  }
+
+  async function handleDockerAction(containerId, action) {
+    if (svcState.busyDockerIds.has(containerId)) return;
+    svcState.busyDockerIds.add(containerId);
+    rerenderSidebar();
+    try {
+      await callTool('sidekick_services', {
+        action: `docker_${action}`,
+        containerId,
+      });
+      showToast(`Docker ${action}: ${containerId.slice(0, 12)}`);
+      await refresh({ silent: true });
+    } catch (err) {
+      showToast(`Docker ${action} failed: ${err.message}`);
+    } finally {
+      svcState.busyDockerIds.delete(containerId);
+      rerenderSidebar();
+    }
+  }
+
+  async function openDockerLogs(container) {
+    const safeId = String(container?.id || '').replace(/[^a-zA-Z0-9_.-]/g, '');
+    if (!safeId) return;
+    await runCommandInTerminal({
+      title: `logs:${container.name || safeId.slice(0, 12)}`,
+      command: `docker logs -f --tail 100 ${safeId}`,
+    });
+  }
+
+  function renderSidebarHeader(actionsEl) {
+    actionsEl.innerHTML = `
+      <button type="button" class="icon-btn" id="btnSvcRefresh" title="Refresh Services, Ports & Tasks" aria-label="Refresh Services, Ports and Tasks">${ICONS.refresh}</button>
+    `;
+    const btn = actionsEl.querySelector('#btnSvcRefresh');
+    if (btn) btn.onclick = () => refresh({ silent: false });
+  }
+
+  function renderSectionHeader(id, title, countText) {
+    const isCollapsed = svcState.collapsed.has(id);
+    return `
+      <button type="button" class="section-header" data-svc-toggle="${esc(id)}" aria-expanded="${!isCollapsed}">
+        <span class="tree-chevron">${isCollapsed ? ICONS.chevronRight : ICONS.chevronDown}</span>
+        <span>${esc(title)}</span>
+        <span class="section-count">${esc(countText)}</span>
+      </button>
+    `;
+  }
+
+  function renderTasksSection() {
+    const allTasks = svcState.taskGroups.reduce((sum, g) => sum + (g.tasks?.length || 0), 0);
+    const collapsed = svcState.collapsed.has('tasks');
+    let body = '';
+    if (!collapsed) {
+      if (allTasks === 0) {
+        body = '<div class="svc-empty">No scripts found in <code>package.json</code>, <code>Makefile</code>, or <code>mise.toml</code>.</div>';
+      } else {
+        const multiRoot = svcState.taskGroups.length > 1;
+        body = svcState.taskGroups
+          .map((g) => {
+            if (!g.tasks?.length) return '';
+            const rootLabel = multiRoot
+              ? `<div class="svc-group-label">${esc(g.workspaceName)}</div>`
+              : '';
+            const rows = g.tasks
+              .map(
+                (t) => `
+                <div class="svc-row" title="${esc(t.command)}${t.detail ? `\n${esc(t.detail)}` : ''}">
+                  <div class="svc-row-main">
+                    <span class="svc-row-title">${esc(t.name)}</span>
+                    <span class="host-meta-tag">${esc(t.source)}</span>
+                  </div>
+                  <div class="svc-row-sub">${esc(t.detail || t.command)}</div>
+                  <div class="svc-row-actions">
+                    <button type="button" class="row-action-btn" data-svc-run-ws="${esc(g.workspace)}" data-svc-run-id="${esc(t.id)}" title="Run ${esc(t.command)}" aria-label="Run ${esc(t.name)}">${SVC_ICONS.play}</button>
+                  </div>
+                </div>
+              `,
+              )
+              .join('');
+            return `${rootLabel}${rows}`;
+          })
+          .join('');
+      }
+    }
+    return `<section class="svc-section">${renderSectionHeader('tasks', 'Tasks & Scripts', String(allTasks))}${body}</section>`;
+  }
+
+  function renderPortsRows() {
+    const q = svcState.portFilter.trim().toLowerCase();
+    const filtered = q
+      ? svcState.ports.filter(
+          (p) =>
+            String(p.port).includes(q) ||
+            String(p.command || '').toLowerCase().includes(q) ||
+            (p.pid > 0 && String(p.pid).includes(q)),
+        )
+      : svcState.ports;
+
+    if (filtered.length === 0) {
+      return `<div class="svc-empty">${svcState.ports.length === 0 ? 'No local TCP ports currently listening.' : 'No ports match this filter.'}</div>`;
+    }
+
+    return filtered
+      .map((p) => {
+        const canKill = !p.isSelf && Number.isInteger(p.pid) && p.pid > 1;
+        const confirming = canKill && svcState.confirmKillPid === p.pid;
+        const subText = p.pid > 0 ? `PID ${esc(String(p.pid))} · ${esc(p.address)}` : esc(p.address);
+        return `
+          <div class="svc-row">
+            <div class="svc-row-main">
+              <span class="svc-port-badge">:${esc(String(p.port))}</span>
+              <span class="svc-row-title">${esc(p.command)}</span>
+              ${p.isSelf ? '<span class="host-meta-tag">self</span>' : ''}
+            </div>
+            <div class="svc-row-sub">${subText}</div>
+            <div class="svc-row-actions">
+              <button type="button" class="row-action-btn" data-svc-open-url="${esc(p.url)}" title="Open ${esc(p.url)}" aria-label="Open port ${esc(String(p.port))} in browser">${SVC_ICONS.external}</button>
+              ${
+                canKill
+                  ? `<button type="button" class="row-action-btn danger" data-svc-ask-kill="${esc(String(p.pid))}" title="Terminate PID ${esc(String(p.pid))}" aria-label="Kill PID ${esc(String(p.pid))}">${SVC_ICONS.kill}</button>`
+                  : ''
+              }
+            </div>
+          </div>
+          ${
+            confirming
+              ? `
+            <div class="svc-confirm" role="alert">
+              <span>Terminate process "${esc(p.command)}" (PID ${esc(String(p.pid))}) on port :${esc(String(p.port))}?</span>
+              <div class="svc-confirm-btns">
+                <button type="button" class="btn-sm danger" data-svc-kill-pid="${esc(String(p.pid))}" data-svc-kill-sig="SIGTERM">Terminate</button>
+                <button type="button" class="btn-sm secondary" data-svc-kill-pid="${esc(String(p.pid))}" data-svc-kill-sig="SIGKILL">Force Kill (SIGKILL)</button>
+                <button type="button" class="btn-sm secondary" data-svc-cancel-kill="1">Cancel</button>
+              </div>
+            </div>`
+              : ''
+          }
+        `;
+      })
+      .join('');
+  }
+
+  function renderPortsSection() {
+    const collapsed = svcState.collapsed.has('ports');
+    let body = '';
+    if (!collapsed) {
+      if (!svcState.portsAvailable) {
+        body = `
+          <div class="svc-empty" role="alert">
+            <div>${esc(svcState.portsError || 'Unable to read listening ports.')}</div>
+            <button type="button" class="btn-sm secondary" data-svc-retry="1">Retry</button>
+          </div>`;
+      } else {
+        const filterHtml = `
+          <div class="svc-filter-wrap">
+            <input type="text" id="svcPortFilter" class="svc-filter-input" value="${esc(svcState.portFilter)}" placeholder="Filter port, process, or PID..." aria-label="Filter listening ports" autocomplete="off" spellcheck="false" />
+          </div>
+        `;
+        body = `${filterHtml}<div id="svcPortsRows">${renderPortsRows()}</div>`;
+      }
+    }
+    return `<section class="svc-section">${renderSectionHeader('ports', 'Listening Ports', String(svcState.ports.length))}${body}</section>`;
+  }
+
+  function renderDockerSection() {
+    const collapsed = svcState.collapsed.has('docker');
+    const runningCount = svcState.containers.filter((c) => c.running).length;
+    const countLabel = svcState.dockerAvailable
+      ? `${runningCount}/${svcState.containers.length}`
+      : 'off';
+
+    let body = '';
+    if (!collapsed) {
+      if (!svcState.dockerAvailable) {
+        body = `
+          <div class="svc-empty">
+            <div>${esc(svcState.dockerError || 'Docker is unavailable.')}</div>
+            <button type="button" class="btn-sm secondary" data-svc-retry="1">Retry</button>
+          </div>`;
+      } else if (svcState.containers.length === 0) {
+        body = '<div class="svc-empty">No Docker containers found on this machine.</div>';
+      } else {
+        body = svcState.containers
+          .map((c) => {
+            const busy = svcState.busyDockerIds.has(c.id);
+            const confirmingStop = svcState.confirmDockerStopId === c.id;
+            return `
+              <div class="svc-row ${busy ? 'is-busy' : ''}">
+                <div class="svc-row-main">
+                  <span class="svc-state-dot ${c.running ? 'running' : 'stopped'}" aria-hidden="true"></span>
+                  <span class="svc-row-title">${esc(c.name || c.id.slice(0, 12))}</span>
+                </div>
+                <div class="svc-row-sub">${esc(c.image)} · ${esc(c.status)}${c.ports ? ` · ${esc(c.ports)}` : ''}</div>
+                <div class="svc-row-actions">
+                  ${
+                    c.running
+                      ? `
+                    <button type="button" class="row-action-btn" data-svc-docker-logs="${esc(c.id)}" title="Tail Container Logs in Terminal" aria-label="Logs for ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.logs}</button>
+                    <button type="button" class="row-action-btn" data-svc-docker-act="restart" data-svc-docker-id="${esc(c.id)}" title="Restart Container" aria-label="Restart ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.restart}</button>
+                    <button type="button" class="row-action-btn danger" data-svc-docker-ask-stop="${esc(c.id)}" title="Stop Container" aria-label="Stop ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.stop}</button>
+                  `
+                      : `
+                    <button type="button" class="row-action-btn" data-svc-docker-act="start" data-svc-docker-id="${esc(c.id)}" title="Start Container" aria-label="Start ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.play}</button>
+                    <button type="button" class="row-action-btn" data-svc-docker-logs="${esc(c.id)}" title="View Container Logs" aria-label="Logs for ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.logs}</button>
+                  `
+                  }
+                </div>
+              </div>
+              ${
+                confirmingStop
+                  ? `
+                <div class="svc-confirm" role="alert">
+                  <span>Stop container "${esc(c.name || c.id.slice(0, 12))}"?</span>
+                  <div class="svc-confirm-btns">
+                    <button type="button" class="btn-sm danger" data-svc-docker-do-stop="${esc(c.id)}">Stop Container</button>
+                    <button type="button" class="btn-sm secondary" data-svc-docker-cancel-stop="1">Cancel</button>
+                  </div>
+                </div>`
+                  : ''
+              }
+            `;
+          })
+          .join('');
+      }
+    }
+    return `<section class="svc-section">${renderSectionHeader('docker', 'Docker Containers', countLabel)}${body}</section>`;
+  }
+
+  function renderSidebarBody(container) {
+    if (!svcState.loaded && !svcState.loading) {
+      queueMicrotask(() => refresh({ silent: false }));
+    }
+
+    if (svcState.loading && !svcState.loaded) {
+      container.innerHTML = '<div class="sidebar-empty">Scanning workspace tasks, local ports, and Docker...</div>';
+      return;
+    }
+
+    if (svcState.error && !svcState.loaded) {
+      container.innerHTML = `
+        <div class="sidebar-empty" role="alert">
+          <div style="color:var(--sk-git-deleted);margin-bottom:8px">${esc(svcState.error)}</div>
+          <button type="button" class="btn-sm secondary" id="btnSvcRetryAll">Retry</button>
+        </div>`;
+      const retry = container.querySelector('#btnSvcRetryAll');
+      if (retry) retry.onclick = () => refresh({ silent: false });
+      return;
+    }
+
+    const prevScroller = container.querySelector('.svc-list');
+    const prevScrollTop = prevScroller ? prevScroller.scrollTop : 0;
+    const prevFilter = container.querySelector('#svcPortFilter');
+    const wasFilterFocused = Boolean(prevFilter && container.ownerDocument?.activeElement === prevFilter);
+    const selStart = wasFilterFocused ? prevFilter.selectionStart : null;
+    const selEnd = wasFilterFocused ? prevFilter.selectionEnd : null;
+
+    container.innerHTML = `
+      <div class="svc-list scroller">
+        ${renderTasksSection()}
+        ${renderPortsSection()}
+        ${renderDockerSection()}
+      </div>
+    `;
+
+    const nextScroller = container.querySelector('.svc-list');
+    if (nextScroller && prevScrollTop > 0) {
+      nextScroller.scrollTop = prevScrollTop;
+    }
+
+    const filterInput = container.querySelector('#svcPortFilter');
+    if (filterInput) {
+      if (wasFilterFocused) {
+        filterInput.focus();
+        if (typeof selStart === 'number' && typeof selEnd === 'number') {
+          try {
+            filterInput.setSelectionRange(selStart, selEnd);
+          } catch {}
+        }
+      }
+      filterInput.oninput = () => {
+        svcState.portFilter = filterInput.value;
+        const rowsEl = container.querySelector('#svcPortsRows');
+        if (rowsEl) {
+          rowsEl.innerHTML = renderPortsRows();
+        } else {
+          rerenderSidebar();
+        }
+      };
+    }
+
+    container.onclick = (e) => {
+      const toggleBtn = e.target.closest('[data-svc-toggle]');
+      if (toggleBtn) {
+        const id = toggleBtn.dataset.svcToggle;
+        if (svcState.collapsed.has(id)) svcState.collapsed.delete(id);
+        else svcState.collapsed.add(id);
+        rerenderSidebar();
+        return;
+      }
+
+      if (e.target.closest('[data-svc-retry]')) {
+        refresh({ silent: false });
+        return;
+      }
+
+      const runBtn = e.target.closest('[data-svc-run-id]');
+      if (runBtn) {
+        const ws = runBtn.dataset.svcRunWs;
+        const taskId = runBtn.dataset.svcRunId;
+        const grp = svcState.taskGroups.find((g) => g.workspace === ws);
+        const task = grp?.tasks?.find((t) => t.id === taskId);
+        if (task) runTask(ws, task);
+        return;
+      }
+
+      const openUrlBtn = e.target.closest('[data-svc-open-url]');
+      if (openUrlBtn) {
+        openExternalUrl?.(openUrlBtn.dataset.svcOpenUrl);
+        return;
+      }
+
+      const askKill = e.target.closest('[data-svc-ask-kill]');
+      if (askKill) {
+        const pid = Number(askKill.dataset.svcAskKill);
+        svcState.confirmKillPid = svcState.confirmKillPid === pid ? null : pid;
+        rerenderSidebar();
+        return;
+      }
+
+      if (e.target.closest('[data-svc-cancel-kill]')) {
+        svcState.confirmKillPid = null;
+        rerenderSidebar();
+        return;
+      }
+
+      const doKill = e.target.closest('[data-svc-kill-pid]');
+      if (doKill) {
+        killPort(Number(doKill.dataset.svcKillPid), doKill.dataset.svcKillSig || 'SIGTERM');
+        return;
+      }
+
+      const askDockerStop = e.target.closest('[data-svc-docker-ask-stop]');
+      if (askDockerStop) {
+        const id = askDockerStop.dataset.svcDockerAskStop;
+        svcState.confirmDockerStopId = svcState.confirmDockerStopId === id ? null : id;
+        rerenderSidebar();
+        return;
+      }
+
+      if (e.target.closest('[data-svc-docker-cancel-stop]')) {
+        svcState.confirmDockerStopId = null;
+        rerenderSidebar();
+        return;
+      }
+
+      const doDockerStop = e.target.closest('[data-svc-docker-do-stop]');
+      if (doDockerStop) {
+        const id = doDockerStop.dataset.svcDockerDoStop;
+        svcState.confirmDockerStopId = null;
+        handleDockerAction(id, 'stop');
+        return;
+      }
+
+      const logsBtn = e.target.closest('[data-svc-docker-logs]');
+      if (logsBtn) {
+        const c = svcState.containers.find((item) => item.id === logsBtn.dataset.svcDockerLogs);
+        if (c) openDockerLogs(c);
+        return;
+      }
+
+      const actBtn = e.target.closest('[data-svc-docker-act]');
+      if (actBtn) {
+        handleDockerAction(actBtn.dataset.svcDockerId, actBtn.dataset.svcDockerAct);
+      }
+    };
+  }
+
+  function onWorkspacesChanged() {
+    svcState.loaded = false;
+    svcState.taskGroups = [];
+    svcState.confirmKillPid = null;
+    svcState.confirmDockerStopId = null;
+  }
+
+  return {
+    refresh,
+    onWorkspacesChanged,
+    renderSidebarHeader,
+    renderSidebarBody,
+    getState: () => svcState,
+  };
+}

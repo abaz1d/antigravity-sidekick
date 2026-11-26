@@ -1,0 +1,33 @@
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
+bin/sidekick-vpn-menubar
+
+# Environment & local secrets
+.env
+.env.*
+
+# Promo videos & production assets
+sidekick-promo-flythrough/
+sidekick-promo-keynote/
+sidekick-promo-screencast/
+sidekick-promo-*/
+PROMO_VIDEO_PLAN.md
+*.mp4
+*.mov
+*.wav
+
+# OS, editor & cache junk
+.DS_Store
+._*
+Thumbs.db
+.vscode/
+.idea/
+*.log
+*.tmp
+*.bak
+.cache/
+__pycache__/
+*.pyc
+.venv/

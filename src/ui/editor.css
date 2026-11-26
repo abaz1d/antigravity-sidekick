@@ -1,0 +1,205 @@
+/* ---- Code editor (Monaco, as in VS Code / Antigravity IDE) ------------------------------------ */
+.sk-ed-slot {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--sk-editor-bg);
+}
+
+.sk-monaco-host {
+  position: absolute;
+  inset: 0;
+}
+
+/* Shown for the first file only, while the editor payload unpacks */
+.sk-ed-placeholder {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  padding: 0 0 0 62px;
+  font-family: Menlo, Monaco, 'Courier New', monospace;
+  font-size: var(--sk-code-font-size);
+  line-height: var(--sk-code-line-height);
+  color: var(--sk-text);
+  white-space: pre;
+  opacity: 0.85;
+}
+
+/* GitLens current-line blame (gitlens.trailingLineForegroundColor #99999959; gap measured in the IDE) */
+.monaco-editor .sk-gitlens-blame::after {
+  margin-left: calc(3em + 1ch);
+  color: rgba(153, 153, 153, 0.35);
+  font-style: normal;
+  font-weight: normal;
+  cursor: pointer;
+  white-space: pre;
+}
+
+:root[data-theme="light"] .monaco-editor .sk-gitlens-blame::after {
+  color: rgba(153, 153, 153, 0.6);
+}
+
+/* Antigravity IDE editors carry VS Code's `inline-comment` gutter (comment glyph room) */
+.monaco-editor.inline-comment .margin-view-overlays .codicon-folding-expanded,
+.monaco-editor.inline-comment .margin-view-overlays .codicon-folding-collapsed {
+  margin-left: 11px;
+}
+
+.monaco-editor.inline-comment .margin-view-overlays .dirty-diff-glyph {
+  margin-left: 25px;
+}
+
+/* ---- SCM dirty diff decorations (copied from VS Code's workbench CSS, scm.diffDecorationsGutterWidth 3) ---- */
+.monaco-editor .dirty-diff-glyph {
+  margin-left: 5px;
+  z-index: 5;
+  cursor: pointer;
+}
+
+.monaco-editor .dirty-diff-glyph::before {
+  position: absolute;
+  content: '';
+  height: 100%;
+  width: 0;
+  left: -2px;
+  transition: width 80ms linear, left 80ms linear, transform 80ms linear;
+}
+
+.monaco-editor .dirty-diff-added,
+.monaco-editor .dirty-diff-modified {
+  border-left-style: solid;
+  border-left-width: 3px;
+}
+
+.monaco-editor .dirty-diff-added.primary {
+  border-left-color: var(--vscode-editorGutter-addedBackground);
+}
+
+.monaco-editor .dirty-diff-added.primary::before {
+  background: var(--vscode-editorGutter-addedBackground);
+}
+
+.monaco-editor .dirty-diff-modified.primary {
+  border-left-color: var(--vscode-editorGutter-modifiedBackground);
+}
+
+.monaco-editor .dirty-diff-modified.primary::before {
+  background: var(--vscode-editorGutter-modifiedBackground);
+}
+
+.monaco-editor .dirty-diff-deleted::after {
+  content: '';
+  position: absolute;
+  bottom: -4px;
+  box-sizing: border-box;
+  width: 4px;
+  height: 0;
+  z-index: 9;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  pointer-events: none;
+  transition: border-top-width 80ms linear, border-bottom-width 80ms linear, bottom 80ms linear;
+}
+
+.monaco-editor .dirty-diff-deleted.sk-dd-top::after {
+  bottom: auto;
+  top: -4px;
+}
+
+.monaco-editor .dirty-diff-deleted.primary::after {
+  border-left: 4px solid var(--vscode-editorGutter-deletedBackground);
+}
+
+.monaco-editor .dirty-diff-deleted::before {
+  background: var(--vscode-editorGutter-deletedBackground);
+  margin-left: 3px;
+  height: 0;
+  bottom: 0;
+  transition: height 80ms linear;
+}
+
+.monaco-editor .margin-view-overlays .dirty-diff-glyph:hover::before {
+  height: 100%;
+  width: 6px;
+  left: -6px;
+}
+
+.monaco-editor .margin-view-overlays .dirty-diff-deleted:hover::after {
+  bottom: 0;
+  border-top-width: 0;
+  border-bottom-width: 0;
+}
+
+/* ---- Merge conflicts (VS Code merge-conflict extension colors) ---- */
+.monaco-editor .merge-current-header {
+  background: var(--vscode-merge-currentHeaderBackground, rgba(64, 200, 174, 0.5));
+}
+
+.monaco-editor .merge-current-content {
+  background: var(--vscode-merge-currentContentBackground, rgba(64, 200, 174, 0.2));
+}
+
+.monaco-editor .merge-incoming-header {
+  background: var(--vscode-merge-incomingHeaderBackground, rgba(64, 166, 255, 0.5));
+}
+
+.monaco-editor .merge-incoming-content {
+  background: var(--vscode-merge-incomingContentBackground, rgba(64, 166, 255, 0.2));
+}
+
+.monaco-editor .merge-common-header {
+  background: var(--vscode-merge-commonHeaderBackground, rgba(96, 96, 96, 0.4));
+}
+
+.monaco-editor .merge-common-content {
+  background: var(--vscode-merge-commonContentBackground, rgba(96, 96, 96, 0.16));
+}
+
+.monaco-editor .merge-label-current::after,
+.monaco-editor .merge-label-incoming::after {
+  color: var(--vscode-editorCodeLens-foreground, #999999);
+}
+
+.monaco-editor .merge-label-current::after {
+  content: ' (Current Change)';
+}
+
+.monaco-editor .merge-label-incoming::after {
+  content: ' (Incoming Change)';
+}
+
+/* ---- Status bar editor items (Ln/Col · indentation · encoding · EOL · language) ---- */
+#statusFileInfo {
+  display: inline-flex;
+  align-items: center;
+}
+
+#statusFileInfo .status-editor-item {
+  padding: 0 5px;
+  margin: 0 1px;
+  white-space: nowrap;
+}
+
+/* ---- Diff tab: Monaco diff editor ---- */
+.dv-editor {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.dv-editor > .sk-monaco-host {
+  position: absolute;
+  inset: 0;
+}
+
+.dv-floating-acts {
+  position: absolute;
+  z-index: 5;
+  display: inline-flex;
+  gap: 2px;
+}
+
+.dv-floating-acts[hidden] {
+  display: none;
+}
