@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import {
+  applyPluginUpdate,
   buildRefreshMcpUrl,
   canRefreshMcpServer,
+  checkPluginUpdate,
+  clearUpdateCheckCache,
+  compareSemver,
+  parseGitHubRepoSlug,
   rebuildPluginUi,
   refreshMcpServer,
 } from '../src/plugin_reload.mjs';
@@ -204,9 +209,112 @@ test('MCP stdio server serves sidekick_reload_plugin and refreshes snapshot clea
     assert.equal(clearRes.result.structuredContent.empty, true);
     assert.deepEqual(clearRes.result.structuredContent.roots, []);
     assert.ok(clearRes.result.structuredContent.recentWorkspaces.some((w) => w.path === proj));
+
+    // Update check tool is registered and returns structured status
+    const updateTools = await rpc('tools/list');
+    const names = updateTools.result.tools.map((t) => t.name);
+    assert.ok(names.includes('sidekick_check_update'));
+    assert.ok(names.includes('sidekick_update_plugin'));
   } finally {
     child.kill();
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(proj, { recursive: true, force: true });
+  }
+});
+
+test('checkPluginUpdate and applyPluginUpdate detect remote commits, guard dirty trees, and fast-forward pull', async () => {
+  assert.equal(parseGitHubRepoSlug('git+https://github.com/abaz1d/antigravity-sidekick.git'), 'abaz1d/antigravity-sidekick');
+  assert.equal(parseGitHubRepoSlug('git@github.com:abaz1d/antigravity-sidekick.git'), 'abaz1d/antigravity-sidekick');
+  assert.equal(compareSemver('0.2.1', '0.2.0'), 1);
+  assert.equal(compareSemver('v0.2.0', '0.2.0'), 0);
+  assert.equal(compareSemver('0.1.9', '0.2.0'), -1);
+
+  const root = mkdtempSync(join(tmpdir(), 'sk-update-'));
+  const bare = join(root, 'remote.git');
+  const devClone = join(root, 'dev');
+  const userClone = join(root, 'user');
+  const copyDir = join(root, 'copy-install');
+  const git = (cwd, ...args) =>
+    execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf-8' }).trim();
+
+  try {
+    execFileSync('git', ['init', '--bare', '-b', 'main', bare]);
+    execFileSync('git', ['clone', bare, devClone]);
+    git(devClone, 'config', 'user.email', 'dev@example.com');
+    git(devClone, 'config', 'user.name', 'Example Dev');
+    writeFileSync(join(devClone, 'package.json'), JSON.stringify({ name: 'sidekick', version: '0.2.0' }) + '\n');
+    writeFileSync(join(devClone, 'package-lock.json'), JSON.stringify({ name: 'sidekick', version: '0.2.0', lockfileVersion: 3 }) + '\n');
+    writeFileSync(join(devClone, 'README.md'), '# v0.2.0\n');
+    git(devClone, 'add', '.');
+    git(devClone, 'commit', '-m', 'chore: init');
+    git(devClone, 'push', '-u', 'origin', 'main');
+
+    execFileSync('git', ['clone', bare, userClone]);
+    clearUpdateCheckCache(userClone);
+
+    const upToDate = await checkPluginUpdate(userClone, { force: true });
+    assert.equal(upToDate.mode, 'git');
+    assert.equal(upToDate.updateAvailable, false);
+    assert.equal(upToDate.behindCount, 0);
+
+    // Push a new commit from devClone
+    writeFileSync(
+      join(devClone, 'package.json'),
+      JSON.stringify({ name: 'sidekick', version: '0.2.1' }) + '\n',
+    );
+    git(devClone, 'add', 'package.json');
+    git(devClone, 'commit', '-m', 'feat: bump to 0.2.1');
+    git(devClone, 'push', 'origin', 'main');
+
+    // Cached result still reflects previous check until cache expires or force=true
+    const cached = await checkPluginUpdate(userClone, { force: false });
+    assert.equal(cached.updateAvailable, false);
+
+    const detected = await checkPluginUpdate(userClone, { force: true });
+    assert.equal(detected.updateAvailable, true);
+    assert.equal(detected.canSelfUpdate, true);
+    assert.equal(detected.behindCount, 1);
+    assert.equal(detected.remoteVersion, '0.2.1');
+    assert.equal(detected.latestSummary, 'feat: bump to 0.2.1');
+
+    // Dirty local worktree blocks self-update cleanly
+    writeFileSync(join(userClone, 'README.md'), '# local edit\n');
+    const dirtyCheck = await checkPluginUpdate(userClone, { force: true });
+    assert.equal(dirtyCheck.dirty, true);
+    assert.equal(dirtyCheck.canSelfUpdate, false);
+    await assert.rejects(() => applyPluginUpdate(userClone), /uncommitted changes/i);
+
+    // Clean worktree applies fast-forward pull and clears cache
+    git(userClone, 'checkout', '--', 'README.md');
+    const applied = await applyPluginUpdate(userClone);
+    assert.equal(applied.updated, true);
+    assert.notEqual(applied.prevSha, applied.nextSha);
+    assert.equal(applied.depsInstalled, false);
+
+    const afterUpdate = await checkPluginUpdate(userClone, { force: false });
+    assert.equal(afterUpdate.updateAvailable, false);
+    assert.equal(afterUpdate.currentVersion, '0.2.1');
+
+    // Non-git (--copy) install falls back to GitHub package.json version check
+    mkdirSync(copyDir, { recursive: true });
+    writeFileSync(
+      join(copyDir, 'package.json'),
+      JSON.stringify({
+        name: 'sidekick',
+        version: '0.2.0',
+        repository: { type: 'git', url: 'git+https://github.com/abaz1d/antigravity-sidekick.git' },
+      }),
+    );
+    const copyCheck = await checkPluginUpdate(copyDir, {
+      force: true,
+      fetchFn: async () => new Response(JSON.stringify({ version: '0.3.0' }), { status: 200 }),
+    });
+    assert.equal(copyCheck.mode, 'copy');
+    assert.equal(copyCheck.updateAvailable, true);
+    assert.equal(copyCheck.canSelfUpdate, false);
+    assert.equal(copyCheck.remoteVersion, '0.3.0');
+  } finally {
+    clearUpdateCheckCache();
+    rmSync(root, { recursive: true, force: true });
   }
 });
