@@ -6,7 +6,7 @@
   "author": "abaz1d <abaz.my.id@gmail.com>",
   "type": "module",
   "engines": {
-    "node": ">=26"
+    "node": ">=22"
   },
   "description": "Lightweight right-sidebar developer workbench MCP App for Antigravity Desktop.",
   "homepage": "https://github.com/abaz1d/antigravity-sidekick#readme",
@@ -43,12 +43,14 @@
     "esbuild": "^0.28.2",
     "monaco-editor": "0.58.0",
     "mysql2": "^3.24.6",
-    "node-pty": "^1.1.0",
     "pg": "^8.23.1",
     "ssh2": "^1.17.0",
     "ssh2-sftp-client": "^12.1.1",
     "ws": "^8.23.0",
     "zod": "^4.2.0"
+  },
+  "optionalDependencies": {
+    "node-pty": "^1.1.0"
   },
   "devDependencies": {
     "jsdom": "^26.1.0"
