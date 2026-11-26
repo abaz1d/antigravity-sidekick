@@ -5,9 +5,22 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const MIN_NODE_MAJOR = 26;
+const MIN_NODE_MAJOR = 22;
 const __filename = fileURLToPath(import.meta.url);
 const PLUGIN_ROOT = resolve(dirname(__filename), '..');
+
+export function isElectronHostBinary(binPath) {
+  return /(?:^|[\\/])Antigravity(?:\s+IDE)?(?:\.exe)?$/i.test(String(binPath || ''));
+}
+
+export function nodeExecEnv(nodeBin = process.execPath) {
+  const usingElectron = isElectronHostBinary(nodeBin);
+  return {
+    ...process.env,
+    PATH: [!usingElectron ? dirname(nodeBin) : '', process.env.PATH || ''].filter(Boolean).join(delimiter),
+    ...(usingElectron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+  };
+}
 
 export function parseNodeMajor(versionStr) {
   const m = String(versionStr || '').trim().match(/^v?(\d+)/);
@@ -17,6 +30,7 @@ export function parseNodeMajor(versionStr) {
 function probeNodeMajor(bin) {
   try {
     const res = spawnSync(bin, ['-p', 'process.versions.node'], {
+      env: nodeExecEnv(bin),
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3000,
@@ -52,7 +66,10 @@ export function findSupportedNode(
   const home = homedir();
   const isWin = platform === 'win32';
   const nodeName = isWin ? 'node.exe' : 'node';
-  const candidates = [];
+  const candidates = [
+    join(pluginRoot, '.runtime', 'node', ...(isWin ? [nodeName] : ['bin', nodeName])),
+    join(pluginRoot, '.runtime', nodeName),
+  ];
 
   // Prefer project-pinned Node from mise (reads mise.toml) if installed
   const miseBins = isWin
@@ -73,26 +90,40 @@ export function findSupportedNode(
     }
   }
 
+  const electronCandidates = [];
   if (isWin) {
     const pf = process.env.ProgramFiles || 'C:\\Program Files';
     const localApp = process.env.LOCALAPPDATA || '';
     candidates.push(join(pf, 'nodejs', nodeName));
     if (localApp) {
       candidates.push(...collectVersionDirs(join(localApp, 'mise', 'installs', 'node'), [nodeName]));
+      candidates.push(join(localApp, 'Volta', 'bin', nodeName));
+      electronCandidates.push(join(localApp, 'Programs', 'Antigravity', 'Antigravity.exe'));
     }
     if (process.env.NVM_HOME) {
       candidates.push(...collectVersionDirs(process.env.NVM_HOME, [nodeName]));
     }
     candidates.push(join(home, 'scoop', 'apps', 'nodejs', 'current', nodeName));
+    electronCandidates.push(join(pf, 'Antigravity', 'Antigravity.exe'));
   } else {
     candidates.push(
       '/opt/homebrew/bin/node',
-      '/opt/homebrew/opt/node@26/bin/node',
+      '/opt/homebrew/opt/node@24/bin/node',
+      '/opt/homebrew/opt/node@22/bin/node',
       '/home/linuxbrew/.linuxbrew/bin/node',
       '/usr/local/bin/node',
       '/usr/bin/node',
+      join(home, '.volta', 'bin', nodeName),
       ...collectVersionDirs(join(home, '.local', 'share', 'mise', 'installs', 'node'), ['bin', nodeName]),
       ...collectVersionDirs(join(home, '.nvm', 'versions', 'node'), ['bin', nodeName]),
+      ...collectVersionDirs(join(home, '.local', 'share', 'fnm', 'node-versions'), ['installation', 'bin', nodeName]),
+      ...collectVersionDirs(join(home, '.asdf', 'installs', 'nodejs'), ['bin', nodeName]),
+    );
+    electronCandidates.push(
+      '/Applications/Antigravity.app/Contents/MacOS/Antigravity',
+      '/Applications/Antigravity IDE.app/Contents/MacOS/Antigravity IDE',
+      '/usr/share/antigravity/antigravity',
+      '/opt/antigravity/antigravity',
     );
   }
 
@@ -106,7 +137,14 @@ export function findSupportedNode(
       bestBin = c;
     }
   }
-  return bestBin;
+  if (bestBin) return bestBin;
+
+  for (const c of new Set(electronCandidates)) {
+    if (!existsSync(c)) continue;
+    const major = probeFn(c);
+    if (major >= MIN_NODE_MAJOR) return c;
+  }
+  return null;
 }
 
 function runBootstrapStep(cmd, args, { cwd, env, shell = false, fatal = true }) {
@@ -166,6 +204,21 @@ export function shouldRunInProcess(
   return currentMajor >= MIN_NODE_MAJOR && nodeBin === currentExecPath;
 }
 
+export function findNpmBin(nodeDir, isWin, extraPath = process.env.PATH || '') {
+  const npmName = isWin ? 'npm.cmd' : 'npm';
+  const nextToNode = join(nodeDir, npmName);
+  if (existsSync(nextToNode)) return nextToNode;
+  const searchDirs = [
+    ...String(extraPath).split(delimiter).filter(Boolean),
+    ...(isWin ? [] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']),
+  ];
+  for (const dir of searchDirs) {
+    const candidate = join(dir, npmName);
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 async function main() {
   const nodeBin = findSupportedNode(PLUGIN_ROOT);
   if (!nodeBin) {
@@ -176,16 +229,17 @@ async function main() {
   }
 
   const isWin = process.platform === 'win32';
-  const nodeDir = dirname(nodeBin);
-  const env = {
-    ...process.env,
-    PATH: [nodeDir, process.env.PATH || ''].filter(Boolean).join(delimiter),
-  };
+  const env = nodeExecEnv(nodeBin);
 
   // Auto-bootstrap dependencies on fresh install
   if (!existsSync(join(PLUGIN_ROOT, 'node_modules', '@modelcontextprotocol', 'sdk'))) {
-    const npmCandidate = join(nodeDir, isWin ? 'npm.cmd' : 'npm');
-    const npmBin = existsSync(npmCandidate) ? npmCandidate : isWin ? 'npm.cmd' : 'npm';
+    const npmBin = findNpmBin(dirname(nodeBin), isWin, env.PATH);
+    if (!npmBin) {
+      process.stderr.write(
+        `Sidekick Error: npm is required once to install runtime dependencies. Install Node.js ${MIN_NODE_MAJOR}+ from https://nodejs.org.\n`,
+      );
+      process.exit(1);
+    }
     runBootstrapStep(npmBin, ['install', '--omit=dev', '--no-audit', '--no-fund'], {
       cwd: PLUGIN_ROOT,
       env,
@@ -207,7 +261,7 @@ async function main() {
     }
   }
 
-  // Run server in-process when already on Node >= 26 to avoid keeping a second Node wrapper process in RAM
+  // Run server in-process when already on Node >= 22 to avoid keeping a second Node wrapper process in RAM
   if (shouldRunInProcess(nodeBin)) {
     process.env.PATH = env.PATH;
     const { startSidekickServer } = await import(pathToFileURL(join(PLUGIN_ROOT, 'src', 'server.mjs')).href);
@@ -215,7 +269,7 @@ async function main() {
     return;
   }
 
-  // shortcut: when invoked from Node < 26, Node has no execve so a wrapper process stays alive to forward signals; upgrade host PATH to Node 26+ to eliminate it
+  // shortcut: when invoked from Node < 22, Node has no execve so a wrapper process stays alive to forward signals; upgrade host PATH to Node 22+ to eliminate it
   const child = spawn(
     nodeBin,
     ['--no-warnings=ExperimentalWarning', join(PLUGIN_ROOT, 'src', 'server.mjs'), ...process.argv.slice(2)],
