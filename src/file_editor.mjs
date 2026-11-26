@@ -8,7 +8,6 @@ import {
   openSync,
   readFileSync,
   readSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -19,7 +18,7 @@ import { basename, dirname, extname, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveInsideWorkspaceNoFollow } from './file_ops.mjs';
-import { isBinaryBuffer } from './shared.mjs';
+import { isBinaryBuffer, realPath as realpathSync } from './shared.mjs';
 import { detectLanguage, resolveInsideWorkspace, resolveWorkspaceRoot } from './workspace.mjs';
 
 const execFileAsync = promisify(execFile);
