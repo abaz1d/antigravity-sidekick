@@ -77,47 +77,46 @@
 
 ## Installation
 
-1. Ensure **Node.js 26+** is installed (or use [`mise`](https://mise.jdx.dev/) with the included `mise.toml`).
-2. Install from **anywhere** on macOS, Linux, or Windows:
+- **Zero-prerequisite one-line install** on macOS, Linux, or Windows (downloads a prebuilt release bundle when available, or falls back to source + verified portable Node.js 22+ in `.runtime/node` automatically when `git`, Node.js, or `npm` are not installed; override location with `SIDEKICK_DIR`):
 
-   - **Clone anywhere and run the one-command setup** (installs production dependencies, builds `dist/app.html`, and links Sidekick into Antigravity automatically — uses a directory junction on Windows without requiring admin rights):
+  ```bash
+  # macOS / Linux
+  curl -fsSL https://raw.githubusercontent.com/abaz1d/antigravity-sidekick/main/install.sh | bash
+  ```
 
-     ```bash
-     git clone https://github.com/abaz1d/antigravity-sidekick.git /any/path/to/sidekick
-     cd /any/path/to/sidekick
-     node scripts/install.mjs   # or: npm run setup
-     ```
+  ```powershell
+  # Windows (PowerShell)
+  irm https://raw.githubusercontent.com/abaz1d/antigravity-sidekick/main/install.ps1 | iex
+  ```
 
-   - **One-line remote install** (clones into `~/.local/share/sidekick` or `%LOCALAPPDATA%\sidekick` by default; override `SIDEKICK_DIR` to install into any custom folder):
+- **Manual GitHub Release archive** (`sidekick-darwin-arm64.tar.gz`, `sidekick-linux-x64.tar.gz`, or `sidekick-win32-x64.zip`): extract the archive and run `bash install.sh` (macOS/Linux) or `powershell -ExecutionPolicy Bypass -File install.ps1` (Windows) inside the extracted folder.
 
-     ```bash
-     # macOS / Linux
-     curl -fsSL https://raw.githubusercontent.com/abaz1d/antigravity-sidekick/main/install.sh | bash
-     ```
+- **Clone anywhere and run setup manually** (requires Node.js 22+ or [`mise`](https://mise.jdx.dev/); automatically links or copies Sidekick into Antigravity):
 
-     ```powershell
-     # Windows (PowerShell)
-     irm https://raw.githubusercontent.com/abaz1d/antigravity-sidekick/main/install.ps1 | iex
-     ```
+  ```bash
+  git clone https://github.com/abaz1d/antigravity-sidekick.git /any/path/to/sidekick
+  cd /any/path/to/sidekick
+  node scripts/install.mjs   # or: npm run setup
+  ```
 
-   - **Project-only install** (registers inside `<workspace>/.agents/plugins/sidekick` instead of global):
+- **Project-only install** (registers inside `<workspace>/.agents/plugins/sidekick` instead of global):
 
-     ```bash
-     node scripts/install.mjs --project /path/to/workspace
-     ```
+  ```bash
+  node scripts/install.mjs --project /path/to/workspace
+  ```
 
-   - **Or via Antigravity CLI / Plugin Manager**: `agy plugin install /any/path/to/sidekick` (or one-click via Antigravity Desktop's Plugin Manager once published to the Marketplace).
+- **Antigravity CLI / Plugin Manager**: `agy plugin install /any/path/to/sidekick` (requires Node.js 22+ on `PATH`; or one-click via Antigravity Desktop's Plugin Manager once published to the Marketplace).
 
-3. Even without running setup manually, `bin/sidekick-server.mjs` resolves its location dynamically (`${PLUGIN_ROOT}`) and automatically runs `npm install --omit=dev` and builds `dist/app.html` on first launch.
-   - On **macOS**, the optional WireGuard Menu Bar helper (`src/macos/sidekick-vpn-menubar.swift`) is compiled automatically via `/usr/bin/swiftc` the first time you enable it (`xcode-select --install` required if `swiftc` is not installed).
-   - On **Linux**, `node-pty` compiles natively during `npm install` (requires `python3`, `make`, and a C/C++ compiler).
+After installing, open (or reload) Antigravity Desktop and run **`/sk`** in chat to open the panel. On manual runs without `node_modules` or `dist/app.html`, `bin/sidekick-server.mjs` resolves `${PLUGIN_ROOT}` dynamically and runs `npm install --omit=dev` + `scripts/build.mjs` on first launch.
+- On **macOS**, the optional WireGuard Menu Bar helper (`src/macos/sidekick-vpn-menubar.swift`) is compiled automatically via `/usr/bin/swiftc` the first time you enable it (`xcode-select --install` required if `swiftc` is not installed).
+- On **Linux**, `node-pty` is an optional dependency (compiles when `python3`, `make`, and a C/C++ compiler are available, or automatically falls back to Sidekick's built-in shell adapter without blocking install).
 
 ## Platform Support
 
-Requires **Node.js 26+**.
+Runs on **Node.js 22+** (automatically installed into `.runtime/node` by the one-line installer when missing; required manually only for `git clone` or CLI setups).
 
 - **macOS (Apple Silicon & Intel)**: Full support (including Keychain and WireGuard VPN / Menu Bar helper; `xcode-select --install` only needed if rebuilding the Swift menu bar binary).
-- **Linux**: (`node-pty` ships no Linux prebuilds, so `npm install` compiles it: needs `python3`, `make`, and a C/C++ compiler.) Explorer, Search, Git, SSH/SFTP, Terminal, API Client, Database Monitor, and Services/Ports (`ss`/`lsof`). Saved passwords use `secret-tool` (`libsecret-tools`). WireGuard VPN UI is macOS-only.
+- **Linux**: (`node-pty` is optional: compiles when `python3`, `make`, and a C/C++ compiler are present, otherwise falls back cleanly.) Explorer, Search, Git, SSH/SFTP, Terminal, API Client, Database Monitor, and Services/Ports (`ss`/`lsof`). Saved passwords use `secret-tool` (`libsecret-tools`). WireGuard VPN UI is macOS-only.
 - **Windows**: Explorer, Search, Git, SSH/SFTP, Terminal (`pwsh`/`powershell`/`cmd`), API Client, Database Monitor, and Services/Ports (`netstat`). Saved passwords use Windows DPAPI. WireGuard VPN UI is macOS-only.
 
 Platform requirements found in the code:
