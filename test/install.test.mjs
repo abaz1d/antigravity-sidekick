@@ -77,6 +77,38 @@ test('installSidekick dynamically links from any checkout directory and guards n
     });
     assert.equal(copied.action, 'copied');
     assert.equal(existsSync(join(copied.targetPath, 'plugin.json')), true);
+
+    // Portable runtime copy patches target mcp_config.json without dirtying a .git checkout
+    const gitCheckout = join(root, 'git-checkout');
+    const gitPluginsRoot = join(root, 'git-plugins');
+    const isWin = process.platform === 'win32';
+    const runtimeBin = join(gitCheckout, '.runtime', 'node', ...(isWin ? ['node.exe'] : ['bin', 'node']));
+    mkdirSync(join(gitCheckout, '.git'), { recursive: true });
+    mkdirSync(join(runtimeBin, '..'), { recursive: true });
+    writeFileSync(runtimeBin, 'stub');
+    writeFileSync(join(gitCheckout, 'plugin.json'), '{"name":"sidekick"}\n');
+    writeFileSync(
+      join(gitCheckout, 'mcp_config.json'),
+      '{"mcpServers":{"sidekick":{"command":"node","args":["${PLUGIN_ROOT}/bin/sidekick-server.mjs"]}}}\n',
+    );
+    const portableRes = installSidekick(
+      { source: gitCheckout, pluginsRoot: gitPluginsRoot, build: false },
+      { defaultSourceDir: gitCheckout },
+    );
+    assert.equal(portableRes.action, 'copied');
+    const sourceCfg = JSON.parse(readFileSync(join(gitCheckout, 'mcp_config.json'), 'utf-8'));
+    const targetCfg = JSON.parse(readFileSync(join(portableRes.targetPath, 'mcp_config.json'), 'utf-8'));
+    assert.equal(sourceCfg.mcpServers.sidekick.command, 'node');
+    assert.equal(
+      targetCfg.mcpServers.sidekick.command,
+      join(portableRes.targetPath, '.runtime', 'node', ...(isWin ? ['node.exe'] : ['bin', 'node'])),
+    );
+    // Re-running over an existing portable copy updates cleanly without --force
+    const portableAgain = installSidekick(
+      { source: gitCheckout, pluginsRoot: gitPluginsRoot, build: false },
+      { defaultSourceDir: gitCheckout },
+    );
+    assert.equal(portableAgain.action, 'copied');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

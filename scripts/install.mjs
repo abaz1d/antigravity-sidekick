@@ -6,17 +6,19 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findSupportedNode, isUiBundleStale, parseNodeMajor } from '../bin/sidekick-server.mjs';
+import { findNpmBin, findSupportedNode, isUiBundleStale, nodeExecEnv, parseNodeMajor } from '../bin/sidekick-server.mjs';
 
-const MIN_NODE_MAJOR = 26;
+const MIN_NODE_MAJOR = 22;
 const __filename = fileURLToPath(import.meta.url);
 const DEFAULT_SOURCE_DIR = resolve(dirname(__filename), '..');
 
@@ -135,6 +137,35 @@ function runStep(cmd, args, cwd, env) {
   }
 }
 
+export function findPortableNode(dir, platform = process.platform) {
+  const isWin = platform === 'win32';
+  const exe = isWin ? 'node.exe' : 'node';
+  for (const candidate of [
+    join(dir, '.runtime', 'node', ...(isWin ? [exe] : ['bin', exe])),
+    join(dir, '.runtime', exe),
+  ]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return '';
+}
+
+function patchInstalledMcpCommand(targetPath, nodeCommand) {
+  const mcpPath = join(targetPath, 'mcp_config.json');
+  if (!existsSync(mcpPath)) return;
+  let cfg;
+  try {
+    cfg = JSON.parse(readFileSync(mcpPath, 'utf-8'));
+  } catch {
+    return;
+  }
+  const srv = cfg?.mcpServers?.sidekick;
+  if (!srv || srv.command === nodeCommand) return;
+  if (srv.command === 'node' || /[\\/]\.runtime[\\/]/.test(String(srv.command || ''))) {
+    srv.command = nodeCommand;
+    writeFileSync(mcpPath, `${JSON.stringify(cfg, null, 2)}\n`, 'utf-8');
+  }
+}
+
 export function installSidekick(opts = {}, { defaultSourceDir = DEFAULT_SOURCE_DIR } = {}) {
   const sourceDir = resolve(opts.source || defaultSourceDir);
   if (!existsSync(join(sourceDir, 'plugin.json'))) {
@@ -142,15 +173,13 @@ export function installSidekick(opts = {}, { defaultSourceDir = DEFAULT_SOURCE_D
   }
 
   if (opts.build !== false) {
-    const nodeDir = dirname(process.execPath);
-    const env = {
-      ...process.env,
-      PATH: [nodeDir, process.env.PATH || ''].filter(Boolean).join(delimiter),
-    };
+    const env = nodeExecEnv(process.execPath);
     const isWin = process.platform === 'win32';
     if (!existsSync(join(sourceDir, 'node_modules', '@modelcontextprotocol', 'sdk'))) {
-      const npmCandidate = join(nodeDir, isWin ? 'npm.cmd' : 'npm');
-      const npmBin = existsSync(npmCandidate) ? npmCandidate : isWin ? 'npm.cmd' : 'npm';
+      const npmBin = findNpmBin(dirname(process.execPath), isWin, env.PATH);
+      if (!npmBin) {
+        throw new Error(`npm is required once to install runtime dependencies. Install Node.js ${MIN_NODE_MAJOR}+ from https://nodejs.org.`);
+      }
       runStep(npmBin, ['install', '--omit=dev', '--no-audit', '--no-fund'], sourceDir, env);
     }
     if (isUiBundleStale(sourceDir)) {
@@ -158,14 +187,25 @@ export function installSidekick(opts = {}, { defaultSourceDir = DEFAULT_SOURCE_D
     }
   }
 
+  const hasPortable = Boolean(findPortableNode(sourceDir));
+  const useCopy = Boolean(opts.copy || (hasPortable && existsSync(join(sourceDir, '.git'))));
   const targetPath = resolvePluginTarget({
     project: opts.project,
     pluginsRoot: opts.pluginsRoot,
   });
-  return linkOrCopyPlugin(sourceDir, targetPath, {
-    copy: opts.copy,
-    force: opts.force,
+  // Allow idempotent updates over a previous Sidekick portable copy without weakening unrelated folder guards
+  const replaceOwnCopy = useCopy && existsSync(join(targetPath, 'plugin.json')) && Boolean(findPortableNode(targetPath));
+  const result = linkOrCopyPlugin(sourceDir, targetPath, {
+    copy: useCopy,
+    force: opts.force || replaceOwnCopy,
   });
+
+  // Never dirty a .git checkout when symlinked; patch mcp_config.json only in non-.git targets (copied installs or release archives)
+  const targetPortableNode = findPortableNode(result.targetPath) || findPortableNode(sourceDir);
+  if (targetPortableNode && !existsSync(join(result.targetPath, '.git'))) {
+    patchInstalledMcpCommand(result.targetPath, targetPortableNode);
+  }
+  return targetPortableNode ? { ...result, nodeCommand: targetPortableNode } : result;
 }
 
 function printHelp() {
@@ -203,14 +243,17 @@ if (isEntrypoint()) {
   const sourceDir = resolve(opts.source || DEFAULT_SOURCE_DIR);
   const currentMajor = parseNodeMajor(process.versions.node);
   if (currentMajor < MIN_NODE_MAJOR) {
-    const node26 = findSupportedNode(sourceDir);
-    if (!node26) {
+    const node22 = findSupportedNode(sourceDir);
+    if (!node22) {
       process.stderr.write(
         `Sidekick requires Node.js >= ${MIN_NODE_MAJOR} (current: ${process.version}). Install Node.js ${MIN_NODE_MAJOR}+ from https://nodejs.org or via mise.\n`,
       );
       process.exit(1);
     }
-    const res = spawnSync(node26, [__filename, ...process.argv.slice(2)], { stdio: 'inherit' });
+    const res = spawnSync(node22, [__filename, ...process.argv.slice(2)], {
+      env: nodeExecEnv(node22),
+      stdio: 'inherit',
+    });
     process.exit(res.status ?? 1);
   }
 
