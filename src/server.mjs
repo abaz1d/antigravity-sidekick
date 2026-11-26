@@ -159,7 +159,9 @@ import {
   listWorkspaceTasks,
 } from './services.mjs';
 import {
+  applyPluginUpdate,
   canRefreshMcpServer,
+  checkPluginUpdate,
   rebuildPluginUi,
   refreshMcpServer,
 } from './plugin_reload.mjs';
@@ -2153,6 +2155,55 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
     },
   );
 
+  async function executePluginReload({
+    currentWorkspace,
+    currentWorkspaces,
+    uiSession,
+    rebuild = true,
+    restartServer = false,
+  } = {}, extra) {
+    if (uiSession && currentWorkspace) {
+      stateStore.saveUiSession(currentWorkspace, uiSession);
+    }
+    const pluginRoot = resolve(__dirname, '..');
+    const buildRes = rebuild
+      ? await rebuildPluginUi(pluginRoot)
+      : { rebuilt: false, reason: 'Rebuild skipped' };
+    const restartSupported = canRefreshMcpServer();
+    const restartScheduled = Boolean(restartServer && restartSupported);
+    // When the process is about to be replaced, skip the (slow) snapshot: the UI reloads
+    // itself from the new server anyway. Answer first, restart a moment later.
+    let snapshot = null;
+    if (!restartScheduled) {
+      const explicit = currentWorkspaces?.length ? currentWorkspaces : currentWorkspace;
+      const { workspaces, clientRoots, conversationId, terminalDefaultCwd } =
+        await resolveDefaultWorkspaces(
+          server,
+          stateStore,
+          explicit,
+          extra,
+          { persist: false, allowEmptyGlobal: true },
+        );
+      snapshot = await buildTrackedSnapshot(workspaces, clientRoots, {
+        conversationId,
+        terminalDefaultCwd,
+      });
+    }
+    if (restartScheduled) {
+      const timer = setTimeout(() => {
+        refreshMcpServer({ serverName: 'sidekick_sidekick' }).catch(() => {});
+      }, 400);
+      timer.unref?.();
+    }
+    return {
+      ...buildRes,
+      restartSupported,
+      restartScheduled,
+      instanceId: SERVER_INSTANCE_ID,
+      snapshot,
+    };
+  }
+
   server.registerTool(
     'sidekick_reload_plugin',
     {
@@ -2168,58 +2219,74 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
       },
       _meta: APP_ONLY_META,
     },
-    async (
-      {
-        currentWorkspace,
-        currentWorkspaces,
-        uiSession,
-        rebuild = true,
-        restartServer = false,
-      } = {},
-      extra,
-    ) => {
+    async (args = {}, extra) => {
       try {
-        if (uiSession && currentWorkspace) {
-          stateStore.saveUiSession(currentWorkspace, uiSession);
-        }
-        const pluginRoot = resolve(__dirname, '..');
-        const buildRes = rebuild
-          ? await rebuildPluginUi(pluginRoot)
-          : { rebuilt: false, reason: 'Rebuild skipped' };
-        const restartSupported = canRefreshMcpServer();
-        const restartScheduled = Boolean(restartServer && restartSupported);
-        // When the process is about to be replaced, skip the (slow) snapshot: the UI reloads
-        // itself from the new server anyway. Answer first, restart a moment later.
-        let snapshot = null;
-        if (!restartScheduled) {
-          const explicit = currentWorkspaces?.length ? currentWorkspaces : currentWorkspace;
-          const { workspaces, clientRoots, conversationId, terminalDefaultCwd } =
-            await resolveDefaultWorkspaces(
-              server,
-              stateStore,
-              explicit,
-              extra,
-              { persist: false, allowEmptyGlobal: true },
-            );
-          snapshot = await buildTrackedSnapshot(workspaces, clientRoots, {
-            conversationId,
-            terminalDefaultCwd,
-          });
-        }
-        if (restartScheduled) {
-          const timer = setTimeout(() => {
-            refreshMcpServer({ serverName: 'sidekick_sidekick' }).catch(() => {});
-          }, 400);
-          timer.unref?.();
-        }
+        const res = await executePluginReload(args, extra);
         return okResult(
-          buildRes.rebuilt ? 'Sidekick UI rebuilt and plugin reloaded' : 'Sidekick plugin reloaded',
+          res.rebuilt ? 'Sidekick UI rebuilt and plugin reloaded' : 'Sidekick plugin reloaded',
+          res,
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_check_update',
+    {
+      title: 'Check Sidekick Updates',
+      description: 'Check whether a newer Sidekick update is available on the configured remote (UI internal helper).',
+      inputSchema: {
+        force: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ force = false } = {}) => {
+      try {
+        const status = await checkPluginUpdate(resolve(__dirname, '..'), { force });
+        return okResult(
+          status.updateAvailable ? 'Sidekick update available' : 'Sidekick is up to date',
+          status,
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_update_plugin',
+    {
+      title: 'Update Sidekick Plugin',
+      description:
+        'Pull the latest Sidekick update from git remote, rebuild the UI bundle, and restart the MCP server (UI internal helper).',
+      inputSchema: {
+        currentWorkspace: z.string().optional(),
+        currentWorkspaces: z.array(z.string()).optional(),
+        uiSession: z.any().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ currentWorkspace, currentWorkspaces, uiSession } = {}, extra) => {
+      try {
+        const pluginRoot = resolve(__dirname, '..');
+        const updateRes = await applyPluginUpdate(pluginRoot);
+        const reloadRes = await executePluginReload(
           {
-            ...buildRes,
-            restartSupported,
-            restartScheduled,
-            instanceId: SERVER_INSTANCE_ID,
-            snapshot,
+            currentWorkspace,
+            currentWorkspaces,
+            uiSession,
+            rebuild: true,
+            restartServer: true,
+          },
+          extra,
+        );
+        return okResult(
+          updateRes.updated ? 'Sidekick updated and reloaded' : 'Sidekick is already up to date',
+          {
+            ...reloadRes,
+            ...updateRes,
           },
         );
       } catch (err) {

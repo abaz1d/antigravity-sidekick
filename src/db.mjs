@@ -1320,7 +1320,7 @@ export async function loadSqliteModule() {
       return { DatabaseSync: CliSqliteDatabaseSync };
     }
     throw new Error(
-      `SQLite driver requires Node.js 26+ with node:sqlite or sqlite3 CLI (running ${process.version}). ${err?.message || ''}`.trim(),
+      `SQLite driver requires Node.js 22.5+ with node:sqlite or sqlite3 CLI (running ${process.version}). ${err?.message || ''}`.trim(),
     );
   }
 }

@@ -191,16 +191,16 @@ test('sidekick_sync skips redundant git scans while idle and immediately detects
 });
 
 test(
-  'bin/sidekick-server.mjs runs in-process on Node >= 26 with zero wrapper child process',
-  // On older Node the launcher must spawn a Node 26+ wrapper, so zero children is impossible by design
-  { skip: Number(process.versions.node.split('.')[0]) < 26 && 'requires the test runner on Node >= 26' },
+  'bin/sidekick-server.mjs runs in-process on Node >= 22 with zero wrapper child process',
+  // On older Node the launcher must spawn a Node 22+ wrapper, so zero children is impossible by design
+  { skip: Number(process.versions.node.split('.')[0]) < 22 && 'requires the test runner on Node >= 22' },
   async () => {
   assert.equal(
-    shouldRunInProcess('/node26', { currentMajor: 26, currentExecPath: '/node26' }),
+    shouldRunInProcess('/node22', { currentMajor: 22, currentExecPath: '/node22' }),
     true,
   );
   assert.equal(
-    shouldRunInProcess('/node26', { currentMajor: 22, currentExecPath: '/node22' }),
+    shouldRunInProcess('/node22', { currentMajor: 20, currentExecPath: '/node20' }),
     false,
   );
 
