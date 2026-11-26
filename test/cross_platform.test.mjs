@@ -1,30 +1,56 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { findSupportedNode, parseNodeMajor } from '../bin/sidekick-server.mjs';
+import { findSupportedNode, isElectronHostBinary, parseNodeMajor } from '../bin/sidekick-server.mjs';
 import { parseNetstatOutput, parseSsOutput } from '../src/services.mjs';
 import { ensureStandardPath, checkPlatformDependencies, friendlyCliError } from '../src/shared.mjs';
 import { resolveDefaultShell, resolveSshBinary } from '../src/terminal.mjs';
 
-test('launcher parses Node versions and enforces Node >= 26', () => {
+test('launcher parses Node versions and enforces Node >= 22', () => {
   assert.equal(parseNodeMajor('v26.13.1'), 26);
   assert.equal(parseNodeMajor('22.19.0'), 22);
   assert.equal(parseNodeMajor('bad'), 0);
 
-  // Already running Node >= 26 returns current execPath immediately
+  // Already running Node >= 22 returns current execPath immediately
   assert.equal(
-    findSupportedNode('/nonexistent', { currentMajor: 26, currentExecPath: '/my/node26' }),
-    '/my/node26',
+    findSupportedNode('/nonexistent', { currentMajor: 22, currentExecPath: '/my/node22' }),
+    '/my/node22',
   );
 
-  // Rejects candidates below Node 26
+  // Rejects candidates below Node 22
   assert.equal(
     findSupportedNode('/nonexistent', {
-      currentMajor: 22,
-      currentExecPath: '/my/node22',
-      probeFn: () => 22,
+      currentMajor: 20,
+      currentExecPath: '/my/node20',
+      probeFn: () => 20,
     }),
     null,
   );
+
+  assert.equal(isElectronHostBinary('/Applications/Antigravity.app/Contents/MacOS/Antigravity'), true);
+  assert.equal(isElectronHostBinary('/Applications/Antigravity IDE.app/Contents/MacOS/Antigravity IDE'), true);
+  assert.equal(isElectronHostBinary('/usr/local/bin/node'), false);
+
+  // Detects bundled portable runtime under .runtime/node before falling back
+  const tmpPlugin = mkdtempSync(join(tmpdir(), 'sk-runtime-'));
+  try {
+    const isWin = process.platform === 'win32';
+    const portableBin = join(tmpPlugin, '.runtime', 'node', ...(isWin ? ['node.exe'] : ['bin', 'node']));
+    mkdirSync(join(portableBin, '..'), { recursive: true });
+    writeFileSync(portableBin, 'stub');
+    assert.equal(
+      findSupportedNode(tmpPlugin, {
+        currentMajor: 18,
+        currentExecPath: '/my/node18',
+        probeFn: (p) => (p === portableBin ? 22 : 0),
+      }),
+      portableBin,
+    );
+  } finally {
+    rmSync(tmpPlugin, { recursive: true, force: true });
+  }
 });
 
 test('resolveSshBinary and resolveDefaultShell work across darwin, linux, and win32', () => {
