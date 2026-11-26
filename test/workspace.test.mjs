@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { highlightLine } from '../src/highlight.mjs';
+import { realPath } from '../src/shared.mjs';
 import { extractOsc7Cwd } from '../src/terminal.mjs';
 import {
   WorkspaceStateStore,
@@ -47,7 +48,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(__dirname, '..');
 
 function makeTempProject() {
-  const dir = mkdtempSync(join(tmpdir(), 'sidekick-test-'));
+  const dir = realPath(mkdtempSync(join(tmpdir(), 'sidekick-test-')));
   mkdirSync(join(dir, 'src'), { recursive: true });
   mkdirSync(join(dir, 'node_modules', 'pkg'), { recursive: true });
   writeFileSync(join(dir, '.env'), 'PORT=3000\n');
@@ -85,7 +86,7 @@ test('resolveInsideWorkspace blocks traversal and escaping symlinks', () => {
   try {
     assert.throws(() => resolveInsideWorkspace(dir, '../secret.txt'), /escapes workspace/);
     assert.throws(() => resolveInsideWorkspace(dir, 'escape.txt'), /escapes workspace/);
-    assert.ok(resolveInsideWorkspace(dir, 'src/index.ts').endsWith('/src/index.ts'));
+    assert.equal(resolveInsideWorkspace(dir, 'src/index.ts'), join(dir, 'src', 'index.ts'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
@@ -361,7 +362,7 @@ test('extractWorkspacesFromMeta and inferWorkspacesFromArtifactsDir support mult
 
     const fromMeta = extractWorkspacesFromMeta({
       'antigravity.google/artifacts_dir': artifactsDir,
-      'antigravity.google/workspace_uris': [`file://${PROJECT_ROOT}`],
+      'antigravity.google/workspace_uris': [pathToFileURL(PROJECT_ROOT).href],
     });
     assert.deepEqual(fromMeta, [PROJECT_ROOT]);
     assert.equal(extractWorkspaceFromMeta({ workspace_path: PROJECT_ROOT }), PROJECT_ROOT);
@@ -470,7 +471,7 @@ test('MCP stdio server exercises all 19 tools, search/replace, git commit & gene
       },
       _meta: {
         'antigravity.google/conversation_id': 'conv-test-1',
-        'antigravity.google/workspace_uris': [`file://${PROJECT_ROOT}`],
+        'antigravity.google/workspace_uris': [pathToFileURL(PROJECT_ROOT).href],
       },
     });
     assert.equal(syncUnchanged.result.structuredContent.unchanged, true);
@@ -625,7 +626,7 @@ test('discoverGitRepos and open_sidekick dynamically detect all nested Git repos
   const container = mkdtempSync(join(tmpdir(), 'sidekick-multirepo-'));
   const dataDir = mkdtempSync(join(tmpdir(), 'sidekick-multirepo-data-'));
   try {
-    const repoNames = ['komcad-go', 'komcad-mobile-pimpinan', 'komcad-mobile-publik', 'web-komcad'];
+    const repoNames = ['app-api', 'app-mobile-admin', 'app-mobile-public', 'web-portal'];
     for (const name of repoNames) {
       const repoDir = join(container, name);
       mkdirSync(repoDir, { recursive: true });
@@ -637,10 +638,10 @@ test('discoverGitRepos and open_sidekick dynamically detect all nested Git repos
 
     const discovered = discoverGitRepos(container);
     assert.deepEqual(
-      discovered.map((p) => p.split('/').pop()),
+      discovered.map((p) => basename(p)),
       repoNames,
     );
-    assert.equal(discoverGitRepos(join(container, 'komcad-go')).length, 1);
+    assert.equal(discoverGitRepos(join(container, 'app-api')).length, 1);
 
     // Verify open_sidekick returns all 4 repos in gitRepos when opening parent container
     const child = spawn(process.execPath, [join(PROJECT_ROOT, 'src/server.mjs'), '--data-dir', dataDir], {
@@ -692,11 +693,16 @@ test('discoverGitRepos and open_sidekick dynamically detect all nested Git repos
       );
       assert.ok(sc.gitRepos.every((r) => r.git.isRepo && r.git.branch === 'dev'));
     } finally {
-      child.kill();
+      await new Promise((r) => {
+        if (child.exitCode !== null || child.signalCode !== null) return r();
+        child.once('exit', r);
+        child.kill();
+        setTimeout(r, 1000);
+      });
     }
   } finally {
-    rmSync(container, { recursive: true, force: true });
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(container, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -873,7 +879,9 @@ test('WorkspaceStateStore persists per-project UI sessions, layout sizes, and mu
     assert.equal(sessA.terminalGroups[0].panes.length, 3);
     assert.equal(sessA.terminalGroups[1].panes.length, 3);
     assert.equal(sessA.activeTerminalGroupIdx, 1);
-    assert.equal(extractOsc7Cwd(`ok\x1b]7;file://mac${encodeURI(projB)}\x07prompt`), projB);
+    const osc7Url = pathToFileURL(projB).href.replace('file://', 'file://mac');
+    assert.equal(extractOsc7Cwd(`ok\x1b]7;${osc7Url}\x07prompt`), projB);
+    assert.equal(extractOsc7Cwd(`ok\x1b]7;${pathToFileURL(projB).href}\x07prompt`), projB);
     assert.equal(extractOsc7Cwd('\x1b]7;file://mac/definitely/missing/path\x07'), null);
     assert.equal(sessA.openTabs.length, 4);
     assert.equal(sessA.openTabs[0].pinned, true);

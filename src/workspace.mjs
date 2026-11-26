@@ -8,7 +8,6 @@ import {
   readFileSync,
   readSync,
   readdirSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -21,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { applyPreserveCase } from './highlight.mjs';
 import { collectFileHunks, commitGroupsViaTempIndex } from './split_commit.mjs';
-import { isBinaryBuffer } from './shared.mjs';
+import { isBinaryBuffer, realPath as realpathSync } from './shared.mjs';
 import {
   appendTrailer,
   buildCommitSuggestions,
@@ -2001,7 +2000,7 @@ function hasProjectMarker(dirPath) {
 
 /**
  * Dynamically detects a parent "collection" directory (e.g. ~/Documents, ~/Projects,
- * ~/Documents/riset, ~/Documents/kerjaan/gitlab) that is not a project itself
+ * ~/Documents/work, ~/Projects/org) that is not a project itself
  * (no .git or project marker) but holds multiple distinct project subdirectories.
  */
 function isCollectionDir(dirPath) {
@@ -2069,15 +2068,15 @@ function toLocalDirPath(raw) {
       return null;
     }
   }
-  if (!cleaned.startsWith('/') && !cleaned.startsWith('~')) return null;
+  if (!cleaned.startsWith('/') && !cleaned.startsWith('~') && !/^[A-Za-z]:[/\\]/.test(cleaned)) return null;
   cleaned = expandHome(cleaned);
-  if (!existsSync(cleaned) && /[#?:]/.test(cleaned)) {
-    cleaned = cleaned.replace(/[#?:].*$/, '');
+  if (!existsSync(cleaned)) {
+    cleaned = cleaned.replace(/^([A-Za-z]:)?(.*)$/, (_, drv = '', rest) => drv + rest.replace(/[#?:].*$/, ''));
   }
   try {
     let cur = cleaned;
     const home = homedir();
-    for (let depth = 0; depth < 6 && cur && cur !== '/' && cur !== home; depth++) {
+    for (let depth = 0; depth < 6 && cur && cur !== '/' && cur !== home && !/^[A-Za-z]:[/\\]?$/.test(cur); depth++) {
       if (existsSync(cur)) {
         const real = realpathSync(cur);
         return statSync(real).isDirectory() ? real : dirname(real);
@@ -2323,7 +2322,8 @@ export function inferWorkspacesFromArtifactsDir(artifactsDir) {
     scores.set(root, (scores.get(root) || 0) + weight);
   };
 
-  const absPathRx = new RegExp(`(?:file://)?(${home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/[^\\s"'<>\\)\\]\\}\`\\\\,;]+)`, 'g');
+  const badChars = process.platform === 'win32' ? '\\s"\'<>\\)\\]\\}`,;' : '\\s"\'<>\\)\\]\\}`\\\\,;';
+  const absPathRx = new RegExp(`(?:file://)?(${home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[/\\\\][^${badChars}]+)`, 'g');
   const lines = text.split(/\r?\n/);
 
   for (let i = 0; i < lines.length; i++) {
@@ -2593,8 +2593,8 @@ export async function resolveConversationProjectWorkspaces(
 
 /**
  * Aligns inferred or sub-repo workspaces to their enclosing Antigravity Project root
- * (e.g. a conversation that only touched one sub-repo inside `komcad-2026` resolves to
- * `komcad-2026`), without letting broad parent catch-all folders swallow unrelated child projects.
+ * (e.g. a conversation that only touched one sub-repo inside `monorepo-root` resolves to
+ * `monorepo-root`), without letting broad parent catch-all folders swallow unrelated child projects.
  */
 export function resolveConfiguredProjectWorkspaces(
   roots,
