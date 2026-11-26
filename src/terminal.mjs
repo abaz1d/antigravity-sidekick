@@ -837,6 +837,16 @@ export class TerminalManager {
     const sessionProjectRoots =
       kind === 'local' ? normalizeProjectRoots(projectRoots, sessionProjectKey || spawnCwd) : [];
     const sessionContainerKey = kind === 'local' ? computeContainerKey(sessionProjectRoots) : null;
+    let resolveExited;
+    let exitedSettled = false;
+    const markExited = () => {
+      if (exitedSettled) return;
+      exitedSettled = true;
+      resolveExited?.();
+    };
+    const exitedPromise = new Promise((res) => {
+      resolveExited = res;
+    });
     const session = {
       id,
       kind,
@@ -848,6 +858,7 @@ export class TerminalManager {
       pty: ptyProc,
       alive: true,
       exitCode: null,
+      exitedPromise,
       chunks: [],
       bufferedBytes: 0,
       nextSeq: 0,
@@ -882,6 +893,7 @@ export class TerminalManager {
     ptyProc.onExit(({ exitCode }) => {
       session.alive = false;
       session.exitCode = exitCode ?? 0;
+      markExited();
       this._closeLog(session);
       if (session.kind === 'ssh') {
         if (session.sshState === 'connecting') {
@@ -988,6 +1000,18 @@ export class TerminalManager {
     } catch {
       // Already exited
     }
+    if (process.platform === 'win32' && session.pty?.pid) {
+      // If killed mid-ConPTY startup on Windows, terminate the child pid if onExit has not fired promptly
+      const fallback = setTimeout(() => {
+        try {
+          process.kill(session.pty.pid);
+        } catch {
+          // Already exited
+        }
+      }, 300);
+      fallback.unref?.();
+      session.exitedPromise?.then(() => clearTimeout(fallback));
+    }
     for (const client of session.clients) {
       try {
         client.close();
@@ -1017,6 +1041,7 @@ export class TerminalManager {
   }
 
   disposeAll() {
+    const exited = [...this.sessions.values()].map((s) => s.exitedPromise).filter(Boolean);
     for (const id of [...this.sessions.keys()]) {
       this.closeSession(id);
     }
@@ -1039,5 +1064,14 @@ export class TerminalManager {
     this.wsPort = null;
     this.wsOrigin = null;
     this.wsStartPromise = null;
+    if (!exited.length) return Promise.resolve();
+    let timer;
+    return Promise.race([
+      Promise.allSettled(exited),
+      new Promise((res) => {
+        timer = setTimeout(res, 3000);
+        timer.unref?.();
+      }),
+    ]).finally(() => clearTimeout(timer));
   }
 }

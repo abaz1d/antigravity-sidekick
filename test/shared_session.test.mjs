@@ -1,6 +1,7 @@
 // One Sidekick UI session per project folder, shared by every conversation's panel.
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -153,8 +154,8 @@ test('TerminalManager.openSession reuses exact live sessionId before projectRoot
     assert.equal(attached.reused, true);
     assert.equal(attached.sessionId, s2.sessionId);
   } finally {
-    tm.disposeAll();
-    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    await tm.disposeAll();
+    await rm(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
   }
 });
 
