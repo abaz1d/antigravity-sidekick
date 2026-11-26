@@ -2,6 +2,57 @@
 
 Lightweight Antigravity IDE-style right-sidebar developer workbench running directly inside Antigravity Desktop's side panel as an MCP App.
 
+![Sidekick — Right-sidebar IDE workbench in Antigravity Desktop](docs/screenshots/01_explorer_editor.webp)
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Source Control &amp; Commit Graph</strong><br />
+      <img src="docs/screenshots/13_source_control_git.webp" alt="Source Control, Diff Editor, and Commit Graph" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Database Monitor &amp; SQL Grid</strong><br />
+      <img src="docs/screenshots/04_database_sql.webp" alt="Database Monitor with PostgreSQL query runner and editable grid" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>API Client (<code>.bru</code> Collections)</strong><br />
+      <img src="docs/screenshots/10_api_client.webp" alt="Postman-style API Client backed by Bruno .bru files" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Services, Listening Ports &amp; Docker</strong><br />
+      <img src="docs/screenshots/03_services_ports.webp" alt="Tasks, Listening TCP Ports, and Docker Containers" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>SSH Hosts, Snippets &amp; Terminal</strong><br />
+      <img src="docs/screenshots/06_ssh_privacy_off.webp" alt="SSH Hosts, Command Snippets, and SSH Terminal" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>WireGuard VPN Manager (macOS)</strong><br />
+      <img src="docs/screenshots/07_vpn_privacy_off.webp" alt="WireGuard VPN tunnel manager" />
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>More screenshots: Search, Terminal Drawer, Welcome Switcher, Privacy Mode &amp; macOS Menu Bar VPN</summary>
+
+| View | Preview |
+| :--- | :--- |
+| **Search** — Streaming ripgrep across workspace | ![Search view](docs/screenshots/02_search.webp) |
+| **Terminal Drawer** — Split PTY terminal with Explorer | ![Integrated Terminal Drawer](docs/screenshots/11_terminal_drawer.webp) |
+| **Welcome &amp; Workspaces** — Multi-workspace launcher | ![Welcome and Workspace Switcher](docs/screenshots/09_welcome_workspaces.webp) |
+| **Privacy Mode (SSH)** — Share-screen masking for hosts &amp; snippets | ![SSH Hosts with Privacy Mode enabled](docs/screenshots/05_ssh_privacy_on.webp) |
+| **Privacy Mode (VPN)** — Share-screen masking for keys &amp; endpoints | ![WireGuard VPN with Privacy Mode enabled](docs/screenshots/08_vpn_privacy_on.webp) |
+| **macOS Menu Bar VPN** — Native menu bar status &amp; quick toggle | ![macOS Menu Bar VPN Dropdown](docs/screenshots/12_menubar_vpn.webp) |
+
+</details>
+
 ## Features
 
 - **Right-aligned Sidebar + Activity Bar** matching Antigravity IDE's Dark and Light themes (`Explorer`, `Search`, `Source Control`, `SSH Hosts & SFTP`, `WireGuard VPN`, `API Client`, `Database Monitor`, `Services & Tasks`, and `Folder Switcher`).

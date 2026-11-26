@@ -126,7 +126,9 @@ for (const extPath of extensionDirs()) {
     const file = join(extPath, g.path);
     if (!existsSync(file)) continue;
     grammars[g.scopeName] = JSON.stringify(JSON.parse(readFileSync(file, 'utf-8')));
-    const prev = scopes.findIndex((s) => s.scopeName === g.scopeName);
+    const prev = scopes.findIndex(
+      (s) => s.scopeName === g.scopeName && s.language === (g.language || undefined),
+    );
     if (prev >= 0) scopes.splice(prev, 1);
     scopes.push({
       scopeName: g.scopeName,

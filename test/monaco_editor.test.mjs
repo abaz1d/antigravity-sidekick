@@ -82,6 +82,10 @@ test('vendored VS Code assets carry the IDE themes, grammars and language config
   const ts = assets.languages.find((l) => l.id === 'typescript');
   assert.ok(ts.extensions.includes('.ts'));
   assert.ok(ts.configuration?.comments?.lineComment);
+  for (const id of ['ini', 'go.mod', 'dockercompose', 'prompt', 'instructions']) {
+    const scope = assets.scopes.find((s) => s.language === id);
+    assert.ok(scope && typeof assets.grammars[scope.scopeName] === 'string', `${id} keeps its TextMate scope`);
+  }
 });
 
 // ---- Monaco diff editor: line changes → git patch regions ----

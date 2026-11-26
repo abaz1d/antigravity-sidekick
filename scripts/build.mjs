@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
@@ -62,6 +62,24 @@ const html = template
 // IDE's TextMate grammars do the coloring, exactly as in VS Code.
 async function buildEditorPayload() {
   const monacoDir = join(root, 'node_modules/monaco-editor/esm/vs');
+  const assetsPath = join(root, 'vendor/vscode/assets.json.gz');
+  const assets = existsSync(assetsPath) ? gunzipSync(readFileSync(assetsPath)).toString('utf-8') : '{"themes":null}';
+  let parsedAssets = null;
+  try {
+    parsedAssets = JSON.parse(assets);
+  } catch {}
+  const tmLangs = new Set(['coffee', 'pug', 'shell', 'apex']);
+  for (const s of parsedAssets?.scopes || []) {
+    if (s.language && parsedAssets?.grammars?.[s.scopeName]) tmLangs.add(s.language);
+  }
+  const defsDir = join(monacoDir, 'languages/definitions');
+  const extraLangImports = existsSync(defsDir)
+    ? readdirSync(defsDir)
+        .filter((d) => !tmLangs.has(d) && existsSync(join(defsDir, d, 'register.js')))
+        .sort()
+        .map((d) => `import 'monaco-esm/languages/definitions/${d}/register.js';`)
+    : [];
+
   const mainSrc = readFileSync(join(monacoDir, 'editor/editor.main.js'), 'utf-8');
   const skip = /monaco-lsp-client|languages\/features\/|languages\/definitions\/|gpu\/browser|^export /;
   const imports = mainSrc
@@ -71,6 +89,7 @@ async function buildEditorPayload() {
   const entry = [
     ...imports,
     "import * as api from 'monaco-esm/editor/editor.api.js';",
+    ...extraLangImports,
     `import { boot } from ${JSON.stringify(join(root, 'src/ui/monaco/runtime.mjs'))};`,
     'globalThis.__skMonacoBoot = (assets) => boot(api, assets);',
   ].join('\n');
@@ -94,8 +113,6 @@ async function buildEditorPayload() {
     .replace(/font-family:\s*"?codicon"?\s*;/g, 'font-family:"sk-monaco-codicon";')
     .replace(/\.codicon\[class\*=(['"]?)codicon-\1\]/g, ".sk-monaco-host .codicon[class*='codicon-']")
     .replace(/(16px\/1\s+)codicon\b/g, '$1"sk-monaco-codicon"');
-  const assetsPath = join(root, 'vendor/vscode/assets.json.gz');
-  const assets = existsSync(assetsPath) ? gunzipSync(readFileSync(assetsPath)).toString('utf-8') : '{"themes":null}';
   const code = `(()=>{const s=document.createElement('style');s.id='skMonacoCss';s.textContent=${JSON.stringify(editorCss)};document.head.appendChild(s)})();\n${js}`;
   const payload = `${code}\n/*__SK_ASSETS__*/\n${assets}`;
   return { b64: gzipSync(payload, { level: 9 }).toString('base64'), rawKb: payload.length / 1024 };
