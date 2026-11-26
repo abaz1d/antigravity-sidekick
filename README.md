@@ -1,8 +1,11 @@
-# Sidekick
-
-Lightweight Antigravity IDE-style right-sidebar developer workbench running directly inside Antigravity Desktop's side panel as an MCP App.
-
-![Sidekick — Right-sidebar IDE workbench in Antigravity Desktop](docs/screenshots/01_explorer_editor.webp)
+<div align="center">
+  <img src="assets/logo.svg" alt="Sidekick logo" width="84" height="84" />
+  <h1>Sidekick</h1>
+  <p>Lightweight Antigravity IDE-style right-sidebar developer workbench running directly inside Antigravity Desktop's side panel as an MCP App.</p>
+  <p>
+    <img src="docs/screenshots/09_welcome_workspaces.webp" alt="Sidekick — Startup Welcome & Multi-Workspace Launcher in Antigravity Desktop" />
+  </p>
+</div>
 
 ## Screenshots
 
@@ -40,13 +43,13 @@ Lightweight Antigravity IDE-style right-sidebar developer workbench running dire
 </table>
 
 <details>
-<summary>More screenshots: Search, Terminal Drawer, Welcome Switcher, Privacy Mode &amp; macOS Menu Bar VPN</summary>
+<summary>More screenshots: Explorer &amp; Editor, Search, Terminal Drawer, Privacy Mode &amp; macOS Menu Bar VPN</summary>
 
 | View | Preview |
 | :--- | :--- |
+| **Explorer &amp; Editor** — File tree, Monaco editor &amp; GitLens blame | ![Explorer and Code Editor](docs/screenshots/01_explorer_editor.webp) |
 | **Search** — Streaming ripgrep across workspace | ![Search view](docs/screenshots/02_search.webp) |
 | **Terminal Drawer** — Split PTY terminal with Explorer | ![Integrated Terminal Drawer](docs/screenshots/11_terminal_drawer.webp) |
-| **Welcome &amp; Workspaces** — Multi-workspace launcher | ![Welcome and Workspace Switcher](docs/screenshots/09_welcome_workspaces.webp) |
 | **Privacy Mode (SSH)** — Share-screen masking for hosts &amp; snippets | ![SSH Hosts with Privacy Mode enabled](docs/screenshots/05_ssh_privacy_on.webp) |
 | **Privacy Mode (VPN)** — Share-screen masking for keys &amp; endpoints | ![WireGuard VPN with Privacy Mode enabled](docs/screenshots/08_vpn_privacy_on.webp) |
 | **macOS Menu Bar VPN** — Native menu bar status &amp; quick toggle | ![macOS Menu Bar VPN Dropdown](docs/screenshots/12_menubar_vpn.webp) |
