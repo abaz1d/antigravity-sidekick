@@ -879,6 +879,19 @@ select {
   color: var(--sk-statusbar-hover-fg);
 }
 
+.status-item.status-update {
+  height: 18px;
+  line-height: 18px;
+  background: var(--sk-badge-bg);
+  color: var(--sk-badge-fg);
+}
+
+.status-item.status-update:hover {
+  background: var(--sk-badge-bg);
+  color: var(--sk-badge-fg);
+  filter: brightness(1.1);
+}
+
 .status-muted {
   color: var(--sk-statusbar-fg);
 }

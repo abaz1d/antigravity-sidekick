@@ -3489,6 +3489,26 @@ textarea:focus-visible,
   background: var(--sk-selected);
 }
 
+.status-item.status-update {
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 3px;
+  background: var(--sk-badge-bg);
+  color: var(--sk-badge-fg);
+  font-weight: 500;
+}
+
+.status-item.status-update:hover {
+  background: var(--sk-badge-bg);
+  color: var(--sk-badge-fg);
+  filter: brightness(1.1);
+}
+
+.status-item.status-update.is-updating .codicon {
+  animation: sk-boot-spin 0.8s linear infinite;
+}
+
 /* Status Bar WireGuard / VPN Indicator (real scutil state, zero glow/pulse) */
 .status-vpn {
   gap: 6px;
@@ -6772,6 +6792,12 @@ select.db-field-input {
 
 .settings-row-control {
   flex-shrink: 0;
+}
+
+.settings-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .settings-select {

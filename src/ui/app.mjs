@@ -427,6 +427,9 @@ const settingsCtrl = createSettingsController({
   onSettingsChange: (s) => applySettingsToUi(s),
   persistSettings: (s) => callTool('sidekick_settings', { action: 'save', settings: s }).catch(() => {}),
   onReloadPlugin: () => reloadPlugin({ rebuild: true, restartServer: true }),
+  getUpdateState: () => updateState,
+  onCheckUpdate: () => checkForUpdates({ force: true, silent: false }),
+  onUpdatePlugin: () => updatePlugin(),
   renderAll: () => renderAll(),
   showToast,
 });
@@ -2092,6 +2095,177 @@ async function refreshWorkspace() {
 }
 
 let reloadingPlugin = false;
+let updateState = {
+  checking: false,
+  updating: false,
+  updateAvailable: false,
+  canSelfUpdate: false,
+  dirty: false,
+  mode: 'unknown',
+  currentVersion: '',
+  remoteVersion: '',
+  localSha: null,
+  remoteSha: null,
+  behindCount: 0,
+  latestSummary: '',
+  checkedAt: 0,
+  error: null,
+};
+let lastAnnouncedUpdateKey = null;
+
+function renderUpdateIndicator() {
+  const btn = $('statusUpdate');
+  const labelEl = $('statusUpdateLabel');
+  if (btn) {
+    const show = Boolean(updateState.updateAvailable || updateState.updating);
+    btn.hidden = !show;
+    btn.disabled = Boolean(updateState.updating);
+    btn.classList.toggle('is-updating', Boolean(updateState.updating));
+    if (labelEl) {
+      labelEl.textContent = updateState.updating ? 'Updating…' : 'Update';
+    }
+    const target = updateState.remoteSha || (updateState.remoteVersion ? `v${updateState.remoteVersion}` : 'latest');
+    const summary = updateState.latestSummary ? `: ${updateState.latestSummary}` : '';
+    btn.title = updateState.updating
+      ? 'Updating Sidekick…'
+      : updateState.dirty
+        ? `Update available (${target}${summary}) — commit or stash local changes first`
+        : `Update Sidekick to ${target}${summary} — Click to update & reload`;
+  }
+  if (state.activeTabKey === 'settings') {
+    renderViewer();
+  }
+}
+
+async function applyPluginRefreshFlow(res, { verb = 'Reloaded' } = {}) {
+  state.gitLogByWs.clear();
+
+  if (res?.restartScheduled) {
+    showToast('Restarting Sidekick server…');
+    // Calls issued before the restart will never be answered by the old process.
+    await sleep(500);
+    abortPendingToolCalls();
+    await waitForSidekickServer({ previousInstanceId: res.instanceId || null });
+  }
+
+  if (res?.rebuilt || res?.restartScheduled) {
+    showToast('Loading new UI…');
+    const html = await fetchFreshUiHtml();
+    if (html) {
+      hotSwapDocument(html);
+      return true;
+    }
+    const canHttpReload =
+      window.location.protocol === 'http:' || window.location.protocol === 'https:';
+    if (canHttpReload) {
+      saveReloadWorkspacesHint(state.userPinned || state.isGlobalView ? state.workspaces : []);
+      window.location.reload();
+      return true;
+    }
+  }
+
+  // No new document: refresh state in place.
+  if (res?.snapshot) {
+    await applyRefreshedSnapshot(res.snapshot);
+  } else if (state.workspaces.length) {
+    refreshWorkspace();
+  }
+  vpnCtrl.refresh({
+    silent: true,
+    ensureMenuBar: state.activeView === 'vpn' && !state.sidebarCollapsed,
+  });
+  if (state.activeView === 'services') servicesCtrl.refresh({ silent: true });
+  else if (state.activeView === 'hosts') hostsCtrl.refresh?.({ silent: true });
+  else if (state.activeView === 'api') apiCtrl.refresh?.({ silent: true });
+  else if (state.activeView === 'db') dbCtrl.refresh?.({ silent: true });
+  showToast(
+    res?.rebuilt || res?.restartScheduled
+      ? `${verb} — reopen Sidekick to load the new UI`
+      : verb,
+    'success',
+  );
+  return false;
+}
+
+async function checkForUpdates({ force = false, silent = true } = {}) {
+  if (updateState.checking || updateState.updating) return updateState;
+  updateState = { ...updateState, checking: true, error: null };
+  renderUpdateIndicator();
+  try {
+    const res = await callTool('sidekick_check_update', { force }, { timeoutMs: 15000 });
+    updateState = {
+      ...updateState,
+      ...(res || {}),
+      checking: false,
+    };
+    renderUpdateIndicator();
+    if (updateState.updateAvailable) {
+      const key = `${updateState.remoteSha || ''}:${updateState.remoteVersion || ''}`;
+      if (!silent || key !== lastAnnouncedUpdateKey) {
+        lastAnnouncedUpdateKey = key;
+        const target = updateState.remoteSha || (updateState.remoteVersion ? `v${updateState.remoteVersion}` : 'latest');
+        showToast(`Sidekick update available (${target})`, 'info');
+      }
+    } else if (!silent) {
+      if (updateState.error) {
+        showToast(`Could not check for updates: ${updateState.error}`, 'warning');
+      } else {
+        showToast('Sidekick is up to date', 'success');
+      }
+    }
+  } catch (err) {
+    updateState = {
+      ...updateState,
+      checking: false,
+      error: err?.message || 'Update check failed',
+    };
+    renderUpdateIndicator();
+    if (!silent) {
+      showToast(`Update check failed: ${updateState.error}`, 'error');
+    }
+  }
+  return updateState;
+}
+
+async function updatePlugin() {
+  if (updateState.updating || reloadingPlugin) return;
+  if (updateState.dirty) {
+    showToast('Local edits in Sidekick folder block auto-update; commit or stash them first.', 'warning');
+    return;
+  }
+  if (updateState.mode === 'copy') {
+    showToast(
+      `Version v${updateState.remoteVersion || 'latest'} is available — re-run install.sh or install.ps1 to update.`,
+      'info',
+    );
+    return;
+  }
+  updateState = { ...updateState, updating: true };
+  reloadingPlugin = true;
+  renderUpdateIndicator();
+  let swapped = false;
+  try {
+    showToast('Updating Sidekick…');
+    const res = await callTool(
+      'sidekick_update_plugin',
+      {
+        currentWorkspace: state.workspace || undefined,
+        currentWorkspaces: state.workspaces.length ? state.workspaces : undefined,
+        uiSession: serializeUiSession(),
+      },
+      { priority: true, timeoutMs: 120000 },
+    );
+    swapped = await applyPluginRefreshFlow(res, { verb: 'Sidekick updated' });
+  } catch (err) {
+    showToast(`Update failed: ${err.message}`, 'error');
+  } finally {
+    if (!swapped) {
+      reloadingPlugin = false;
+      updateState = { ...updateState, updating: false };
+      renderUpdateIndicator();
+    }
+  }
+}
 
 /** Wait until the (restarted) MCP server answers, optionally with a different instance id. */
 async function waitForSidekickServer({ previousInstanceId = null, deadlineMs = 45000 } = {}) {
@@ -2162,7 +2336,7 @@ function hotSwapDocument(html) {
 }
 
 async function reloadPlugin({ rebuild = true, restartServer = true } = {}) {
-  if (reloadingPlugin) return;
+  if (reloadingPlugin || updateState.updating) return;
   reloadingPlugin = true;
   const btn = $('btnReloadPlugin');
   btn?.classList.add('is-reloading');
@@ -2181,54 +2355,7 @@ async function reloadPlugin({ rebuild = true, restartServer = true } = {}) {
       },
       { priority: true, timeoutMs: 90000 },
     );
-    state.gitLogByWs.clear();
-
-    if (res?.restartScheduled) {
-      showToast('Restarting Sidekick server…');
-      // Calls issued before the restart will never be answered by the old process.
-      await sleep(500);
-      abortPendingToolCalls();
-      await waitForSidekickServer({ previousInstanceId: res.instanceId || null });
-    }
-
-    if (res?.rebuilt || res?.restartScheduled) {
-      showToast('Loading new UI…');
-      const html = await fetchFreshUiHtml();
-      if (html) {
-        swapped = true;
-        hotSwapDocument(html);
-        return;
-      }
-      const canHttpReload =
-        window.location.protocol === 'http:' || window.location.protocol === 'https:';
-      if (canHttpReload) {
-        swapped = true;
-        saveReloadWorkspacesHint(state.userPinned || state.isGlobalView ? state.workspaces : []);
-        window.location.reload();
-        return;
-      }
-    }
-
-    // No new document: refresh state in place.
-    if (res?.snapshot) {
-      await applyRefreshedSnapshot(res.snapshot);
-    } else if (state.workspaces.length) {
-      refreshWorkspace();
-    }
-    vpnCtrl.refresh({
-      silent: true,
-      ensureMenuBar: state.activeView === 'vpn' && !state.sidebarCollapsed,
-    });
-    if (state.activeView === 'services') servicesCtrl.refresh({ silent: true });
-    else if (state.activeView === 'hosts') hostsCtrl.refresh?.({ silent: true });
-    else if (state.activeView === 'api') apiCtrl.refresh?.({ silent: true });
-    else if (state.activeView === 'db') dbCtrl.refresh?.({ silent: true });
-    showToast(
-      res?.rebuilt || res?.restartScheduled
-        ? 'Plugin reloaded — reopen Sidekick to load the new UI'
-        : 'Plugin reloaded',
-      'success',
-    );
+    swapped = await applyPluginRefreshFlow(res, { verb: 'Plugin reloaded' });
   } catch (err) {
     showToast(`Reload failed: ${err.message}`, 'error');
     if (/build failed/i.test(err.message)) console.error(err.message);
@@ -5947,6 +6074,9 @@ function wireEvents() {
   if ($('btnSettings')) {
     $('btnSettings').onclick = () => settingsCtrl.openSettingsTab();
   }
+  if ($('statusUpdate')) {
+    $('statusUpdate').onclick = () => updatePlugin();
+  }
   if ($('statusPrivacy')) {
     $('statusPrivacy').onclick = () => togglePrivacyMode();
   }
@@ -6649,6 +6779,12 @@ async function boot() {
     }, { signal: windowAbort.signal });
     scheduleSync();
     scheduleVpnRefresh();
+    const updateCheckTimer = setTimeout(() => {
+      if (settingsCtrl.getSettings().autoCheckUpdates) {
+        checkForUpdates({ force: false, silent: true });
+      }
+    }, 2500);
+    windowAbort.signal.addEventListener('abort', () => clearTimeout(updateCheckTimer), { once: true });
   } catch (err) {
     initialBootInFlight = false;
     clearTimeout(fallbackReveal);
