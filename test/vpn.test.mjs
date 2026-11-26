@@ -159,11 +159,11 @@ test('parseScutilList and getMenuBarVpnStatus work reliably on macOS', async () 
   const sample = `
 Available network connection services in the current set (*=enabled):
 * (Disconnected)   AAAAAAAA-BBBB-CCCC-DDDD-111111111111 IPSec (com.apple.ikev2) "Office IKEv2" [VPN:com.apple.ikev2]
-* (Connected)      1478AE8D-CA3B-4676-BD8F-0EC85183C68F VPN (com.wireguard.macos) "VPN Naga" [VPN:com.wireguard.macos]
+* (Connected)      1478AE8D-CA3B-4676-BD8F-0EC85183C68F VPN (com.wireguard.macos) "Office WireGuard" [VPN:com.wireguard.macos]
 `;
   const services = parseScutilList(sample);
   assert.equal(services.length, 2);
-  assert.equal(services[0].name, 'VPN Naga');
+  assert.equal(services[0].name, 'Office WireGuard');
   assert.equal(services[0].isWireGuard, true);
   assert.equal(services[0].state, 'connected');
   assert.equal(normalizeVpnState('Reasserting'), 'connecting');
@@ -222,9 +222,9 @@ test('Standalone WireGuard script, scutil-to-conf upgrade, CliSqliteDatabaseSync
     store.writeSaved([
       {
         id: 'wg_legacy123',
-        name: 'VPN Naga',
+        name: 'Office WireGuard',
         hasConf: false,
-        scutilService: 'VPN Naga',
+        scutilService: 'Office WireGuard',
         scutilSubtype: 'com.wireguard.macos',
         interface: { publicKey: '', addresses: [], dns: [], listenPort: null, mtu: null },
         peers: [],
@@ -232,7 +232,7 @@ test('Standalone WireGuard script, scutil-to-conf upgrade, CliSqliteDatabaseSync
     ]);
     const kp = generateWireGuardKeyPair();
     const upgraded = store.saveTunnel({
-      name: 'VPN Naga',
+      name: 'Office WireGuard',
       confText: `[Interface]\nPrivateKey = ${kp.privateKey}\nAddress = 10.9.0.2/32\n`,
     });
     createdId = upgraded.id;
@@ -244,32 +244,43 @@ test('Standalone WireGuard script, scutil-to-conf upgrade, CliSqliteDatabaseSync
     rmSync(dataDir, { recursive: true, force: true });
   }
 
-  // 3. CliSqliteDatabaseSync fallback via /usr/bin/sqlite3 -json
-  const dbDir = mkdtempSync(join(tmpdir(), 'sidekick-clisqlite-'));
-  try {
-    const dbPath = join(dbDir, 'test.sqlite');
-    const cliDb = new CliSqliteDatabaseSync(dbPath);
-    await cliDb.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);');
-    const ins = await cliDb.prepare('INSERT INTO items (label) VALUES (?)').run('hello');
-    assert.equal(ins.changes, 1);
-    assert.equal(ins.lastInsertRowid, 1);
-    const row = await cliDb.prepare('SELECT id, label FROM items WHERE id = ?').get(1);
-    assert.deepEqual(row, { id: 1, label: 'hello' });
-    cliDb.close();
-  } finally {
-    rmSync(dbDir, { recursive: true, force: true });
+  // 3. CliSqliteDatabaseSync fallback via sqlite3 CLI when available
+  const sqliteBin =
+    process.platform !== 'win32' && existsSync('/usr/bin/sqlite3')
+      ? '/usr/bin/sqlite3'
+      : process.platform === 'win32'
+        ? 'sqlite3.exe'
+        : 'sqlite3';
+  if (spawnSync(sqliteBin, ['--version'], { stdio: 'ignore' }).status === 0) {
+    const dbDir = mkdtempSync(join(tmpdir(), 'sidekick-clisqlite-'));
+    try {
+      const dbPath = join(dbDir, 'test.sqlite');
+      const cliDb = new CliSqliteDatabaseSync(dbPath);
+      await cliDb.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);');
+      const ins = await cliDb.prepare('INSERT INTO items (label) VALUES (?)').run('hello');
+      assert.equal(ins.changes, 1);
+      assert.equal(ins.lastInsertRowid, 1);
+      const row = await cliDb.prepare('SELECT id, label FROM items WHERE id = ?').get(1);
+      assert.deepEqual(row, { id: 1, label: 'hello' });
+      cliDb.close();
+    } finally {
+      rmSync(dbDir, { recursive: true, force: true });
+    }
   }
 
   // 4. ensureStandardPath & isBinaryBuffer
-  const fakeEnv = { PATH: '/usr/bin:/bin' };
-  const mergedPath = ensureStandardPath(fakeEnv);
-  assert.ok(mergedPath.includes('/opt/homebrew/bin'));
+  assert.ok(ensureStandardPath({ PATH: '/usr/bin:/bin' }, { platform: 'darwin' }).includes('/opt/homebrew/bin'));
+  assert.ok(ensureStandardPath({ PATH: '/usr/bin:/bin' }, { platform: 'linux' }).includes('/usr/local/bin'));
+  assert.ok(ensureStandardPath({ PATH: 'C:\\Windows\\System32' }, { platform: 'win32' }).includes('\\System32\\OpenSSH'));
   assert.equal(isBinaryBuffer(Buffer.from('hello world', 'utf-8')), false);
   assert.equal(isBinaryBuffer(Buffer.from([0x68, 0x00, 0x69])), true);
 
   // 5. createScriptPtyAdapter fallback
   const adapter = createScriptPtyAdapter();
-  const proc = adapter.spawn('/bin/echo', ['pty-fallback-ok'], { cols: 80, rows: 24 });
+  const proc = adapter.spawn(process.execPath, ['-e', "process.stdout.write('pty-fallback-ok\\n')"], {
+    cols: 80,
+    rows: 24,
+  });
   let output = '';
   const exitCode = await new Promise((resolve) => {
     proc.onData((chunk) => {
@@ -687,7 +698,10 @@ test('controlTunnel refuses to start a WireGuard profile that has no Peer/Addres
   const store = new TunnelStore(dataDir);
   const saved = store.saveTunnel({ name: 'empty-wg', confText: store.newEmptyDraft().confText });
   try {
-    await assert.rejects(() => store.controlTunnel({ id: saved.id, mode: 'start' }), /no \[Peer\] or Address/);
+    await assert.rejects(
+      () => store.controlTunnel({ id: saved.id, mode: 'start' }),
+      process.platform === 'darwin' ? /no \[Peer\] or Address/ : /only supported on macOS/,
+    );
   } finally {
     deleteTunnelConfSecret(saved.id);
     rmSync(dataDir, { recursive: true, force: true });
