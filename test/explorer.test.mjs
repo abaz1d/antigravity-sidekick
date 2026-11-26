@@ -147,7 +147,7 @@ test('macOS trash goes through NSFileManager (osascript JXA) with the resulting 
     assert.equal(calls[0].cmd, '/usr/bin/osascript');
     assert.deepEqual(calls[0].args.slice(0, 2), ['-l', 'JavaScript']);
     assert.match(calls[0].args[3], /trashItemAtURLResultingItemURLError/);
-    assert.ok(calls[0].args[calls[0].args.length - 1].endsWith('/ws/x.md'));
+    assert.ok(calls[0].args[calls[0].args.length - 1].replaceAll('\\', '/').endsWith('/ws/x.md'));
     assert.equal(res.trashed[0].trashPath, '/Users/me/.Trash/x.md');
     assert.ok(res.trashed[0].backupId);
   } finally {

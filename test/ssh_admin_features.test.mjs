@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, chmodSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -19,12 +19,18 @@ function withHome(fn) {
   return async () => {
     const home = mkdtempSync(join(tmpdir(), 'sk-home-'));
     mkdirSync(join(home, '.ssh'), { recursive: true, mode: 0o700 });
-    const prev = process.env.HOME;
+    const prevHome = process.env.HOME;
+    const prevProfile = process.env.USERPROFILE;
     process.env.HOME = home;
+    process.env.USERPROFILE = home;
     try {
       await fn(home);
     } finally {
-      process.env.HOME = prev;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevProfile;
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   };
 }
@@ -98,7 +104,9 @@ test('known_hosts: lists fingerprints, hides hashed names, and removes only the 
 test('key generation and import write private keys with 0600 and reject unsafe names', withHome(async (home) => {
   const gen = await generateSshKey({ name: 'sk_test', type: 'ed25519', comment: 't' });
   assert.match(gen.publicKey, /^ssh-ed25519 /);
-  assert.equal(statSync(join(home, '.ssh', 'sk_test')).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(join(home, '.ssh', 'sk_test')).mode & 0o777, 0o600);
+  }
   await assert.rejects(generateSshKey({ name: 'sk_test' }), /already exists/);
   await assert.rejects(generateSshKey({ name: '../escape' }), /may use letters/);
   await assert.rejects(generateSshKey({ name: 'config' }), /may use letters|config/);
@@ -109,7 +117,9 @@ test('key generation and import write private keys with 0600 and reject unsafe n
   const priv = readFileSync(join(srcDir, 'k'), 'utf-8');
   const imp = await importSshKey({ name: 'imported', privateKeyText: priv });
   assert.match(imp.publicKey, /^ssh-ed25519 /);
-  assert.equal(statSync(join(home, '.ssh', 'imported')).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(join(home, '.ssh', 'imported')).mode & 0o777, 0o600);
+  }
   await assert.rejects(importSshKey({ name: 'nope', privateKeyText: 'hello' }), /does not look like a private key/);
   assert.equal(existsSync(join(home, '.ssh', 'nope')), false);
 }));

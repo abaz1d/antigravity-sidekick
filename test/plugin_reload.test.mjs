@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
+import { realPath as realpathSync } from '../src/shared.mjs';
 import {
   applyPluginUpdate,
   buildRefreshMcpUrl,
@@ -216,9 +217,14 @@ test('MCP stdio server serves sidekick_reload_plugin and refreshes snapshot clea
     assert.ok(names.includes('sidekick_check_update'));
     assert.ok(names.includes('sidekick_update_plugin'));
   } finally {
-    child.kill();
-    rmSync(dataDir, { recursive: true, force: true });
-    rmSync(proj, { recursive: true, force: true });
+    await new Promise((r) => {
+      if (child.exitCode !== null || child.signalCode !== null) return r();
+      child.once('exit', r);
+      child.kill();
+      setTimeout(r, 1000);
+    });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(proj, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 

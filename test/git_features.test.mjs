@@ -37,6 +37,7 @@ function repo() {
   g('config', 'user.email', 't@e.st');
   g('config', 'user.name', 'Tester');
   g('config', 'commit.gpgsign', 'false');
+  g('config', 'core.autocrlf', 'false');
   return { dir, g };
 }
 

@@ -12,7 +12,6 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -21,6 +20,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { realPath as realpathSync } from './shared.mjs';
 import { resolveInsideWorkspace, resolveWorkspaceRoot } from './workspace.mjs';
 
 const execFileAsync = promisify(execFile);

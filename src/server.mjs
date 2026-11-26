@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, readFileSync, realpathSync, statSync, watch, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -165,7 +165,7 @@ import {
   rebuildPluginUi,
   refreshMcpServer,
 } from './plugin_reload.mjs';
-import { DEFAULT_DATA_DIR, checkPlatformDependencies, friendlyCliError } from './shared.mjs';
+import { DEFAULT_DATA_DIR, checkPlatformDependencies, friendlyCliError, realPath as realpathSync } from './shared.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://sidekick/app.html';
@@ -647,9 +647,10 @@ export class WorkspaceWatchPool {
     entry = { watchers: [], dirty: true, lastSnapshotAt: 0, watched: false, scanning: false, selfWriteUntil: 0 };
     const markDirty = (_event, filename) => {
       if (this._ignoreEvent(filename)) return;
-      // Our own `git status` may refresh .git/index; that is not a change, and re-arming on it would
-      // make every idle poll rescan forever. Index writes from outside (git add in a terminal) still count.
-      if ((entry.scanning || Date.now() < entry.selfWriteUntil) && /^(\.git[\\/])?index(\.lock)?$/.test(String(filename || ''))) return;
+      // Our own `git status` may refresh .git/index (and emit `.git` dir mtime events on Windows);
+      // that is not a user edit, while external `git add` outside the scan window still counts.
+      const norm = String(filename || '').replace(/\\/g, '/');
+      if ((entry.scanning || Date.now() < entry.selfWriteUntil) && (norm === '.git' || /^(\.git\/)?index(\.lock)?$/.test(norm))) return;
       entry.dirty = true;
     };
     const onError = () => {
@@ -725,7 +726,7 @@ export class WorkspaceWatchPool {
         entry.lastSnapshotAt = now;
         entry.scanning = false;
         // fs events are delivered asynchronously: keep ignoring our own index refresh briefly
-        entry.selfWriteUntil = Date.now() + 400;
+        entry.selfWriteUntil = Date.now() + 800;
       }
     }
   }

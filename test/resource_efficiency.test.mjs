@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { shouldRunInProcess } from '../bin/sidekick-server.mjs';
 import { WorkspaceWatchPool, computeRootsSignature } from '../src/server.mjs';
+import { realPath } from '../src/shared.mjs';
 
 const ROOT = resolve(fileURLToPath(import.meta.url), '../..');
 
@@ -15,6 +16,7 @@ function initTempGitRepo(prefix = 'sk-res-repo-') {
   execFileSync('git', ['init', '-q'], { cwd: dir });
   execFileSync('git', ['config', 'user.email', 'bench@example.com'], { cwd: dir });
   execFileSync('git', ['config', 'user.name', 'Bench'], { cwd: dir });
+  execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: dir });
   writeFileSync(join(dir, 'README.md'), '# hello\n');
   execFileSync('git', ['add', '.'], { cwd: dir });
   execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
@@ -63,10 +65,13 @@ function startMcpClient(entryScript, dataDir) {
 }
 
 test('WorkspaceWatchPool short-circuits clean roots, wakes on file edits, ignores noise, and respects TTL', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'sk-watch-'));
+  const dir = realPath(mkdtempSync(join(tmpdir(), 'sk-watch-')));
   const pool = new WorkspaceWatchPool({ fallbackMs: 5000 });
   try {
     const t0 = 1000;
+    pool.beginSnapshot([dir]);
+    // Let OS recursive watcher registration & initial mkdir FSEvents settle before baseline snapshot
+    await new Promise((r) => setTimeout(r, 200));
     pool.beginSnapshot([dir]);
     pool.finishSnapshot([dir], 'sig-1', t0);
 
@@ -83,7 +88,7 @@ test('WorkspaceWatchPool short-circuits clean roots, wakes on file edits, ignore
 
     // Real file creation flips dirty flag via fs.watch
     writeFileSync(join(dir, 'changed.txt'), 'hi\n');
-    const deadline = Date.now() + 1500;
+    const deadline = Date.now() + 4000;
     while (pool.isClean([dir], 'sig-1', t0 + 200) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -161,7 +166,7 @@ test('sidekick_sync skips redundant git scans while idle and immediately detects
     // Real file edit in workspace must be detected by non-forced sidekick_sync
     writeFileSync(join(realRepo, 'added.txt'), 'hello\n');
     let detected = null;
-    const deadline = Date.now() + 2000;
+    const deadline = Date.now() + 4000;
     while (Date.now() < deadline) {
       const res = await rpc('tools/call', {
         name: 'sidekick_sync',
@@ -184,9 +189,14 @@ test('sidekick_sync skips redundant git scans while idle and immediately detects
       'detected snapshot must include added.txt in git unstaged list',
     );
   } finally {
-    child.kill();
-    rmSync(dataDir, { recursive: true, force: true });
-    rmSync(repo, { recursive: true, force: true });
+    await new Promise((r) => {
+      if (child.exitCode !== null || child.signalCode !== null) return r();
+      child.once('exit', r);
+      child.kill();
+      setTimeout(r, 1000);
+    });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

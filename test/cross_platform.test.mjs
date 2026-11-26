@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { findSupportedNode, isElectronHostBinary, parseNodeMajor } from '../bin/sidekick-server.mjs';
 import { parseNetstatOutput, parseSsOutput } from '../src/services.mjs';
-import { ensureStandardPath, checkPlatformDependencies, friendlyCliError } from '../src/shared.mjs';
+import { ensureStandardPath, checkPlatformDependencies, friendlyCliError, realPath } from '../src/shared.mjs';
 import { resolveDefaultShell, resolveSshBinary } from '../src/terminal.mjs';
 
 test('launcher parses Node versions and enforces Node >= 22', () => {
@@ -151,4 +151,15 @@ test('checkPlatformDependencies and friendlyCliError report clear install hints'
 
   const err = friendlyCliError(Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' }), 'docker', 'Install Docker.');
   assert.match(err.message, /docker is not installed.*Install Docker/);
+});
+
+test('realPath resolves existing directories cleanly and throws ENOENT for missing targets', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sk-realpath-'));
+  try {
+    const canonical = realPath(dir);
+    assert.equal(realPath(canonical), canonical);
+    assert.throws(() => realPath(join(dir, 'does-not-exist')), { code: 'ENOENT' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

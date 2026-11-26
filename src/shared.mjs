@@ -1,7 +1,17 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+
+/** Canonical real path that expands Windows 8.3 short names with realpathSync fallback. */
+export function realPath(targetPath) {
+  try {
+    return typeof realpathSync.native === 'function' ? realpathSync.native(targetPath) : realpathSync(targetPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR' || err?.code === 'EACCES') throw err;
+    return realpathSync(targetPath);
+  }
+}
 
 export const DEFAULT_DATA_DIR = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'sidekick');
 export const MACOS_STANDARD_PATH =

@@ -536,8 +536,13 @@ test('MCP stdio server serves sidekick_db tool end-to-end over JSON-RPC', async 
     });
     assert.equal(delRes.result.isError, true);
   } finally {
-    child.kill();
-    rmSync(tmp, { recursive: true, force: true });
+    await new Promise((r) => {
+      if (child.exitCode !== null || child.signalCode !== null) return r();
+      child.once('exit', r);
+      child.kill();
+      setTimeout(r, 1000);
+    });
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

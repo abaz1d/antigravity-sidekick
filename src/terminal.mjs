@@ -1,13 +1,13 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { chmodSync, createWriteStream, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { chmodSync, createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findOnPath, isKeychainAvailable } from './shared.mjs';
+import { findOnPath, isKeychainAvailable, realPath as realpathSync } from './shared.mjs';
 import { expandTilde, filterSshOptions, hostOptionArgs, KEYCHAIN_SERVICE, validateHostFields } from './ssh_hosts.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -32,7 +32,8 @@ export function extractOsc7Cwd(data) {
   while ((m = re.exec(data)) !== null) last = m[1];
   if (!last) return null;
   try {
-    const decoded = decodeURIComponent(last).replace(/\/+$/, '') || '/';
+    let decoded = decodeURIComponent(last).replace(/^\/([A-Za-z]:)(?=$|[/\\])/, '$1');
+    decoded = /^[A-Za-z]:/.test(decoded) ? resolve(decoded) : decoded.replace(/\/+$/, '') || '/';
     return existsSync(decoded) && statSync(decoded).isDirectory() ? decoded : null;
   } catch {
     return null;
@@ -57,14 +58,14 @@ function computeContainerKey(normRoots) {
   if (!Array.isArray(normRoots) || normRoots.length < 2) return null;
   const home = normalizeProjectKey(homedir());
   const firstParent = dirname(normRoots[0]);
-  if (!firstParent || firstParent === '/' || firstParent === home) return null;
+  if (!firstParent || firstParent === '/' || firstParent === home || /^[A-Za-z]:[/\\]?$/.test(firstParent)) return null;
   return normRoots.every((r) => dirname(r) === firstParent) ? firstParent : null;
 }
 
 function isTopLevelUserDir(dirPath) {
   const norm = normalizeProjectKey(dirPath);
   const home = normalizeProjectKey(homedir());
-  if (!norm || norm === '/' || norm === home) return true;
+  if (!norm || norm === '/' || norm === home || /^[A-Za-z]:[/\\]?$/.test(norm)) return true;
   const blocked = new Set([
     normalizeProjectKey(join(home, 'Documents')),
     normalizeProjectKey(join(home, 'Desktop')),
@@ -99,14 +100,14 @@ export function resolveTerminalDefaultCwd({
     const singleRoot = normConfigured[0];
     if (
       !isTopLevelUserDir(singleRoot) &&
-      normWs.every((w) => w === singleRoot || w.startsWith(`${singleRoot}/`))
+      normWs.every((w) => w === singleRoot || w.startsWith(`${singleRoot}${sep}`))
     ) {
       return singleRoot;
     }
   }
 
   const outermost = normWs.find((cand) =>
-    normWs.every((w) => w === cand || w.startsWith(`${cand}/`)),
+    normWs.every((w) => w === cand || w.startsWith(`${cand}${sep}`)),
   );
   if (outermost) return outermost;
 
@@ -125,7 +126,7 @@ function sessionMatchesRoots(session, targetRoots, targetContainer) {
   const sessRoots = normalizeProjectRoots(session.projectRoots, session.projectKey || session.cwd);
   for (const sr of sessRoots) {
     for (const tr of targetRoots) {
-      if (sr === tr || sr.startsWith(`${tr}/`) || tr.startsWith(`${sr}/`)) {
+      if (sr === tr || sr.startsWith(`${tr}${sep}`) || tr.startsWith(`${sr}${sep}`)) {
         return true;
       }
     }

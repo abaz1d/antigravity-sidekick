@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -18,7 +18,7 @@ import {
 } from '../src/ssh_hosts.mjs';
 import { TerminalManager, classifySshChunk, resolveTerminalDefaultCwd } from '../src/terminal.mjs';
 import { SftpManager } from '../src/sftp.mjs';
-import { isKeychainAvailable } from '../src/shared.mjs';
+import { isKeychainAvailable, realPath as realpathSync } from '../src/shared.mjs';
 
 const HAS_SECRET_STORE = isKeychainAvailable();
 
@@ -405,7 +405,7 @@ test('MCP stdio server exposes WS CSP connectDomains on ui resource and serves P
         arguments: { action: 'close', sessionId: sOther.result.structuredContent.sessionId },
       });
     } finally {
-      rmSync(baseDir, { recursive: true, force: true });
+      rmSync(baseDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
     }
 
     const closeTerm = await rpc('tools/call', {
@@ -422,8 +422,13 @@ test('MCP stdio server exposes WS CSP connectDomains on ui resource and serves P
     assert.ok(!sftpLocal.result.isError);
     assert.ok(sftpLocal.result.structuredContent.entries.some((e) => e.name === 'package.json'));
   } finally {
-    child.kill();
-    rmSync(dataDir, { recursive: true, force: true });
+    await new Promise((r) => {
+      if (child.exitCode !== null || child.signalCode !== null) return r();
+      child.once('exit', r);
+      child.kill();
+      setTimeout(r, 1000);
+    });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -450,7 +455,7 @@ test('classifySshChunk and TerminalManager capture real SSH connection failure l
     assert.ok(Array.isArray(opened.connLogs) && opened.connLogs.length >= 3);
 
     let polled = null;
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 100; i++) {
       await new Promise((r) => setTimeout(r, 100));
       polled = tm.pollSession(opened.sessionId, 0);
       if (!polled.alive) break;
