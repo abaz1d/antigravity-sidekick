@@ -14,6 +14,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   terminalFontSize: 12.5,
   terminalCursorBlink: false,
   dbQueryLimit: 100,
+  autoCheckUpdates: true,
   showReloadPlugin: false,
   // Explorer (VS Code defaults)
   explorerCompactFolders: true,
@@ -390,6 +391,10 @@ export function sanitizeSettings(raw) {
         ? src.terminalCursorBlink
         : DEFAULT_SETTINGS.terminalCursorBlink,
     dbQueryLimit: DB_LIMITS.has(dbQueryLimit) ? dbQueryLimit : DEFAULT_SETTINGS.dbQueryLimit,
+    autoCheckUpdates:
+      typeof src.autoCheckUpdates === 'boolean'
+        ? src.autoCheckUpdates
+        : DEFAULT_SETTINGS.autoCheckUpdates,
     showReloadPlugin:
       typeof src.showReloadPlugin === 'boolean'
         ? src.showReloadPlugin
@@ -668,6 +673,12 @@ const SETTINGS_SCHEMA = [
     title: 'Developer',
     items: [
       {
+        key: 'autoCheckUpdates',
+        label: 'Automatically Check for Updates',
+        description: 'Check the Sidekick remote repository in the background and show an Update button when a newer revision is available.',
+        type: 'toggle',
+      },
+      {
         key: 'showReloadPlugin',
         label: 'Show Reload Plugin Button',
         description: 'Pin the Reload & Rebuild Plugin icon to the Activity Bar (shortcut ⌥⇧⌘R always works).',
@@ -711,6 +722,9 @@ export function createSettingsController({
   onSettingsChange,
   persistSettings,
   onReloadPlugin,
+  getUpdateState,
+  onCheckUpdate,
+  onUpdatePlugin,
   renderAll,
   showToast,
 }) {
@@ -866,7 +880,40 @@ export function createSettingsController({
             }
             ${
               sec.id === 'developer'
-                ? `<div class="settings-row">
+                ? (() => {
+                    const u = getUpdateState?.() || {};
+                    const verLabel = u.currentVersion ? `v${u.currentVersion}` : 'current';
+                    const shaLabel = u.localSha ? ` (${u.localSha})` : '';
+                    let statusDesc = `Installed ${verLabel}${shaLabel}.`;
+                    if (u.updating) {
+                      statusDesc = 'Updating Sidekick and rebuilding UI…';
+                    } else if (u.checking) {
+                      statusDesc = `Checking for updates (${verLabel}${shaLabel})…`;
+                    } else if (u.updateAvailable) {
+                      const target = u.remoteSha || (u.remoteVersion ? `v${u.remoteVersion}` : 'latest');
+                      const summary = u.latestSummary ? ` — ${u.latestSummary}` : '';
+                      statusDesc = `Update available: ${target}${summary}${u.dirty ? ' (commit or stash local edits first)' : ''}`;
+                    } else if (u.error) {
+                      statusDesc = `Last check failed: ${u.error}`;
+                    } else if (u.checkedAt) {
+                      statusDesc = `Up to date (${verLabel}${shaLabel}).`;
+                    }
+                    return `
+                  <div class="settings-row">
+                    <div class="settings-row-info">
+                      <div class="settings-row-label">Sidekick Updates</div>
+                      <div class="settings-row-desc">${esc(statusDesc)}</div>
+                    </div>
+                    <div class="settings-row-control settings-row-actions">
+                      <button type="button" id="btnSettingsCheckUpdate" class="btn-sm secondary" ${u.checking || u.updating ? 'disabled' : ''}>${u.checking ? 'Checking…' : 'Check for Updates'}</button>
+                      ${
+                        u.updateAvailable
+                          ? `<button type="button" id="btnSettingsUpdatePlugin" class="btn-sm primary" ${u.updating ? 'disabled' : ''}>${u.updating ? 'Updating…' : 'Update'}</button>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                  <div class="settings-row">
                     <div class="settings-row-info">
                       <div class="settings-row-label">Reload & Rebuild Plugin</div>
                       <div class="settings-row-desc">Rebuild UI bundle and restart the Sidekick MCP server (⌥⇧⌘R).</div>
@@ -874,7 +921,8 @@ export function createSettingsController({
                     <div class="settings-row-control">
                       <button type="button" id="btnSettingsReloadPlugin" class="btn-sm secondary">Reload Plugin</button>
                     </div>
-                  </div>`
+                  </div>`;
+                  })()
                 : ''
             }
           </div>
@@ -947,6 +995,16 @@ export function createSettingsController({
         saveDraft();
         renderSettingsTabBody(_tab, body);
       };
+    }
+
+    const checkUpdateBtn = document.getElementById('btnSettingsCheckUpdate');
+    if (checkUpdateBtn) {
+      checkUpdateBtn.onclick = () => onCheckUpdate?.();
+    }
+
+    const updateBtn = document.getElementById('btnSettingsUpdatePlugin');
+    if (updateBtn) {
+      updateBtn.onclick = () => onUpdatePlugin?.();
     }
 
     const reloadBtn = document.getElementById('btnSettingsReloadPlugin');

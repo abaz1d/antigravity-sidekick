@@ -105,6 +105,7 @@ test('UI template exposes Settings and Privacy buttons and removes duplicate Exp
   const appJs = readFileSync(new URL('../src/ui/app.mjs', import.meta.url), 'utf-8');
   const hostsJs = readFileSync(new URL('../src/ui/hosts_sftp.mjs', import.meta.url), 'utf-8');
   assert.ok(html.includes('id="btnSettings"'));
+  assert.ok(html.includes('id="statusUpdate"'));
   assert.ok(html.includes('id="statusPrivacy"'));
   assert.ok(html.includes('id="btnSwitchFolder"'));
   assert.ok(!appJs.includes('id="actSwitchDir"'));
