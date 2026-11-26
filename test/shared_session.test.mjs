@@ -1,9 +1,12 @@
 // One Sidekick UI session per project folder, shared by every conversation's panel.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+
+import { realPath as realpathSync } from '../src/shared.mjs';
 
 import {
   WorkspaceStateStore,
@@ -151,18 +154,18 @@ test('TerminalManager.openSession reuses exact live sessionId before projectRoot
     assert.equal(attached.sessionId, s2.sessionId);
   } finally {
     tm.disposeAll();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
 test('resolveConfiguredProjectWorkspaces lifts sub-repos to their Antigravity Project root without widening standalone repos', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'sidekick-proj-map-')));
   const projectsDir = join(root, 'projects');
-  const gitlab = join(root, 'gitlab');
-  const komcad = join(gitlab, 'komcad-2026');
-  const mobile = join(komcad, 'komcad-mobile-publik-2026');
-  const goApi = join(komcad, 'komcad-go');
-  const standalone = join(gitlab, 'standalone-app');
+  const gitGroup = join(root, 'git-group');
+  const suite = join(gitGroup, 'acme-suite');
+  const mobile = join(suite, 'acme-mobile-app');
+  const goApi = join(suite, 'acme-go-api');
+  const standalone = join(gitGroup, 'standalone-app');
   try {
     mkdirSync(projectsDir, { recursive: true });
     mkdirSync(mobile, { recursive: true });
@@ -171,30 +174,30 @@ test('resolveConfiguredProjectWorkspaces lifts sub-repos to their Antigravity Pr
 
     writeFileSync(
       join(projectsDir, 'parent-group.json'),
-      JSON.stringify({ projectResources: { resources: [{ folderUri: `file://${gitlab}` }] } }),
+      JSON.stringify({ projectResources: { resources: [{ folderUri: pathToFileURL(gitGroup).href }] } }),
     );
     writeFileSync(
-      join(projectsDir, 'komcad.json'),
-      JSON.stringify({ projectResources: { resources: [{ folderUri: `file://${komcad}` }] } }),
+      join(projectsDir, 'acme.json'),
+      JSON.stringify({ projectResources: { resources: [{ folderUri: pathToFileURL(suite).href }] } }),
     );
     writeFileSync(
       join(projectsDir, 'outside-of-project.json'),
       JSON.stringify({ projectResources: { resources: [] } }),
     );
 
-    // Conversations in different sub-repos under komcad-2026 both align to the komcad-2026 project
-    assert.deepEqual(resolveConfiguredProjectWorkspaces([mobile], { projectsDir }), [komcad]);
-    assert.deepEqual(resolveConfiguredProjectWorkspaces([goApi], { projectsDir }), [komcad]);
-    assert.deepEqual(resolveConfiguredProjectWorkspaces([komcad], { projectsDir }), [komcad]);
+    // Conversations in different sub-repos under acme-suite both align to the acme-suite project
+    assert.deepEqual(resolveConfiguredProjectWorkspaces([mobile], { projectsDir }), [suite]);
+    assert.deepEqual(resolveConfiguredProjectWorkspaces([goApi], { projectsDir }), [suite]);
+    assert.deepEqual(resolveConfiguredProjectWorkspaces([suite], { projectsDir }), [suite]);
 
-    // Catch-all parent wrapping komcad-2026 must NOT swallow an unconfigured sibling repo unless host says so
+    // Catch-all parent wrapping acme-suite must NOT swallow an unconfigured sibling repo unless host says so
     assert.deepEqual(resolveConfiguredProjectWorkspaces([standalone], { projectsDir }), [standalone]);
     assert.deepEqual(
-      resolveConfiguredProjectWorkspaces([standalone], { projectsDir, configuredRoots: [gitlab] }),
-      [gitlab],
+      resolveConfiguredProjectWorkspaces([standalone], { projectsDir, configuredRoots: [gitGroup] }),
+      [gitGroup],
     );
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -203,35 +206,35 @@ test('resolveConversationProjectWorkspaces reads live Project Folders and invali
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'sidekick-conv-proj-')));
   const projectsDir = join(root, 'projects');
   const summaryDbPath = join(root, 'conversation_summaries.db');
-  const folderA = join(root, 'komcad-2026');
+  const folderA = join(root, 'acme-suite');
   const folderB = join(root, 'extra-folder');
   try {
     mkdirSync(projectsDir, { recursive: true });
     mkdirSync(folderA, { recursive: true });
     mkdirSync(folderB, { recursive: true });
 
-    const projFile = join(projectsDir, 'proj-komcad.json');
+    const projFile = join(projectsDir, 'proj-acme.json');
     writeFileSync(
       projFile,
-      JSON.stringify({ projectResources: { resources: [{ folderUri: `file://${folderA}` }] } }),
+      JSON.stringify({ projectResources: { resources: [{ folderUri: pathToFileURL(folderA).href }] } }),
     );
 
     const db = new DatabaseSync(summaryDbPath);
     db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, project_id TEXT, workspace_uris TEXT);');
     db.prepare('INSERT INTO conversation_summaries (conversation_id, project_id, workspace_uris) VALUES (?, ?, ?)').run(
-      'conv-komcad-1',
-      'proj-komcad',
+      'conv-acme-1',
+      'proj-acme',
       '[]',
     );
     db.prepare('INSERT INTO conversation_summaries (conversation_id, project_id, workspace_uris) VALUES (?, ?, ?)').run(
       'conv-fallback',
       '',
-      JSON.stringify([`file://${folderB}`]),
+      JSON.stringify([pathToFileURL(folderB).href]),
     );
     db.close();
 
     assert.deepEqual(
-      await resolveConversationProjectWorkspaces('conv-komcad-1', { projectsDir, summaryDbPath }),
+      await resolveConversationProjectWorkspaces('conv-acme-1', { projectsDir, summaryDbPath }),
       [folderA],
     );
     assert.deepEqual(
@@ -245,15 +248,15 @@ test('resolveConversationProjectWorkspaces reads live Project Folders and invali
       projFile,
       JSON.stringify({
         projectResources: {
-          resources: [{ folderUri: `file://${folderA}` }, { gitFolder: { folderUri: `file://${folderB}` } }],
+          resources: [{ folderUri: pathToFileURL(folderA).href }, { gitFolder: { folderUri: pathToFileURL(folderB).href } }],
         },
       }),
     );
     assert.deepEqual(
-      await resolveConversationProjectWorkspaces('conv-komcad-1', { projectsDir, summaryDbPath }),
+      await resolveConversationProjectWorkspaces('conv-acme-1', { projectsDir, summaryDbPath }),
       [folderA, folderB],
     );
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
