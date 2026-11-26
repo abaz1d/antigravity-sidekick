@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-latest
+            ext: tar.gz
+          - target: linux-x64
+            os: ubuntu-latest
+            ext: tar.gz
+          - target: win32-x64
+            os: windows-latest
+            ext: zip
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install production modules and build UI
+        run: |
+          npm ci --omit=dev
+          npm run build
+
+      - name: Bundle portable Node.js 22 binary (Unix)
+        if: matrix.os != 'windows-latest'
+        run: |
+          mkdir -p .runtime/node/bin
+          cp "$(command -v node)" .runtime/node/bin/node
+          chmod +x .runtime/node/bin/node
+
+      - name: Bundle portable Node.js 22 binary (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path .runtime\node | Out-Null
+          Copy-Item (Get-Command node).Source -Destination .runtime\node\node.exe -Force
+
+      - name: Package Unix archive
+        if: matrix.ext == 'tar.gz'
+        run: |
+          mkdir -p release-artifacts
+          tar -czf "release-artifacts/sidekick-${{ matrix.target }}.tar.gz" \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='test' \
+            --exclude='docs' \
+            --exclude='benchmark' \
+            --exclude='coverage' \
+            --exclude='release-artifacts' \
+            .
+
+      - name: Package Windows archive
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          $staging = Join-Path $env:RUNNER_TEMP "sidekick-stage"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Get-ChildItem -Force | Where-Object { $_.Name -notin @('.git','.github','test','docs','benchmark','coverage','release-artifacts') } | ForEach-Object {
+            Copy-Item $_.FullName -Destination (Join-Path $staging $_.Name) -Recurse -Force
+          }
+          Compress-Archive -Path (Join-Path $staging "*") -DestinationPath "release-artifacts/sidekick-${{ matrix.target }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidekick-${{ matrix.target }}
+          path: release-artifacts/sidekick-${{ matrix.target }}.${{ matrix.ext }}
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Attach release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
