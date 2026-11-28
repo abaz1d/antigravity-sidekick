@@ -384,11 +384,12 @@ export function createDiffView(deps) {
     };
   }
 
-  function ensureEditor() {
+  function ensureEditor(slot = null) {
     if (dv) return;
     const { monaco } = rt;
     hostEl = document.createElement('div');
     hostEl.className = 'sk-monaco-host dv-monaco';
+    if (slot) slot.appendChild(hostEl);
     dv = monaco.editor.createDiffEditor(hostEl, diffOptions());
     dv.onDidUpdateDiff(() => onDiffUpdated());
     const original = dv.getOriginalEditor();
@@ -460,21 +461,31 @@ export function createDiffView(deps) {
   }
 
   function saveViewState() {
-    if (!dv || !current) return;
+    if (!dv || !current || !hostEl?.isConnected || hostEl.clientWidth <= 20 || hostEl.clientHeight <= 20) return;
     const rec = recs.get(current);
     if (rec && dv.getModel()?.modified === rec.modified) rec.viewState = dv.saveViewState();
   }
 
+  function relayout() {
+    if (!dv || !hostEl?.isConnected || hostEl.clientWidth <= 20 || hostEl.clientHeight <= 20) return;
+    dv.layout();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (dv && hostEl?.isConnected && hostEl.clientWidth > 20 && hostEl.clientHeight > 20) dv.layout();
+      });
+    }
+  }
+
   function mount(tab, body, slot) {
     rt = getEditorRuntime();
-    ensureEditor();
+    ensureEditor(slot);
     syncTheme();
     saveViewState();
     collectRecs();
     const rec = recFor(tab);
     slotEl = slot;
-    slot.appendChild(hostEl);
-    slot.appendChild(actsEl);
+    if (hostEl.parentElement !== slot) slot.appendChild(hostEl);
+    if (actsEl.parentElement !== slot) slot.appendChild(actsEl);
     actsEl.hidden = true;
     hoverIdx = -1;
     dv.updateOptions(diffOptions());
@@ -485,7 +496,7 @@ export function createDiffView(deps) {
       dv.setModel({ original: rec.original, modified: rec.modified });
       if (rec.viewState) dv.restoreViewState(rec.viewState);
     }
-    dv.layout();
+    relayout();
     onDiffUpdated();
   }
 
@@ -734,5 +745,5 @@ export function createDiffView(deps) {
     }
   }
 
-  return { load, render, navigate, evictTab, getViewMode, setViewMode };
+  return { load, render, navigate, evictTab, getViewMode, setViewMode, saveViewState, relayout };
 }

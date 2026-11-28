@@ -5709,6 +5709,744 @@ select.db-field-input {
   overflow: hidden;
 }
 
+/* ---- Redis Insight-style Key Browser, Key Inspector & CLI ---- */
+.db-redis-side-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 10px 2px 24px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.db-filter-input-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.db-filter-input-box .db-table-filter {
+  padding-right: 24px;
+}
+
+.db-filter-clear-btn {
+  position: absolute;
+  right: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  color: var(--sk-icon);
+}
+
+.db-filter-clear-btn:hover {
+  background: var(--sk-hover);
+  color: var(--sk-icon-active);
+}
+
+.db-redis-search-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 10px 4px 24px;
+  font-size: 11px;
+  color: var(--sk-text-muted);
+}
+
+.db-redis-search-meta.is-err {
+  color: var(--sk-git-deleted);
+}
+
+.db-redis-search-meta code {
+  font-family: var(--sk-font-mono);
+  color: var(--sk-text);
+}
+
+.db-link-btn {
+  font-size: 11px;
+  color: var(--sk-link-fg);
+  text-decoration: underline;
+  flex-shrink: 0;
+}
+
+.db-redis-ns-row,
+.db-redis-key-row {
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.db-redis-side-meta {
+  font-family: var(--sk-font-mono);
+  font-size: 11px;
+  color: var(--sk-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.db-redis-side-btns {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.db-redis-side-btns .row-action-btn.is-active {
+  background: var(--sk-option-active-bg);
+  color: var(--sk-option-active-fg);
+}
+
+.db-redis-ns-row {
+  height: 25px;
+  font-size: 12.5px;
+  color: var(--sk-text);
+  cursor: pointer;
+}
+
+.db-redis-ns-icon {
+  color: var(--sk-folder);
+}
+
+.db-redis-ns-count {
+  margin-left: auto;
+  padding: 0 5px;
+  min-width: 18px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: 8px;
+  background: var(--sk-button-secondary-bg);
+  color: var(--sk-text-muted);
+  font-family: var(--sk-font-mono);
+  font-size: 10.5px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.db-redis-key-row {
+  gap: 6px;
+}
+
+.db-redis-type {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  height: 16px;
+  min-width: 36px;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-family: var(--sk-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  border: 1px solid transparent;
+}
+
+.db-redis-type.is-str {
+  color: var(--sk-syn-tag);
+  background: color-mix(in srgb, var(--sk-syn-tag) 14%, transparent);
+  border-color: color-mix(in srgb, var(--sk-syn-tag) 30%, transparent);
+}
+
+.db-redis-type.is-hash {
+  color: var(--sk-syn-kw);
+  background: color-mix(in srgb, var(--sk-syn-kw) 14%, transparent);
+  border-color: color-mix(in srgb, var(--sk-syn-kw) 30%, transparent);
+}
+
+.db-redis-type.is-list {
+  color: var(--sk-git-added);
+  background: color-mix(in srgb, var(--sk-git-added) 14%, transparent);
+  border-color: color-mix(in srgb, var(--sk-git-added) 30%, transparent);
+}
+
+.db-redis-type.is-set {
+  color: var(--sk-git-modified);
+  background: color-mix(in srgb, var(--sk-git-modified) 14%, transparent);
+  border-color: color-mix(in srgb, var(--sk-git-modified) 30%, transparent);
+}
+
+.db-redis-type.is-zset {
+  color: var(--sk-syn-key);
+  background: color-mix(in srgb, var(--sk-syn-key) 14%, transparent);
+  border-color: color-mix(in srgb, var(--sk-syn-key) 30%, transparent);
+}
+
+.db-redis-type.is-stream {
+  color: var(--sk-git-deleted);
+  background: color-mix(in srgb, var(--sk-git-deleted) 14%, transparent);
+  border-color: color-mix(in srgb, var(--sk-git-deleted) 30%, transparent);
+}
+
+.db-redis-type.is-other {
+  color: var(--sk-text-muted);
+  background: var(--sk-button-secondary-bg);
+}
+
+/* Key Inspector Header */
+.db-redis-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 12px;
+  background: var(--sk-sidebar-bg);
+  border-bottom: 1px solid var(--sk-border);
+  flex-shrink: 0;
+}
+
+.db-redis-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.db-redis-title-group .db-redis-type {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10.5px;
+}
+
+.db-redis-keyname {
+  min-width: 0;
+  font-family: var(--sk-font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sk-text-bright);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-redis-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.db-redis-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 3px;
+  background: var(--sk-button-secondary-bg);
+  border: 1px solid var(--sk-border);
+  font-size: 11.5px;
+  color: var(--sk-text-muted);
+  white-space: nowrap;
+}
+
+.db-redis-pill strong {
+  color: var(--sk-text-bright);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.db-redis-pill.is-clickable {
+  cursor: pointer;
+}
+
+.db-redis-pill.is-clickable:hover {
+  background: var(--sk-button-secondary-hover-bg);
+  border-color: var(--sk-border-strong);
+}
+
+.db-redis-pill.is-clickable.is-active {
+  background: var(--sk-option-active-bg);
+  border-color: var(--sk-option-active-border);
+  color: var(--sk-option-active-fg);
+}
+
+.db-redis-inline-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 12px;
+  background: var(--sk-widget-bg);
+  border-bottom: 1px solid var(--sk-border);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.db-redis-subbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--sk-editor-bg);
+  border-bottom: 1px solid var(--sk-border);
+  flex-shrink: 0;
+}
+
+.db-redis-col-filter {
+  width: min(240px, 100%);
+}
+
+.db-redis-seg {
+  display: inline-flex;
+  border: 1px solid var(--sk-border-strong);
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--sk-sidebar-bg);
+}
+
+.db-redis-seg-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  color: var(--sk-text-muted);
+  border-right: 1px solid var(--sk-border);
+}
+
+.db-redis-seg-btn:last-child {
+  border-right: none;
+}
+
+.db-redis-seg-btn:hover:not(:disabled) {
+  color: var(--sk-text-bright);
+  background: var(--sk-hover);
+}
+
+.db-redis-seg-btn.is-active {
+  background: var(--sk-badge-bg);
+  color: var(--sk-badge-fg);
+}
+
+.db-redis-seg-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* String / JSON Value Viewer & Editor */
+.db-redis-str-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.db-redis-str-textarea {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: 12px 14px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: var(--sk-editor-bg);
+  color: var(--sk-text-bright);
+  font-family: var(--sk-font-mono);
+  font-size: var(--sk-code-font-size);
+  line-height: var(--sk-code-line-height);
+  tab-size: 2;
+}
+
+.db-redis-code {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 16px;
+  overflow: auto;
+  background: var(--sk-editor-bg);
+  color: var(--sk-text-bright);
+  font-family: var(--sk-font-mono);
+  font-size: var(--sk-code-font-size);
+  line-height: var(--sk-code-line-height);
+  white-space: pre-wrap;
+  word-break: break-word;
+  tab-size: 2;
+}
+
+.db-json-key {
+  color: var(--sk-syn-key);
+}
+
+.db-json-str {
+  color: var(--sk-syn-str);
+}
+
+.db-json-num {
+  color: var(--sk-syn-num);
+}
+
+.db-json-kw {
+  color: var(--sk-syn-kw);
+}
+
+.db-redis-json-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 2px;
+  font-family: var(--sk-font-sans);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 15px;
+  vertical-align: middle;
+  color: var(--sk-syn-key);
+  background: color-mix(in srgb, var(--sk-syn-key) 14%, transparent);
+}
+
+.db-redis-entry-id {
+  color: var(--sk-syn-key);
+  font-weight: 600;
+}
+
+.db-redis-entry-ts {
+  margin-left: 6px;
+  font-family: var(--sk-font-sans);
+  font-size: 11px;
+  color: var(--sk-text-muted);
+}
+
+.db-redis-grid tbody tr {
+  cursor: pointer;
+}
+
+/* Collection Entry Detail Side Pane */
+.db-redis-detail-kv {
+  padding: 10px 14px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.db-redis-detail-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px 6px;
+}
+
+.db-redis-detail-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--sk-text-muted);
+}
+
+.db-redis-detail-key {
+  padding: 6px 8px;
+  border-radius: 3px;
+  background: var(--sk-editor-bg);
+  border: 1px solid var(--sk-border);
+  font-family: var(--sk-font-mono);
+  font-size: 12px;
+  color: var(--sk-text-bright);
+  word-break: break-all;
+}
+
+.db-redis-detail-pre {
+  margin: 0 14px 12px;
+  padding: 10px;
+  border-radius: 3px;
+  background: var(--sk-editor-bg);
+  border: 1px solid var(--sk-border);
+  font-family: var(--sk-font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sk-text-bright);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+}
+
+/* Redis CLI / Workbench */
+.db-redis-cli-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.db-redis-preset {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 3px;
+  border: 1px solid var(--sk-border-strong);
+  background: var(--sk-sidebar-bg);
+  color: var(--sk-text);
+  font-family: var(--sk-font-mono);
+  font-size: 11px;
+}
+
+.db-redis-preset:hover {
+  background: var(--sk-hover);
+  color: var(--sk-text-bright);
+}
+
+.db-redis-cli-prompt-wrap {
+  display: flex;
+  align-items: flex-start;
+  background: var(--sk-editor-bg);
+}
+
+.db-redis-cli-prompt {
+  padding: 9px 0 8px 14px;
+  font-family: var(--sk-font-mono);
+  font-size: var(--sk-code-font-size);
+  line-height: var(--sk-code-line-height);
+  font-weight: 600;
+  color: var(--sk-git-deleted);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.db-redis-cli-input {
+  min-height: 60px;
+  padding-left: 8px;
+}
+
+.db-redis-cli-scalar {
+  padding: 16px;
+  font-family: var(--sk-font-mono);
+  font-size: 13px;
+  color: var(--sk-text-bright);
+}
+
+.db-redis-cli-nil {
+  color: var(--sk-text-muted);
+  font-style: italic;
+}
+
+.db-redis-cli-tag {
+  color: var(--sk-syn-num);
+}
+
+.db-redis-cli-ok {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-weight: 600;
+  color: var(--sk-git-added);
+  background: color-mix(in srgb, var(--sk-git-added) 14%, transparent);
+}
+
+.db-redis-info-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.db-redis-info-sec {
+  border: 1px solid var(--sk-border);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--sk-sidebar-bg);
+}
+
+.db-redis-info-title {
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--sk-text-bright);
+  border-bottom: 1px solid var(--sk-border);
+}
+
+.db-redis-info-table {
+  width: 100%;
+  background: var(--sk-editor-bg);
+}
+
+.db-redis-info-k {
+  width: 240px;
+  color: var(--sk-syn-key) !important;
+}
+
+.db-redis-info-v {
+  color: var(--sk-text-bright) !important;
+  white-space: normal !important;
+  word-break: break-all;
+}
+
+.db-redis-scan-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.db-redis-scan-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.db-redis-scan-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--sk-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.db-redis-scan-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  text-align: left;
+  font-family: var(--sk-font-mono);
+  font-size: 12px;
+  color: var(--sk-text-bright);
+  border-bottom: 1px solid var(--sk-border);
+}
+
+.db-redis-scan-item:last-child {
+  border-bottom: none;
+}
+
+.db-redis-scan-item:hover {
+  background: var(--sk-hover);
+}
+
+/* Redis Live Command Monitor (MONITOR) */
+.db-mon-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.db-mon-stop-btn {
+  background: var(--sk-error-border) !important;
+  color: #ffffff !important;
+}
+
+.db-mon-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--sk-text-muted);
+}
+
+.db-mon-status .db-dot {
+  margin-top: 0;
+}
+
+.db-mon-status.is-live {
+  color: var(--sk-git-added);
+  font-weight: 500;
+}
+
+.db-mon-filters {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.db-mon-filter {
+  width: min(240px, 34vw);
+}
+
+.db-mon-notice {
+  margin: 0;
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  font-size: 11.5px;
+  padding: 4px 12px;
+}
+
+.db-mon-grid tbody tr {
+  cursor: pointer;
+}
+
+.db-mon-empty {
+  padding: 24px 14px !important;
+  text-align: center;
+  color: var(--sk-text-muted) !important;
+  white-space: normal !important;
+  font-family: var(--sk-font-sans);
+}
+
+.db-mon-time {
+  color: var(--sk-text-muted) !important;
+  font-variant-numeric: tabular-nums;
+  width: 92px;
+}
+
+.db-mon-db {
+  width: 52px;
+}
+
+.db-mon-db-pill {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--sk-button-secondary-bg);
+  color: var(--sk-text);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.db-mon-cmd {
+  font-weight: 700;
+  font-size: 11.5px;
+}
+
+.db-mon-cmd.is-write {
+  color: var(--sk-git-modified);
+}
+
+.db-mon-cmd.is-read {
+  color: var(--sk-syn-key);
+}
+
+.db-mon-args {
+  max-width: 480px !important;
+}
+
+.db-mon-key-btn {
+  color: var(--sk-link-fg);
+  font-family: var(--sk-font-mono);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  margin-right: 4px;
+}
+
+.db-mon-key-btn:hover {
+  color: var(--sk-text-bright);
+}
+
+.db-mon-arg {
+  color: var(--sk-syn-str);
+  margin-right: 4px;
+}
+
+.db-mon-client {
+  color: var(--sk-text-muted) !important;
+  font-size: 11.5px;
+}
+
 /* Code Editor, Tab Dirty Indicator, Find Widget & GitLens Inline Blame */
 .tab-dirty-dot {
   width: 8px;
@@ -5723,14 +6461,16 @@ select.db-field-input {
   font-size: 0;
 }
 
-.tab-item.is-dirty:not(:hover) .tab-close svg {
+.tab-item.is-dirty:not(:hover) .tab-close svg,
+.tab-item.is-dirty:not(:hover) .tab-close .codicon {
   display: none;
 }
 
 .tab-item.is-dirty:not(:hover) .tab-close::after {
   content: '';
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
   border-radius: 50%;
   background: var(--sk-text);
   display: block;

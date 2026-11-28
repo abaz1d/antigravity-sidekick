@@ -702,19 +702,21 @@ function openDbTableTabInWorkbench(conn, tableObj) {
   return tab;
 }
 
-function openDbQueryTabInWorkbench(conn, initialSql = '') {
+function openDbQueryTabInWorkbench(conn, initialSql = '', opts = {}) {
+  const mode = opts?.mode === 'monitor' ? 'monitor' : 'query';
   const key = `db-query:${conn.id}:${dbQuerySeq++}`;
   const tab = {
     key,
     kind: 'db-query',
     workspace: conn.source === 'saved' ? null : conn.workspace || state.workspace,
     workspaceName: conn.label,
-    relPath: `${conn.label} · SQL`,
-    name: `SQL: ${conn.label}`,
+    relPath: mode === 'monitor' ? `${conn.label} · Monitor` : `${conn.label} · SQL`,
+    name: mode === 'monitor' ? `Monitor: ${conn.label}` : `SQL: ${conn.label}`,
     dbQuery: {
       connId: conn.id,
       connLabel: conn.label,
       driver: conn.driver,
+      mode,
       sql: initialSql,
       limit: settingsCtrl.getSettings().dbQueryLimit || 100,
       running: false,
@@ -1871,7 +1873,7 @@ async function applyRemoteUiSession(sess) {
     'terminalSidebarVisible' in sess ||
     'terminalMaximized' in sess;
   if (termChanged) {
-    terminalCtrl.syncWithServer({
+    await terminalCtrl.syncWithServer({
       workspaces: state.workspaces,
       restoreOpen: sess.terminalOpen,
       restoreHeight: sess.terminalHeight,
@@ -1909,13 +1911,15 @@ async function applyRemoteUiSession(sess) {
   const active = state.tabs.find((t) => t.key === state.activeTabKey);
   if (active?.stale || (active && !active.data && !active.loading)) {
     await reloadTabData(active);
-    renderViewer();
-    renderStatusBar();
+    if (state.activeTabKey === active.key) {
+      renderViewer();
+      renderStatusBar();
+    }
   }
 }
 
 function scheduleUiSessionSave() {
-  if (!appConnected || !state.workspace || restoringUiSession) return;
+  if (!appConnected || !state.workspace || restoringUiSession || pullingUiSession) return;
   clearTimeout(uiSessionSaveTimer);
   uiSessionSaveTimer = setTimeout(() => {
     uiSessionSaveTimer = null;
@@ -2597,89 +2601,95 @@ async function loadCompareSpec(spec) {
   return null;
 }
 
-async function reloadTabData(tab) {
-  if (!tab || tab.untitled || tab.kind === 'settings' || tab.kind === 'sftp' || tab.kind === 'ssh' || tab.kind === 'vpn' || tab.kind === 'db-query') return;
-  touchTab(tab);
-  tab.loading = true;
-  tab.error = null;
-  try {
-    if (tab.kind === 'search-editor') {
-      const snap = tab.searchSnapshot || {};
-      if (!snap.query?.trim() || !state.workspaces.length) {
+function reloadTabData(tab) {
+  if (!tab || tab.untitled || tab.kind === 'settings' || tab.kind === 'sftp' || tab.kind === 'ssh' || tab.kind === 'vpn' || tab.kind === 'db-query') return Promise.resolve();
+  if (tab._reloadPromise) return tab._reloadPromise;
+  const run = (async () => {
+    touchTab(tab);
+    tab.loading = true;
+    tab.error = null;
+    try {
+      if (tab.kind === 'search-editor') {
+        const snap = tab.searchSnapshot || {};
+        if (!snap.query?.trim() || !state.workspaces.length) {
+          tab.stale = false;
+          return;
+        }
+        const res = await tabCallTool('sidekick_search', {
+          workspace: state.workspace || state.workspaces[0],
+          workspaces: state.workspaces,
+          query: snap.query,
+          caseSensitive: Boolean(snap.flags?.caseSensitive),
+          wholeWord: Boolean(snap.flags?.wholeWord),
+          isRegex: Boolean(snap.flags?.isRegex),
+          includeGlob: snap.include || '',
+          excludeGlob: snap.exclude || '',
+          useIgnoreFiles: snap.flags?.useIgnoreFiles !== false,
+        });
+        tab.searchSnapshot = {
+          ...snap,
+          files: res?.files || [],
+          totalMatches: res?.totalMatches || 0,
+        };
         tab.stale = false;
         return;
       }
-      const res = await tabCallTool('sidekick_search', {
-        workspace: state.workspace || state.workspaces[0],
-        workspaces: state.workspaces,
-        query: snap.query,
-        caseSensitive: Boolean(snap.flags?.caseSensitive),
-        wholeWord: Boolean(snap.flags?.wholeWord),
-        isRegex: Boolean(snap.flags?.isRegex),
-        includeGlob: snap.include || '',
-        excludeGlob: snap.exclude || '',
-        useIgnoreFiles: snap.flags?.useIgnoreFiles !== false,
-      });
-      tab.searchSnapshot = {
-        ...snap,
-        files: res?.files || [],
-        totalMatches: res?.totalMatches || 0,
-      };
+      if (tab.kind === 'api') {
+        await apiCtrl.hydrateApiTab(tab);
+        return;
+      }
+      if (tab.remote) {
+        tab.data = await tabCallTool('sidekick_sftp', {
+          action: 'read_file',
+          connId: tab.remote.connId,
+          remotePath: tab.remote.remotePath,
+        });
+        tab.savedContent = undefined;
+        tab.stale = false;
+        return;
+      }
+      if (tab.kind === 'db-table') {
+        await dbCtrl.loadTableTabData(tab);
+        tab.stale = false;
+        return;
+      }
+      if (tab.kind === 'compare') {
+        tab.data = typeof tab.load === 'function' ? await tab.load() : await loadCompareSpec(tab.compareSpec);
+      } else if (tab.kind === 'commit') {
+        tab.data = await tabCallTool('sidekick_git_info', {
+          workspace: tab.workspace,
+          kind: 'show',
+          hash: tab.commitHash,
+        });
+      } else if (tab.kind === 'diff' && !tab.legacyDiff) {
+        await diffView.load(tab);
+      } else if (tab.kind === 'diff') {
+        tab.data = await tabCallTool('sidekick_git_diff', {
+          workspace: tab.workspace,
+          relPath: tab.relPath,
+          staged: Boolean(tab.staged),
+          untracked: Boolean(tab.untracked),
+        });
+      } else {
+        tab.data = await tabCallTool('sidekick_read_file', {
+          workspace: tab.workspace,
+          relPath: tab.relPath,
+        });
+        tab.blameLoaded = false;
+        tab.blameLines = undefined;
+        delete tab._blameRetryAt;
+      }
       tab.stale = false;
-      return;
+    } catch (err) {
+      tab.error = err.message;
+    } finally {
+      tab.loading = false;
+      tab._reloadPromise = null;
+      evictInactiveTabs({ maxWarm: document.visibilityState === 'hidden' ? 1 : MAX_WARM_TABS });
     }
-    if (tab.kind === 'api') {
-      await apiCtrl.hydrateApiTab(tab);
-      return;
-    }
-    if (tab.remote) {
-      tab.data = await tabCallTool('sidekick_sftp', {
-        action: 'read_file',
-        connId: tab.remote.connId,
-        remotePath: tab.remote.remotePath,
-      });
-      tab.savedContent = undefined;
-      tab.stale = false;
-      return;
-    }
-    if (tab.kind === 'db-table') {
-      await dbCtrl.loadTableTabData(tab);
-      tab.stale = false;
-      return;
-    }
-    if (tab.kind === 'compare') {
-      tab.data = typeof tab.load === 'function' ? await tab.load() : await loadCompareSpec(tab.compareSpec);
-    } else if (tab.kind === 'commit') {
-      tab.data = await tabCallTool('sidekick_git_info', {
-        workspace: tab.workspace,
-        kind: 'show',
-        hash: tab.commitHash,
-      });
-    } else if (tab.kind === 'diff' && !tab.legacyDiff) {
-      await diffView.load(tab);
-    } else if (tab.kind === 'diff') {
-      tab.data = await tabCallTool('sidekick_git_diff', {
-        workspace: tab.workspace,
-        relPath: tab.relPath,
-        staged: Boolean(tab.staged),
-        untracked: Boolean(tab.untracked),
-      });
-    } else {
-      tab.data = await tabCallTool('sidekick_read_file', {
-        workspace: tab.workspace,
-        relPath: tab.relPath,
-      });
-      tab.blameLoaded = false;
-      tab.blameLines = undefined;
-      delete tab._blameRetryAt;
-    }
-    tab.stale = false;
-  } catch (err) {
-    tab.error = err.message;
-  } finally {
-    tab.loading = false;
-    evictInactiveTabs({ maxWarm: document.visibilityState === 'hidden' ? 1 : MAX_WARM_TABS });
-  }
+  })();
+  tab._reloadPromise = run;
+  return run;
 }
 
 async function toggleDirectory(ws, relPath) {
@@ -2794,8 +2804,10 @@ async function openFileTab(
       tab.blameLoaded = false;
     }
     await reloadTabData(tab);
-    renderViewer();
-    renderStatusBar();
+    if (state.activeTabKey === tab.key) {
+      renderViewer();
+      renderStatusBar();
+    }
   }
 
   if (select) {
@@ -2926,6 +2938,9 @@ function closeTabDirect(key) {
   }
   if (closed?.kind === 'api') {
     apiCtrl.disposeApiTab(closed);
+  }
+  if (closed?.kind === 'db-query') {
+    dbCtrl.disposeDbQueryTab?.(closed);
   }
   if (state.activeTabKey === key) {
     const next = state.tabs[idx] || state.tabs[idx - 1] || null;
@@ -4785,9 +4800,9 @@ function renderTabs() {
                     : t.kind === 'api'
                       ? `<span class="tab-badge ${apiMCls}">${esc(apiShort)}</span>`
                       : t.kind === 'db-table'
-                        ? '<span class="tab-badge">DB</span>'
+                        ? `<span class="tab-badge">${t.db?.driver === 'redis' ? 'KEY' : 'DB'}</span>`
                         : t.kind === 'db-query'
-                          ? '<span class="tab-badge">SQL</span>'
+                          ? `<span class="tab-badge">${t.dbQuery?.mode === 'monitor' ? 'MON' : t.dbQuery?.driver === 'redis' ? 'CLI' : 'SQL'}</span>`
                           : '';
         const tabTip =
           t.kind === 'search-editor'
@@ -4799,9 +4814,9 @@ function renderTabs() {
             : t.kind === 'ssh'
             ? `SSH · ${t.name} (${t.relPath}) · Right-click for Duplicate / Split / Rename`
             : t.kind === 'db-table'
-            ? `Database · ${t.db?.connLabel || ''} · ${t.relPath}`
+            ? `${t.db?.driver === 'redis' ? 'Redis Key' : 'Database'} · ${t.db?.connLabel || ''} · ${t.db?.driver === 'redis' ? `${t.db?.schema || 'db0'} › ${t.db?.table || t.name}` : t.relPath}`
             : t.kind === 'db-query'
-              ? `SQL Runner · ${t.dbQuery?.connLabel || ''}`
+              ? `${t.dbQuery?.mode === 'monitor' ? 'Redis Monitor' : t.dbQuery?.driver === 'redis' ? 'Redis CLI' : 'SQL Runner'} · ${t.dbQuery?.connLabel || ''}`
               : t.kind === 'api'
             ? `API · ${apiMethod} ${t.name}`
             : t.kind === 'vpn'
@@ -4838,6 +4853,7 @@ function renderTabs() {
     backEl.onclick = () => {
       state.narrowMode = 'sidebar';
       updateResponsiveClass();
+      if (state.activeView === 'db' || state.activeView === 'explorer') renderSidebar();
     };
   }
 
@@ -4863,6 +4879,7 @@ function renderTabs() {
       if (tab?.stale) {
         renderViewer();
         await reloadTabData(tab);
+        if (state.activeTabKey !== tab.key) return;
       }
       renderViewer();
       renderStatusBar();
@@ -4904,9 +4921,15 @@ function renderBreadcrumbs(activeTab) {
       : activeTab.kind === 'ssh'
       ? ['SSH', activeTab.name, activeTab.relPath]
       : activeTab.kind === 'db-table'
-      ? ['Database', activeTab.db?.connLabel || 'DB', activeTab.relPath]
+      ? activeTab.db?.driver === 'redis'
+        ? ['Redis', activeTab.db?.connLabel || 'Redis', activeTab.db?.schema || 'db0', activeTab.db?.table || activeTab.name]
+        : ['Database', activeTab.db?.connLabel || 'DB', activeTab.relPath]
       : activeTab.kind === 'db-query'
-        ? ['Database', activeTab.dbQuery?.connLabel || 'DB', 'SQL Query']
+        ? activeTab.dbQuery?.mode === 'monitor'
+          ? ['Redis', activeTab.dbQuery?.connLabel || 'Redis', 'Monitor']
+          : activeTab.dbQuery?.driver === 'redis'
+            ? ['Redis', activeTab.dbQuery?.connLabel || 'Redis', 'CLI']
+            : ['Database', activeTab.dbQuery?.connLabel || 'DB', 'SQL Query']
         : activeTab.kind === 'api'
       ? ['API Client', activeTab.api?.request?.relPath || activeTab.name]
       : activeTab.kind === 'vpn'
@@ -5065,6 +5088,7 @@ function renderBreadcrumbs(activeTab) {
     btnTogglePreview.onclick = () => {
       activeTab.previewMode = !activeTab.previewMode;
       renderViewer();
+      renderStatusBar();
       scheduleUiSessionSave();
     };
   }
@@ -5266,6 +5290,9 @@ function renderViewer() {
     else delete emptyNoFolder.dataset.sig;
   }
 
+  // Save live editor scroll/cursor state while hostEl is still attached and visible
+  codeEditorCtrl.saveViewState();
+  diffView.saveViewState();
   const activeTab = state.tabs.find((t) => t.key === state.activeTabKey) || null;
   if (activeTab) {
     touchTab(activeTab);
@@ -5273,7 +5300,7 @@ function renderViewer() {
   }
   body.onclick = null;
   body.ondragstart = null;
-  body.classList.remove('sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'settings-mode');
+  body.classList.remove('editor-mode', 'sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'settings-mode');
   if (!activeTab) {
     tabsBar.hidden = true;
     tabsBar.innerHTML = '';
@@ -5298,7 +5325,8 @@ function renderViewer() {
     if (pk) activeTab.previewMode = shouldDefaultToPreview(pk);
   }
 
-  if (activeTab.stale && !activeTab.loading && !activeTab.error) {
+  const needsFileLoad = activeTab.kind === 'file' && !activeTab.untitled && !activeTab.data;
+  if ((activeTab.stale || needsFileLoad) && !activeTab.loading && !activeTab.error) {
     reloadTabData(activeTab).then(() => {
       if (state.activeTabKey === activeTab.key) {
         renderViewer();
@@ -5311,7 +5339,7 @@ function renderViewer() {
   renderBreadcrumbs(activeTab);
 
   notice.hidden = true;
-  body.classList.remove('sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'settings-mode');
+  body.classList.remove('editor-mode', 'sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'settings-mode');
   if (activeTab.kind === 'settings') {
     settingsCtrl.renderSettingsTabBody(activeTab, body);
     return;
@@ -5363,6 +5391,7 @@ function renderViewer() {
       activeTab.previewMode = shouldDefaultToPreview(previewKind);
     }
     if (previewKind && (previewKind === 'image' || previewKind === 'audio' || previewKind === 'video' || activeTab.previewMode)) {
+      body.classList.add('scroller'); // restore after renderEditableCodeBody removes it
       renderRichPreviewBody(activeTab, body, { openExternalUrl, openWithSystemApp });
     } else {
       renderCodeBody(activeTab, body, notice);
@@ -5443,16 +5472,30 @@ function renderStatusBar() {
     $('statusFileInfo').textContent = sshTabCtrl.getTabStatusSummary(tab);
   } else if (tab?.kind === 'db-table') {
     const d = tab.db?.data;
-    const drv = tab.db?.driver === 'sqlite' ? 'SQLite' : 'PostgreSQL';
-    $('statusFileInfo').textContent = d
-      ? `${drv} · ${d.rows?.length ?? 0} row(s) · ${d.durationMs ?? 0} ms`
-      : `${drv} · ${tab.name}`;
+    const drvMap = { sqlite: 'SQLite', mysql: 'MySQL', redis: 'Redis', postgres: 'PostgreSQL' };
+    const drv = drvMap[tab.db?.driver] || 'PostgreSQL';
+    if (tab.db?.driver === 'redis') {
+      const kType = d?.keyType ? ` · ${String(d.keyType).toUpperCase()}` : '';
+      $('statusFileInfo').textContent = d
+        ? `${drv}${kType} · ${d.durationMs ?? 0} ms`
+        : `${drv} · ${tab.name}`;
+    } else {
+      $('statusFileInfo').textContent = d
+        ? `${drv} · ${d.rows?.length ?? 0} row(s) · ${d.durationMs ?? 0} ms`
+        : `${drv} · ${tab.name}`;
+    }
   } else if (tab?.kind === 'db-query') {
-    const r = tab.dbQuery?.result;
-    const drv = tab.dbQuery?.driver === 'sqlite' ? 'SQLite' : 'PostgreSQL';
-    $('statusFileInfo').textContent = r
-      ? `${drv} · ${r.command || 'SQL'} · ${r.durationMs ?? 0} ms`
-      : `${drv} · SQL Runner`;
+    if (tab.dbQuery?.mode === 'monitor') {
+      const m = tab.dbQuery.monitor;
+      $('statusFileInfo').textContent = `Redis · MONITOR · ${m?.status || 'idle'} · ${m?.events?.length ?? 0} cmd(s)`;
+    } else {
+      const r = tab.dbQuery?.result;
+      const drvMap = { sqlite: 'SQLite', mysql: 'MySQL', redis: 'Redis', postgres: 'PostgreSQL' };
+      const drv = drvMap[tab.dbQuery?.driver] || 'PostgreSQL';
+      $('statusFileInfo').textContent = r
+        ? `${drv} · ${r.command || (tab.dbQuery?.driver === 'redis' ? 'CMD' : 'SQL')} · ${r.durationMs ?? 0} ms`
+        : `${drv} · ${tab.dbQuery?.driver === 'redis' ? 'CLI' : 'SQL Runner'}`;
+    }
   } else if (tab?.kind === 'api') {
     const m = tab.api?.request?.method || 'GET';
     const st =
@@ -6449,6 +6492,8 @@ function wireEvents() {
         e.preventDefault();
         activeTab.previewMode = !activeTab.previewMode;
         renderViewer();
+        renderStatusBar();
+        scheduleUiSessionSave();
       }
     } else if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '`' || e.code === 'Backquote')) {
       e.preventDefault();
@@ -6473,9 +6518,11 @@ function wireEvents() {
     updateResponsiveClass();
     if (wasNarrow !== state.isNarrow) {
       renderActivityBar();
-      if (!state.workspaces.length) renderSidebar();
+      if (!state.workspaces.length || (wasNarrow && !state.isNarrow)) renderSidebar();
     }
     document.querySelectorAll('.scm-msg-input').forEach(autoGrowTextarea);
+    codeEditorCtrl.relayout({ forceRedraw: false });
+    diffView.relayout();
   }, { signal: windowAbort.signal });
 
   wireTooltips();
@@ -6724,6 +6771,8 @@ async function boot() {
 
     const onWake = async () => {
       syncIdleTicks = 0;
+      codeEditorCtrl.relayout({ forceRedraw: true });
+      diffView.relayout();
       try {
         await syncActiveConversation();
       } catch {}

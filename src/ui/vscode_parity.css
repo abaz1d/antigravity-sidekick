@@ -1138,6 +1138,7 @@ select {
 }
 
 /* Code editor: bounded height + always-visible scrollbar (the global rule only shows thumbs on hover) */
+.viewer-body.editor-mode,
 .viewer-body:has(> .sk-editor-wrap) {
   display: flex;
   flex-direction: column;
@@ -1146,7 +1147,7 @@ select {
 
 .viewer-body > .sk-editor-wrap {
   flex: 1 1 0;
-  height: auto;
+  height: 100%;
   min-height: 0;
 }
 
