@@ -1,5 +1,5 @@
 import { esc } from '../highlight.mjs';
-import { loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
+import { getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import { isSensitiveFilePath } from './settings_view.mjs';
 
 // ---- Search view match highlights in the editor (VS Code findMatchHighlight) ----
@@ -106,6 +106,9 @@ export function createCodeEditorController({
   let themeKind = null;
   let suppressContentEvents = false;
   let statusRaf = 0;
+  let layoutRaf = 0;
+  let needsLayoutOnVisible = false;
+  let hostResizeObserver = null;
   let searchSpec = null;
   let searchTimer = 0;
   const models = new Map(); // tab -> { model, viewState, synced, name }
@@ -510,11 +513,85 @@ export function createCodeEditorController({
     };
   }
 
-  function createEditor() {
+  function isHostVisible() {
+    return Boolean(hostEl?.isConnected && hostEl.clientWidth > 20 && hostEl.clientHeight > 20);
+  }
+
+  function saveViewState() {
+    if (!ed || !edTab || !isHostVisible()) return;
+    const prev = models.get(edTab);
+    if (prev && ed.getModel() === prev.model) prev.viewState = ed.saveViewState();
+  }
+
+  function scheduleLayoutPass(forceRedraw = false) {
+    if (layoutRaf || typeof requestAnimationFrame !== 'function') return;
+    layoutRaf = requestAnimationFrame(() => {
+      layoutRaf = 0;
+      if (!ed || !hostEl?.isConnected) return;
+      if (!isHostVisible()) {
+        needsLayoutOnVisible = true;
+        return;
+      }
+      const wasPending = needsLayoutOnVisible;
+      needsLayoutOnVisible = false;
+      ed.layout();
+      if (wasPending && edTab) {
+        const rec = models.get(edTab);
+        if (rec && ed.getModel() === rec.model) applyPendingReveal(edTab, rec);
+      }
+      if (forceRedraw || wasPending) ed.render(true);
+    });
+  }
+
+  function relayout({ forceRedraw = true } = {}) {
+    if (!ed || !hostEl?.isConnected) return;
+    if (!isHostVisible()) {
+      needsLayoutOnVisible = true;
+      return;
+    }
+    needsLayoutOnVisible = false;
+    ed.layout();
+    if (edTab) {
+      const rec = models.get(edTab);
+      if (rec && ed.getModel() === rec.model) applyPendingReveal(edTab, rec);
+    }
+    if (forceRedraw) ed.render(true);
+    scheduleLayoutPass(forceRedraw);
+  }
+
+  function applyPendingReveal(tab, rec) {
+    if (!ed || !rec || tab !== edTab) return;
+    if (tab._pendingReveal) {
+      const { pos, opts } = tab._pendingReveal;
+      tab._pendingReveal = null;
+      revealRange(tab, pos, opts);
+    } else if (tab.highlightLine) {
+      showHighlightLine(tab, tab.highlightLine);
+    } else if ((tab._pendingCursorRestore || !rec.viewState) && (tab.cursorLine > 1 || tab.cursorCol > 1)) {
+      tab._pendingCursorRestore = false;
+      const model = rec.model;
+      const ln = Math.max(1, Math.min(tab.cursorLine || 1, model.getLineCount()));
+      const col = Math.max(1, Math.min(tab.cursorCol || 1, model.getLineMaxColumn(ln)));
+      ed.setPosition({ lineNumber: ln, column: col });
+      ed.revealLineInCenterIfOutsideViewport(ln);
+    }
+  }
+
+  function createEditor(slot = null) {
     const { monaco } = rt;
     hostEl = document.createElement('div');
     hostEl.className = 'sk-monaco-host';
+    // Attach before creating Monaco so ElementSizeObserver & font measurements see live DOM geometry
+    if (slot) slot.appendChild(hostEl);
     ed = monaco.editor.create(hostEl, baseEditorOptions());
+    if (typeof ResizeObserver !== 'undefined') {
+      hostResizeObserver = new ResizeObserver(() => {
+        if (needsLayoutOnVisible && isHostVisible()) {
+          relayout({ forceRedraw: true });
+        }
+      });
+      hostResizeObserver.observe(hostEl);
+    }
     blameDecorations = ed.createDecorationsCollection();
     searchDecorations = ed.createDecorationsCollection();
     highlightDecorations = ed.createDecorationsCollection();
@@ -700,16 +777,15 @@ export function createCodeEditorController({
   }
 
   function mountEditor(tab, slot) {
-    if (!ed) createEditor();
+    const wasCreated = Boolean(ed);
+    if (!ed) createEditor(slot);
     syncTheme();
     const hadFocus = ed.hasTextFocus();
-    if (edTab && edTab !== tab) {
-      const prev = models.get(edTab);
-      if (prev && ed.getModel() === prev.model) prev.viewState = ed.saveViewState();
-    }
+    if (edTab && edTab !== tab) saveViewState();
     collectModels();
     const rec = getOrCreateModel(tab);
-    slot.appendChild(hostEl);
+    const wasAttachedToSlot = wasCreated && hostEl.parentElement === slot;
+    if (hostEl.parentElement !== slot) slot.appendChild(hostEl);
     if (ed.getModel() !== rec.model) {
       // Collections only track ids; clear them while the old model is still attached
       blameDecorations.clear();
@@ -729,24 +805,25 @@ export function createCodeEditorController({
       wordWrap: wordWrap ? 'on' : 'off',
       ariaLabel: `Code Editor for ${tab.name}`,
     });
-    ed.layout();
-    if (tab._pendingReveal) {
-      const { pos, opts } = tab._pendingReveal;
-      tab._pendingReveal = null;
-      revealRange(tab, pos, opts);
-    } else if (tab.highlightLine) {
-      showHighlightLine(tab, tab.highlightLine);
-    } else if (!rec.viewState && (tab.cursorLine > 1 || tab.cursorCol > 1)) {
-      const model = rec.model;
-      const ln = Math.max(1, Math.min(tab.cursorLine || 1, model.getLineCount()));
-      const col = Math.max(1, Math.min(tab.cursorCol || 1, model.getLineMaxColumn(ln)));
-      ed.setPosition({ lineNumber: ln, column: col });
-      ed.revealLineInCenterIfOutsideViewport(ln);
+    if (isHostVisible()) {
+      needsLayoutOnVisible = false;
+      ed.layout();
+      applyPendingReveal(tab, rec);
+      if (!wasAttachedToSlot) {
+        ed.render(true);
+        scheduleLayoutPass(true);
+      }
+    } else {
+      // Panel is hidden (e.g. inactive IDE tab / collapsed pane): avoid laying out or scrolling into a 5x5 box
+      needsLayoutOnVisible = true;
+      if (!rec.viewState && (tab.cursorLine > 1 || tab.cursorCol > 1)) {
+        tab._pendingCursorRestore = true;
+      }
     }
     refreshAfterModelSwap(tab);
     if (hadFocus || tab._focusOnMount) {
       tab._focusOnMount = false;
-      ed.focus();
+      if (isHostVisible()) ed.focus();
     }
   }
 
@@ -1079,16 +1156,28 @@ export function createCodeEditorController({
     }
 
     body.classList.remove('scroller');
+    body.classList.add('editor-mode');
     const isSensitiveFile = !activeTab.untitled && isSensitiveFilePath(activeTab.relPath);
-    body.innerHTML = `
-      <div class="sk-editor-wrap">
-        <div id="skEditorBannerSlot"></div>
-        <div id="skEditorSlot" class="sk-ed-slot ${isSensitiveFile ? 'sk-sensitive' : ''}"></div>
-      </div>
-    `;
+    // Keep the existing Monaco slot intact across file/tab re-renders so hostEl isn't detached & rebuilt needlessly
+    let slot =
+      body.firstElementChild?.classList?.contains('sk-editor-wrap')
+        ? body.querySelector('#skEditorSlot')
+        : null;
+    if (slot) {
+      slot.classList.toggle('sk-sensitive', isSensitiveFile);
+    } else {
+      body.innerHTML = `
+        <div class="sk-editor-wrap">
+          <div id="skEditorBannerSlot"></div>
+          <div id="skEditorSlot" class="sk-ed-slot ${isSensitiveFile ? 'sk-sensitive' : ''}"></div>
+        </div>
+      `;
+      slot = document.getElementById('skEditorSlot');
+    }
     renderEditorChrome(activeTab);
-    const slot = document.getElementById('skEditorSlot');
+    if (!rt) rt = getEditorRuntime();
     if (rt) {
+      if (slot.firstElementChild !== hostEl) slot.innerHTML = '';
       mountEditor(activeTab, slot);
       return;
     }
@@ -1339,6 +1428,8 @@ export function createCodeEditorController({
     getSelectedText,
     getStatusInfo,
     applySettings,
+    saveViewState,
+    relayout,
     isTabDirty,
     hasAnyDirtyTab,
     evictTab,
