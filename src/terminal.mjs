@@ -126,7 +126,7 @@ function sessionMatchesRoots(session, targetRoots, targetContainer) {
   const sessRoots = normalizeProjectRoots(session.projectRoots, session.projectKey || session.cwd);
   for (const sr of sessRoots) {
     for (const tr of targetRoots) {
-      if (sr === tr || sr.startsWith(`${tr}${sep}`) || tr.startsWith(`${sr}${sep}`)) {
+      if (sr === tr) {
         return true;
       }
     }
@@ -637,16 +637,18 @@ export class TerminalManager {
       }
       if (!lookupRoot && !projectRoots?.length) lookupRoot = homedir();
       const byId = sessionId ? this.sessions.get(sessionId) : null;
-      const existing =
-        byId && byId.kind === 'local' && byId.alive
-          ? byId
-          : this.findLiveLocalSession(lookupRoot, projectRoots);
+      const matchedById = Boolean(byId && byId.kind === 'local' && byId.alive);
+      const existing = matchedById
+        ? byId
+        : this.findLiveLocalSession(lookupRoot, projectRoots);
       if (existing) {
-        // Merge any new workspace roots from this conversation into the shared project session
-        const mergedRoots = normalizeProjectRoots([...(existing.projectRoots || []), ...projectRoots], lookupRoot);
-        if (mergedRoots.length > (existing.projectRoots?.length || 0)) {
-          existing.projectRoots = mergedRoots;
-          if (!existing.containerKey) existing.containerKey = computeContainerKey(mergedRoots);
+        if (!matchedById) {
+          // Merge any new workspace roots from this conversation into the shared project session
+          const mergedRoots = normalizeProjectRoots([...(existing.projectRoots || []), ...projectRoots], lookupRoot);
+          if (mergedRoots.length > (existing.projectRoots?.length || 0)) {
+            existing.projectRoots = mergedRoots;
+            if (!existing.containerKey) existing.containerKey = computeContainerKey(mergedRoots);
+          }
         }
         const wsInfo = await this.ensureWsServer();
         const size = sanitizeColsRows(cols, rows);

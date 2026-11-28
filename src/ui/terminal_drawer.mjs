@@ -46,16 +46,16 @@ function computeMultiRootContainer(roots) {
 function sessionMatchesWorkspaces(session, workspaces) {
   const targets = [...new Set((Array.isArray(workspaces) ? workspaces : []).map(normPath).filter(Boolean))];
   if (targets.length === 0) return false;
-  const sessRoots = [
-    ...new Set(
-      [session.projectRoot, session.cwd, ...(Array.isArray(session.projectRoots) ? session.projectRoots : [])]
-        .map(normPath)
-        .filter(Boolean),
-    ),
-  ];
+  const explicitRoots = [
+    session.projectRoot,
+    ...(Array.isArray(session.projectRoots) ? session.projectRoots : []),
+  ]
+    .map(normPath)
+    .filter(Boolean);
+  const sessRoots = [...new Set(explicitRoots.length > 0 ? explicitRoots : [normPath(session.cwd)].filter(Boolean))];
   for (const sr of sessRoots) {
     for (const tr of targets) {
-      if (sr === tr || sr.startsWith(`${tr}/`) || tr.startsWith(`${sr}/`)) return true;
+      if (sr === tr) return true;
     }
   }
   const targetContainer = computeMultiRootContainer(targets);
@@ -103,6 +103,7 @@ export function createTerminalController({
   let syncingServer = false;
   let pendingRestoreLayout = null;
   let restoringLayout = false;
+  let queuedRemoteSync = null;
 
   const findCtrl = createTerminalFindController({
     getContainer: () => $('termViewport'),
@@ -131,7 +132,7 @@ export function createTerminalController({
   }
 
   function notifyChange() {
-    if (restoringLayout) return;
+    if (restoringLayout || termState.opening) return;
     const all = allSessions();
     onStateChange?.({
       open: termState.open,
@@ -238,14 +239,21 @@ export function createTerminalController({
     // Update visible split panes in viewport without detaching xterm DOM nodes
     const isSplit = Boolean(activeGroup && activeGroup.panes.length > 1);
     viewport.classList.toggle('is-split', isSplit);
+    const mountedPaneEls = new Set();
     for (const g of termState.groups) {
       const showGroup = g.id === termState.activeGroupId;
       for (let i = 0; i < g.panes.length; i++) {
         const s = g.panes[i];
+        mountedPaneEls.add(s.paneEl);
         s.paneEl.classList.toggle('visible', showGroup);
         s.paneEl.classList.toggle('has-left-border', showGroup && i > 0);
         s.paneEl.classList.toggle('focused', s.id === termState.activeSessionId);
         s.paneEl.style.order = String(i);
+      }
+    }
+    for (const child of [...viewport.children]) {
+      if (child.classList?.contains('term-pane') && !mountedPaneEls.has(child)) {
+        child.remove();
       }
     }
 
@@ -323,7 +331,7 @@ export function createTerminalController({
         `;
         viewport.appendChild(emptyEl);
         const btn = emptyEl.querySelector('#btnTermEmptyNew');
-        if (btn) btn.onclick = () => openTerminal({ kind: 'local' });
+        if (btn) btn.onclick = () => { if (!termState.opening) openTerminal({ kind: 'local' }); };
       } else if (termState.opening) {
         emptyEl.innerHTML = '<div>Starting terminal session…</div>';
       }
@@ -570,11 +578,19 @@ export function createTerminalController({
     }
   }
 
+  function flushQueuedRemoteSync() {
+    if (!queuedRemoteSync || syncingServer || termState.opening) return;
+    const next = queuedRemoteSync;
+    queuedRemoteSync = null;
+    void syncWithServer(next);
+  }
+
   async function openTerminal({
     kind = 'local',
     existingSessionId = null,
     cwd,
     projectRoot,
+    projectRoots,
     forceNew = false,
     open = true,
     hostId,
@@ -608,19 +624,20 @@ export function createTerminalController({
         ? cwd || (split && activePair?.session?.kind === 'local' ? activePair.session.cwd : null) || wsRoot || undefined
         : undefined;
     const effectiveProjectRoot = kind === 'local' ? normPath(wsRoot || inheritedCwd) : '';
+    const explicitRoots = Array.isArray(projectRoots) ? projectRoots.map(normPath).filter(Boolean) : [];
     const effectiveRoots =
       kind === 'local'
-        ? [...new Set([...wsList, effectiveProjectRoot].filter(Boolean))]
+        ? existingSessionId
+          ? [...new Set([...explicitRoots, effectiveProjectRoot].filter(Boolean))]
+          : [...new Set([...wsList, effectiveProjectRoot].filter(Boolean))]
         : [];
 
-    if (kind === 'local' && !forceNew && !split && effectiveRoots.length > 0) {
+    if (kind === 'local' && !forceNew && !split && !existingSessionId && effectiveRoots.length > 0) {
       const mounted = allSessions().find(
         (s) =>
           s.kind === 'local' &&
           s.alive &&
-          sessionMatchesWorkspaces(s, effectiveRoots) &&
-          s.ws &&
-          s.ws.readyState === WebSocket.OPEN,
+          sessionMatchesWorkspaces(s, effectiveRoots),
       );
       if (mounted) {
         const pair = findSessionAndGroup(mounted.id);
@@ -632,6 +649,7 @@ export function createTerminalController({
         if (open) termState.open = true;
         renderDrawerChrome();
         if (termState.open) scheduleFitActive({ focus: open });
+        flushQueuedRemoteSync();
         return mounted;
       }
     }
@@ -667,6 +685,7 @@ export function createTerminalController({
         }
         renderDrawerChrome();
         if (termState.open) scheduleFitActive({ focus: open });
+        flushQueuedRemoteSync();
         return existing;
       }
 
@@ -803,11 +822,13 @@ export function createTerminalController({
 
       attachWebSocket(session, res.wsUrl, 0);
       if (termState.open) scheduleFitActive({ focus: open });
+      flushQueuedRemoteSync();
       return session;
     } catch (err) {
       termState.opening = false;
       renderDrawerChrome();
       showToast(`Terminal failed: ${err.message}`);
+      flushQueuedRemoteSync();
       return null;
     }
   }
@@ -940,10 +961,19 @@ export function createTerminalController({
     }
   }
 
+  function flushQueuedRemoteSync() {
+    if (!queuedRemoteSync || syncingServer || termState.opening) return;
+    const { args, resolve } = queuedRemoteSync;
+    queuedRemoteSync = null;
+    syncWithServer(args).finally(() => resolve?.());
+  }
+
   async function restorePendingTerminalLayout() {
     const layout = pendingRestoreLayout;
     pendingRestoreLayout = null;
     if (!layout?.groups?.length) return false;
+    const wsList = activeWsList();
+    const prevRestoring = restoringLayout;
     restoringLayout = true;
     const spawnedGroupIds = [];
     try {
@@ -953,13 +983,16 @@ export function createTerminalController({
         for (let i = 0; i < panes.length; i++) {
           const p = panes[i];
           if (!p?.cwd) continue;
+          if (wsList.length > 0 && !sessionMatchesWorkspaces({ projectRoot: p.projectRoot, cwd: p.cwd }, wsList)) {
+            continue;
+          }
           const sess = await openTerminal({
             kind: 'local',
             cwd: p.cwd,
             projectRoot: p.projectRoot || p.cwd,
             title: p.title || undefined,
-            forceNew: i === 0,
-            split: i > 0 && Boolean(groupId),
+            forceNew: !groupId,
+            split: Boolean(groupId),
             targetGroupId: groupId,
             open: true,
           });
@@ -972,8 +1005,8 @@ export function createTerminalController({
       const targetId = spawnedGroupIds[layout.activeGroupIdx || 0];
       if (targetId) selectGroup(targetId);
     } finally {
-      restoringLayout = false;
-      notifyChange();
+      restoringLayout = prevRestoring;
+      if (!prevRestoring) notifyChange();
     }
     return spawnedGroupIds.length > 0;
   }
@@ -997,16 +1030,39 @@ export function createTerminalController({
     if (typeof restoreMaximized === 'boolean') {
       termState.maximized = restoreMaximized;
     }
-    if (restoreLayout !== undefined) {
-      pendingRestoreLayout = restoreLayout?.groups?.length ? restoreLayout : null;
+    if (restoreOpen === false) {
+      pendingRestoreLayout = null;
+    } else if (restoreLayout !== undefined) {
+      pendingRestoreLayout = restoreOpen === true && restoreLayout?.groups?.length ? restoreLayout : null;
     }
     if (syncingServer || termState.opening) {
-      if (fromRemote) renderDrawerChrome();
+      if (fromRemote) {
+        return new Promise((resolve) => {
+          const prevResolve = queuedRemoteSync?.resolve;
+          queuedRemoteSync = {
+            args: {
+              workspaces,
+              restoreOpen,
+              restoreHeight,
+              restoreSidebarVisible,
+              restoreMaximized,
+              restoreActiveSessionId,
+              restoreLayout,
+              fromRemote: true,
+            },
+            resolve: () => {
+              prevResolve?.();
+              resolve();
+            },
+          };
+          renderDrawerChrome();
+        });
+      }
       return;
     }
     syncingServer = true;
     const prevRestoring = restoringLayout;
-    if (fromRemote) restoringLayout = true;
+    restoringLayout = true;
     try {
       const res = await callTool('sidekick_term_io', { action: 'list' });
       const serverList = Array.isArray(res?.sessions) ? res.sessions : [];
@@ -1022,6 +1078,13 @@ export function createTerminalController({
         }
       }
 
+      const liveMatches = serverList.filter(
+        (sv) => sv.kind === 'local' && sv.alive && sessionMatchesWorkspaces(sv, targetRoots),
+      );
+      const liveMatchIds = new Set(liveMatches.map((sv) => sv.sessionId));
+      const hasWantedLiveMatch = wantedIds.size > 0 && liveMatches.some((sv) => wantedIds.has(sv.sessionId));
+      const shouldOpenAttach = restoreOpen === false ? false : Boolean(termState.open || restoreOpen === true);
+
       for (const s of allSessions()) {
         if (s.kind !== 'local') continue;
         if (targetRoots.length > 0 && !sessionMatchesWorkspaces(s, targetRoots)) {
@@ -1029,13 +1092,20 @@ export function createTerminalController({
           continue;
         }
         const sv = serverById.get(s.id);
+        const remoteRemoved =
+          fromRemote &&
+          (restoreOpen === false ||
+            (restoreLayout &&
+              (restoreLayout.groups?.length === 0 || (hasWantedLiveMatch && !wantedIds.has(s.id)))));
+        if (remoteRemoved) {
+          detachClientPane(s.id);
+          continue;
+        }
         if (!sv) {
-          if (fromRemote && (restoreOpen === false || (wantedIds.size > 0 && !wantedIds.has(s.id)))) {
+          if (fromRemote || !termState.open || s.recovering) {
             detachClientPane(s.id);
-          } else if (termState.open && !s.recovering) {
-            await recoverMissingSession(s);
           } else {
-            detachClientPane(s.id);
+            await recoverMissingSession(s);
           }
         } else if (!sv.alive && s.alive) {
           markSessionExited(s, sv.exitCode ?? 0);
@@ -1053,17 +1123,12 @@ export function createTerminalController({
               existingSessionId: sv.sessionId,
               cwd: sv.cwd,
               projectRoot: sv.projectRoot || s.projectRoot,
+              projectRoots: sv.projectRoots,
               open: Boolean(termState.open || restoreOpen === true),
             });
           }
         }
       }
-
-      const liveMatches = serverList.filter(
-        (sv) => sv.kind === 'local' && sv.alive && sessionMatchesWorkspaces(sv, targetRoots),
-      );
-      const liveMatchIds = new Set(liveMatches.map((sv) => sv.sessionId));
-      const shouldOpenAttach = restoreOpen === false ? false : Boolean(termState.open || restoreOpen !== false);
 
       if (restoreLayout?.groups?.length && liveMatches.length > 0) {
         for (const grp of restoreLayout.groups) {
@@ -1083,6 +1148,7 @@ export function createTerminalController({
               existingSessionId: sv.sessionId,
               cwd: sv.cwd,
               projectRoot: sv.projectRoot || sv.cwd,
+              projectRoots: sv.projectRoots,
               split: Boolean(groupId),
               targetGroupId: groupId,
               open: shouldOpenAttach,
@@ -1094,20 +1160,28 @@ export function createTerminalController({
         }
       }
 
-      for (const sv of liveMatches) {
-        if (findSessionAndGroup(sv.sessionId)) continue;
-        await openTerminal({
-          kind: 'local',
-          existingSessionId: sv.sessionId,
-          cwd: sv.cwd,
-          projectRoot: sv.projectRoot || sv.cwd,
-          open: shouldOpenAttach,
-        });
+      const attachUnlistedLive =
+        !fromRemote &&
+        restoreOpen !== false &&
+        (termState.open || restoreOpen === true) &&
+        (!restoreLayout?.groups?.length || !hasWantedLiveMatch);
+      if (attachUnlistedLive) {
+        for (const sv of liveMatches) {
+          if (findSessionAndGroup(sv.sessionId)) continue;
+          await openTerminal({
+            kind: 'local',
+            existingSessionId: sv.sessionId,
+            cwd: sv.cwd,
+            projectRoot: sv.projectRoot || sv.cwd,
+            projectRoots: sv.projectRoots,
+            open: shouldOpenAttach,
+          });
+        }
       }
 
       if (liveMatches.length > 0) {
         pendingRestoreLayout = null;
-      } else if (restoreOpen === true && termState.groups.length === 0 && primaryWorkspace) {
+      } else if (!fromRemote && restoreOpen === true && termState.groups.length === 0 && primaryWorkspace) {
         const restored = await restorePendingTerminalLayout();
         if (!restored) {
           await openTerminal({
@@ -1143,6 +1217,8 @@ export function createTerminalController({
     } finally {
       restoringLayout = prevRestoring;
       syncingServer = false;
+      if (!prevRestoring && !fromRemote) notifyChange();
+      flushQueuedRemoteSync();
     }
   }
 
@@ -1227,6 +1303,7 @@ export function createTerminalController({
     }
     termState.open = true;
     renderDrawerChrome();
+    if (termState.opening) return true;
     if (termState.groups.length === 0) {
       const restored = await restorePendingTerminalLayout();
       if (!restored) {
@@ -1265,6 +1342,7 @@ export function createTerminalController({
         const splitBtn = e.target.closest('[data-term-split-id]');
         if (splitBtn) {
           e.stopPropagation();
+          if (termState.opening) return;
           const pair = findSessionAndGroup(splitBtn.dataset.termSplitId);
           if (pair) {
             termState.activeGroupId = pair.group.id;
@@ -1299,16 +1377,23 @@ export function createTerminalController({
     }
 
     const btnNew = $('btnTermNew');
-    if (btnNew) btnNew.onclick = () => openTerminal({ kind: 'local', split: false, forceNew: true });
+    if (btnNew) {
+      btnNew.onclick = () => {
+        if (termState.opening) return;
+        openTerminal({ kind: 'local', split: false, forceNew: true });
+      };
+    }
 
     const btnSplit = $('btnTermSplit');
     if (btnSplit) {
-      btnSplit.onclick = () =>
+      btnSplit.onclick = () => {
+        if (termState.opening) return;
         openTerminal({
           kind: 'local',
           split: termState.groups.length > 0,
           forceNew: termState.groups.length > 0,
         });
+      };
     }
 
     const btnCopy = $('btnTermCopy');
