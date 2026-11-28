@@ -38,6 +38,12 @@ export const READ_ONLY_REDIS_COMMANDS = new Set([
   'ZSCORE',
   'ZRANK',
   'ZCOUNT',
+  'XLEN',
+  'XRANGE',
+  'XREVRANGE',
+  'HSCAN',
+  'SSCAN',
+  'ZSCAN',
 ]);
 
 export function isReadOnlyRedisCommand(cmdName) {
@@ -146,6 +152,30 @@ export function tokenizeRedisCommand(input) {
   return tokens;
 }
 
+export function parseMonitorLine(rawLine) {
+  const raw = String(rawLine ?? '');
+  const m = raw.match(/^(\d+(?:\.\d+)?)\s+\[([^\s\]]+)\s+([^\]]+)\]\s*(.*)$/);
+  if (!m) {
+    return { raw, ts: null, timeStr: '', db: '', client: '', cmd: '', args: [] };
+  }
+  const ts = Number(m[1]);
+  let timeStr = '';
+  if (Number.isFinite(ts)) {
+    const d = new Date(ts * 1000);
+    const pad = (n, w = 2) => String(n).padStart(w, '0');
+    timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+  }
+  let tokens = [];
+  try {
+    tokens = tokenizeRedisCommand(m[4]);
+  } catch {
+    tokens = m[4] ? [m[4]] : [];
+  }
+  const cmd = tokens[0] ? String(tokens[0]).toUpperCase() : '';
+  const args = tokens.slice(1);
+  return { raw, ts: Number.isFinite(ts) ? ts : null, timeStr, db: m[2], client: m[3], cmd, args };
+}
+
 export class RedisClient {
   constructor({ host = '127.0.0.1', port = 6379, username = '', password = '', database = '0', tls: useTls = false, rejectUnauthorized = false, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     this.host = host || '127.0.0.1';
@@ -161,6 +191,7 @@ export class RedisClient {
     this.pending = [];
     this.closed = false;
     this.onError = null;
+    this.onMonitorLine = null;
   }
 
   async connect() {
@@ -225,7 +256,7 @@ export class RedisClient {
 
   _onData(chunk) {
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
-    while (this.pending.length > 0) {
+    while (this.pending.length > 0 || this.onMonitorLine) {
       let parsed;
       try {
         parsed = parseRespValue(this.buffer, 0);
@@ -236,10 +267,14 @@ export class RedisClient {
       }
       if (!parsed) break;
       this.buffer = this.buffer.subarray(parsed.nextOffset);
-      const item = this.pending.shift();
-      clearTimeout(item.timer);
-      if (parsed.isError) item.reject(new Error(parsed.value));
-      else item.resolve(parsed.value);
+      if (this.pending.length > 0) {
+        const item = this.pending.shift();
+        clearTimeout(item.timer);
+        if (parsed.isError) item.reject(new Error(parsed.value));
+        else item.resolve(parsed.value);
+      } else if (this.onMonitorLine) {
+        this.onMonitorLine(parsed.isError ? `ERR: ${parsed.value}` : parsed.value);
+      }
     }
   }
 
