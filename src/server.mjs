@@ -3383,6 +3383,10 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           'update_row',
           'insert_row',
           'delete_rows',
+          'redis_action',
+          'redis_monitor_start',
+          'redis_monitor_poll',
+          'redis_monitor_stop',
           'disconnect',
         ]),
         workspaces: z.array(z.string()).optional(),
@@ -3404,6 +3408,18 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         rawText: z.string().optional(),
         schema: z.string().optional(),
         table: z.string().optional(),
+        op: z.enum(['set_ttl', 'rename_key', 'delete_key', 'create_key']).optional(),
+        newKey: z.string().optional(),
+        ttl: z.number().int().nullable().optional(),
+        keyType: z.enum(['string', 'hash', 'list', 'set', 'zset']).optional(),
+        field: z.string().optional(),
+        member: z.string().optional(),
+        score: z.number().optional(),
+        position: z.enum(['head', 'tail']).optional(),
+        pattern: z.string().optional(),
+        maxKeys: z.number().int().optional(),
+        sessionId: z.string().optional(),
+        since: z.number().int().optional(),
         limit: z.number().int().optional(),
         offset: z.number().int().optional(),
         orderBy: z.string().optional(),
@@ -3460,7 +3476,10 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           return okResult(`Connected to ${res.database} (${res.durationMs} ms)`, res);
         }
         if (args.action === 'list_tables') {
-          const res = await dbManager.listTables(args.connId || '', ws);
+          const res = await dbManager.listTables(args.connId || '', ws, {
+            pattern: args.pattern,
+            maxKeys: args.maxKeys,
+          });
           return okResult(`Loaded ${res.tables.length} table(s)`, res);
         }
         if (args.action === 'table_schema') {
@@ -3534,10 +3553,41 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         if (args.action === 'delete_rows') {
           const res = await dbManager.deleteRows(
             args.connId || '',
-            { schema: args.schema || 'public', table: args.table || '', pkFilters: args.pkFilters || [] },
+            { table: args.table || '', schema: args.schema || 'public', pkFilters: args.pkFilters || [] },
             ws,
           );
           return okResult(`Deleted ${res.affected} row(s) from ${res.table}`, res);
+        }
+        if (args.action === 'redis_action') {
+          const res = await dbManager.redisAction(
+            args.connId || '',
+            {
+              op: args.op || '',
+              table: args.table || '',
+              newKey: args.newKey || '',
+              ttl: args.ttl,
+              keyType: args.keyType || 'string',
+              value: args.value,
+              field: args.field,
+              member: args.member,
+              score: args.score,
+              position: args.position,
+            },
+            ws,
+          );
+          return okResult(`Redis ${args.op} completed`, res);
+        }
+        if (args.action === 'redis_monitor_start') {
+          const res = await dbManager.startRedisMonitor(args.connId || '', ws);
+          return okResult('Started Redis MONITOR', res);
+        }
+        if (args.action === 'redis_monitor_poll') {
+          const res = dbManager.pollRedisMonitor(args.sessionId || '', args.since || 0);
+          return okResult(`Polled ${res.events.length} monitor event(s)`, res);
+        }
+        if (args.action === 'redis_monitor_stop') {
+          const res = dbManager.stopRedisMonitor(args.sessionId || '');
+          return okResult('Stopped Redis MONITOR', res);
         }
         if (args.action === 'disconnect') {
           const res = await dbManager.disconnect(args.connId || '');

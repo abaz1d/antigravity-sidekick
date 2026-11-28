@@ -135,3 +135,15 @@ test('block patches built from Monaco regions apply cleanly', async () => {
   assert.match(patch, /\+five/);
   assert.doesNotMatch(patch, /\+TWO/);
 });
+
+test('code_editor reuses Monaco slot, skips 0x0 layout/saveViewState while hidden, and relayouts on reveal', async () => {
+  const src = readFileSync(join(ROOT, 'src/ui/code_editor.mjs'), 'utf-8');
+  assert.match(src, /function isHostVisible\(\)/);
+  assert.match(src, /function saveViewState\(\)/);
+  assert.match(src, /function relayout\(/);
+  assert.match(src, /needsLayoutOnVisible = true/);
+  const appSrc = readFileSync(join(ROOT, 'src/ui/app.mjs'), 'utf-8');
+  assert.match(appSrc, /if \(tab\._reloadPromise\) return tab\._reloadPromise;/);
+  assert.match(appSrc, /codeEditorCtrl\.saveViewState\(\)/);
+  assert.match(appSrc, /codeEditorCtrl\.relayout\(\{ forceRedraw: true \}\)/);
+});
