@@ -12,6 +12,12 @@ const DB_ICONS = {
   play: ci('play'),
   copy: ci('copy'),
   filter: ci('filter'),
+  key: ci('key'),
+  folder: ci('folder'),
+  folderOpened: ci('folder-opened'),
+  listTree: ci('list-tree'),
+  listFlat: ci('list-flat'),
+  broadcast: ci('broadcast'),
 };
 
 const CODICON_NAMES = {
@@ -29,6 +35,12 @@ const CODICON_NAMES = {
   clear: 'clear-all',
   warning: 'warning',
   play: 'play',
+  stop: 'debug-stop',
+  rename: 'rename',
+  check: 'check',
+  save: 'save',
+  json: 'json',
+  key: 'key',
 };
 
 function codicon(name) {
@@ -150,7 +162,143 @@ function isBoolType(type) {
 
 function redisRowOpsSupported(res) {
   const names = (res?.schemaColumns || []).map((c) => c.name).join(',');
-  return names === 'field,value' || names === 'member,score';
+  return names === 'field,value' || names === 'member,score' || names === 'member' || names === 'index,value';
+}
+
+function formatRedisTtl(ttl) {
+  if (ttl === null || ttl === undefined) return '—';
+  const n = Number(ttl);
+  if (!Number.isFinite(n)) return '—';
+  if (n === -1) return 'No limit';
+  if (n <= -2) return 'Expired';
+  if (n < 60) return `${n}s`;
+  const d = Math.floor(n / 86400);
+  const h = Math.floor((n % 86400) / 3600);
+  const m = Math.floor((n % 3600) / 60);
+  const s = n % 60;
+  if (d > 0) return h > 0 ? `${d}d ${h}h` : `${d}d`;
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+}
+
+function formatRedisTtlShort(ttl) {
+  if (ttl === null || ttl === undefined) return '';
+  const n = Number(ttl);
+  if (!Number.isFinite(n) || n === -1) return '';
+  if (n <= -2) return 'exp';
+  if (n < 60) return `${n}s`;
+  if (n < 3600) return `${Math.floor(n / 60)}m`;
+  if (n < 86400) return `${Math.floor(n / 3600)}h`;
+  return `${Math.floor(n / 86400)}d`;
+}
+
+function formatRedisBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function redisTypeMeta(type) {
+  const t = String(type || 'key').toLowerCase();
+  if (t === 'string') return { label: 'STRING', short: 'STR', cls: 'str' };
+  if (t === 'hash') return { label: 'HASH', short: 'HASH', cls: 'hash' };
+  if (t === 'list') return { label: 'LIST', short: 'LIST', cls: 'list' };
+  if (t === 'set') return { label: 'SET', short: 'SET', cls: 'set' };
+  if (t === 'zset') return { label: 'SORTED SET', short: 'ZSET', cls: 'zset' };
+  if (t === 'stream') return { label: 'STREAM', short: 'STRM', cls: 'stream' };
+  return { label: t.toUpperCase(), short: t.slice(0, 4).toUpperCase(), cls: 'other' };
+}
+
+function tryPrettyJson(raw) {
+  if (typeof raw !== 'string') return { ok: false };
+  const trimmed = raw.trim();
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return { ok: false };
+  try {
+    const parsed = JSON.parse(trimmed);
+    return { ok: true, parsed, formatted: JSON.stringify(parsed, null, 2) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function highlightJsonHtml(jsonText) {
+  const tokenRe = /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g;
+  let out = '';
+  let last = 0;
+  let m;
+  while ((m = tokenRe.exec(jsonText)) !== null) {
+    if (m.index > last) out += esc(jsonText.slice(last, m.index));
+    const tok = m[0];
+    let cls = 'db-json-num';
+    if (tok[0] === '"') cls = m[2] ? 'db-json-key' : 'db-json-str';
+    else if (tok === 'true' || tok === 'false' || tok === 'null') cls = 'db-json-kw';
+    out += `<span class="${cls}">${esc(tok)}</span>`;
+    last = m.index + tok.length;
+  }
+  if (last < jsonText.length) out += esc(jsonText.slice(last));
+  return out;
+}
+
+function formatStreamIdTime(id) {
+  const m = String(id || '').match(/^(\d+)-(\d+)$/);
+  if (!m) return '';
+  const ms = Number(m[1]);
+  if (!Number.isFinite(ms) || ms < 1_000_000_000_000) return '';
+  try {
+    return new Date(ms).toISOString().replace('T', ' ').replace('Z', ' UTC');
+  } catch {
+    return '';
+  }
+}
+
+function parseRedisInfo(text) {
+  const sections = [];
+  let cur = { section: 'General', entries: [] };
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#')) {
+      if (cur.entries.length) sections.push(cur);
+      cur = { section: line.replace(/^#+\s*/, '').trim() || 'Info', entries: [] };
+      continue;
+    }
+    const idx = line.indexOf(':');
+    if (idx > 0) {
+      cur.entries.push([line.slice(0, idx), line.slice(idx + 1)]);
+    } else {
+      cur.entries.push([line, '']);
+    }
+  }
+  if (cur.entries.length) sections.push(cur);
+  return sections;
+}
+
+function buildRedisNamespaceTree(keys) {
+  const root = { segment: '', path: '', folders: new Map(), keys: [], count: 0 };
+  for (const item of keys) {
+    const parts = String(item.name || '').split(':');
+    let node = root;
+    node.count += 1;
+    if (parts.length > 1) {
+      for (let i = 0; i < parts.length - 1; i++) {
+        const seg = parts[i] || '(empty)';
+        const path = node.path ? `${node.path}:${seg}` : seg;
+        let child = node.folders.get(seg);
+        if (!child) {
+          child = { segment: seg, path, folders: new Map(), keys: [], count: 0 };
+          node.folders.set(seg, child);
+        }
+        child.count += 1;
+        node = child;
+      }
+      node.keys.push({ ...item, leafName: parts[parts.length - 1] || item.name });
+    } else {
+      node.keys.push({ ...item, leafName: item.name });
+    }
+  }
+  return root;
 }
 
 const SQL_IDENT = String.raw`(?:"(?:[^"]|"")+"|\`(?:[^\`]|\`\`)+\`|\[[^\]]+\]|[A-Za-z_][\w$]*)`;
@@ -256,15 +404,21 @@ export function createDbController({
     nodeVersion: '',
 
     expandedConns: new Set(),
-    tablesByConn: new Map(), // connId -> { loading, error, tables: [], durationMs }
+    tablesByConn: new Map(), // connId -> { loading, error, tables: [], durationMs, totalKeys, dbIndex, hasMore }
     tableFilterByConn: new Map(), // connId -> string
+    redisSearchByConn: new Map(), // connId -> { query, pattern, loading, error, tables: [], hasMore }
+    redisSearchTimers: new Map(), // connId -> timerId
+    redisViewModeByConn: new Map(), // connId -> 'tree' | 'flat'
+    expandedRedisNamespaces: new Set(), // `${connId}:${path}`
     selectedTableKey: null, // `${connId}:${schema}:${name}`
+    sidebarScrollTop: 0,
 
-    // Inline sidebar panel: 'add' | 'edit' | 'import' | null
+    // Inline sidebar panel: 'add' | 'edit' | 'import' | 'redis-add' | null
     sidebarPanel: null,
     formDraft: null,
     formError: null,
     formBusy: false,
+    redisAddDraft: null,
     confirmDeleteId: null,
 
     importFormat: 'uri',
@@ -328,7 +482,11 @@ export function createDbController({
         error: null,
         tables: Array.isArray(res.tables) ? res.tables : [],
         durationMs: res.durationMs ?? null,
+        totalKeys: res.totalKeys ?? null,
+        dbIndex: res.dbIndex ?? null,
+        hasMore: Boolean(res.hasMore),
       });
+      dbState.redisSearchByConn.delete(connId);
       const conn = findConnection(connId);
       if (conn) conn.connected = true;
     } catch (err) {
@@ -358,6 +516,7 @@ export function createDbController({
     dbState.confirmDeleteId = null;
     dbState.formError = null;
     dbState.sidebarPanel = 'add';
+    dbState.sidebarScrollTop = 0;
     dbState.formDraft = {
       id: null,
       uri: '',
@@ -381,6 +540,7 @@ export function createDbController({
     dbState.confirmDeleteId = null;
     dbState.formError = null;
     dbState.sidebarPanel = 'edit';
+    dbState.sidebarScrollTop = 0;
     dbState.formDraft = {
       id: conn.id,
       uri: '',
@@ -404,6 +564,7 @@ export function createDbController({
     dbState.confirmDeleteId = null;
     dbState.importError = null;
     dbState.sidebarPanel = dbState.sidebarPanel === 'import' ? null : 'import';
+    if (dbState.sidebarPanel) dbState.sidebarScrollTop = 0;
     rerenderSidebar();
   }
 
@@ -996,6 +1157,149 @@ export function createDbController({
     openDbQueryTabInWorkbench(conn, initialSql);
   }
 
+  function ensureMonitorState(q) {
+    if (!q.monitor) {
+      q.monitor = {
+        sessionId: null,
+        status: 'stopped', // 'starting' | 'running' | 'stopped'
+        cursor: 0,
+        events: [],
+        error: null,
+        dbFilter: 'all',
+        textFilter: '',
+        paused: false,
+        pollTimer: null,
+        selectedSeq: null,
+      };
+    }
+    return q.monitor;
+  }
+
+  function stopMonitorTimer(m) {
+    if (m?.pollTimer) {
+      clearInterval(m.pollTimer);
+      m.pollTimer = null;
+    }
+  }
+
+  async function stopRedisMonitorTab(tab) {
+    const q = tab?.dbQuery;
+    if (!q?.monitor) return;
+    const m = q.monitor;
+    stopMonitorTimer(m);
+    const sid = m.sessionId;
+    m.sessionId = null;
+    m.status = 'stopped';
+    rerenderViewer();
+    rerenderStatus?.();
+    if (sid) {
+      try {
+        await callTool('sidekick_db', { action: 'redis_monitor_stop', sessionId: sid });
+      } catch {}
+    }
+  }
+
+  async function startRedisMonitorTab(tab) {
+    const q = tab?.dbQuery;
+    if (!q) return;
+    const m = ensureMonitorState(q);
+    if (m.status === 'starting' || m.status === 'running') return;
+    stopMonitorTimer(m);
+    m.status = 'starting';
+    m.error = null;
+    m.cursor = 0;
+    rerenderViewer();
+    rerenderStatus?.();
+    try {
+      const res = await callTool('sidekick_db', {
+        action: 'redis_monitor_start',
+        connId: q.connId,
+        workspaces: getWorkspaceList(),
+      });
+      if (m.status !== 'starting') {
+        if (res?.sessionId) {
+          callTool('sidekick_db', { action: 'redis_monitor_stop', sessionId: res.sessionId }).catch(() => {});
+        }
+        return;
+      }
+      m.sessionId = res.sessionId;
+      m.status = res.status || 'running';
+      m.cursor = res.cursor || 0;
+      m.pollTimer = setInterval(() => pollRedisMonitorTab(tab), 500);
+    } catch (err) {
+      m.status = 'stopped';
+      m.error = err.message;
+    } finally {
+      rerenderViewer();
+      rerenderStatus?.();
+    }
+  }
+
+  async function pollRedisMonitorTab(tab) {
+    const q = tab?.dbQuery;
+    const m = q?.monitor;
+    if (!m || !m.sessionId || m.status !== 'running' || m._polling) return;
+    m._polling = true;
+    try {
+      const res = await callTool('sidekick_db', {
+        action: 'redis_monitor_poll',
+        sessionId: m.sessionId,
+        since: m.cursor,
+      });
+      let changed = false;
+      if (Array.isArray(res?.events) && res.events.length) {
+        m.events.push(...res.events);
+        if (m.events.length > 1000) {
+          m.events.splice(0, m.events.length - 1000);
+        }
+        changed = true;
+      }
+      if (typeof res?.cursor === 'number' && res.cursor > m.cursor) {
+        m.cursor = res.cursor;
+      }
+      if (res?.status && res.status !== m.status) {
+        m.status = res.status;
+        if (res.error) m.error = res.error;
+        stopMonitorTimer(m);
+        m.sessionId = null;
+        rerenderViewer();
+        rerenderStatus?.();
+        return;
+      }
+      if (changed) {
+        patchRedisMonitorDom(tab);
+        rerenderStatus?.();
+      }
+    } catch (err) {
+      m.status = 'stopped';
+      m.error = err.message;
+      stopMonitorTimer(m);
+      m.sessionId = null;
+      rerenderViewer();
+      rerenderStatus?.();
+    } finally {
+      m._polling = false;
+    }
+  }
+
+  function openRedisMonitor(conn) {
+    const tab = openDbQueryTabInWorkbench(conn, '', { mode: 'monitor' });
+    if (tab) startRedisMonitorTab(tab);
+  }
+
+  function disposeDbQueryTab(tab) {
+    const q = tab?.dbQuery;
+    if (q?.monitor) {
+      stopMonitorTimer(q.monitor);
+      const sid = q.monitor.sessionId;
+      q.monitor.sessionId = null;
+      q.monitor.status = 'stopped';
+      if (sid) {
+        callTool('sidekick_db', { action: 'redis_monitor_stop', sessionId: sid }).catch(() => {});
+      }
+    }
+  }
+
   function getSidebarHeaderActionsHtml() {
     return `
       <button type="button" class="icon-btn" id="actDbAdd" title="Add Database Connection" aria-label="Add Database Connection">${DB_ICONS.add}</button>
@@ -1143,7 +1447,351 @@ export function createDbController({
     `;
   }
 
+  function openRedisAddForm(conn) {
+    dbState.confirmDeleteId = null;
+    dbState.formError = null;
+    dbState.sidebarPanel = 'redis-add';
+    dbState.sidebarScrollTop = 0;
+    dbState.redisAddDraft = {
+      connId: conn.id,
+      connLabel: conn.label,
+      key: '',
+      keyType: 'string',
+      ttl: '',
+      field: '',
+      member: '',
+      score: '0',
+      value: '',
+    };
+    rerenderSidebar();
+  }
+
+  function renderRedisAddFormHtml() {
+    const d = dbState.redisAddDraft;
+    if (!d) return '';
+    return `
+      <form id="dbRedisAddForm" class="hosts-form" novalidate>
+        <div class="hosts-form-title">New Redis Key · ${esc(d.connLabel || '')}</div>
+        <label class="hosts-field">
+          <span>Key Name</span>
+          <input type="text" id="dbRedisAddKey" value="${esc(d.key)}" placeholder="e.g. user:100 or session:abc" autocomplete="off" spellcheck="false" />
+        </label>
+        <div class="hosts-field-row">
+          <label class="hosts-field">
+            <span>Type</span>
+            <select id="dbRedisAddType" class="hosts-select">
+              <option value="string" ${d.keyType === 'string' ? 'selected' : ''}>String</option>
+              <option value="hash" ${d.keyType === 'hash' ? 'selected' : ''}>Hash</option>
+              <option value="list" ${d.keyType === 'list' ? 'selected' : ''}>List</option>
+              <option value="set" ${d.keyType === 'set' ? 'selected' : ''}>Set</option>
+              <option value="zset" ${d.keyType === 'zset' ? 'selected' : ''}>Sorted Set</option>
+            </select>
+          </label>
+          <label class="hosts-field">
+            <span>TTL (seconds, optional)</span>
+            <input type="number" id="dbRedisAddTtl" value="${esc(d.ttl)}" placeholder="No limit" min="1" />
+          </label>
+        </div>
+        ${
+          d.keyType === 'hash'
+            ? `<label class="hosts-field">
+                <span>Initial Field</span>
+                <input type="text" id="dbRedisAddField" value="${esc(d.field)}" placeholder="field_name" autocomplete="off" spellcheck="false" />
+              </label>`
+            : ''
+        }
+        ${
+          d.keyType === 'set' || d.keyType === 'zset'
+            ? `<div class="hosts-field-row">
+                <label class="hosts-field" style="flex:2">
+                  <span>Initial Member</span>
+                  <input type="text" id="dbRedisAddMember" value="${esc(d.member)}" placeholder="member" autocomplete="off" spellcheck="false" />
+                </label>
+                ${
+                  d.keyType === 'zset'
+                    ? `<label class="hosts-field" style="flex:1">
+                        <span>Score</span>
+                        <input type="number" step="any" id="dbRedisAddScore" value="${esc(d.score)}" placeholder="0" />
+                      </label>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
+        ${
+          d.keyType === 'string' || d.keyType === 'hash' || d.keyType === 'list'
+            ? `<label class="hosts-field">
+                <span>${d.keyType === 'list' ? 'Initial Item' : 'Value'}</span>
+                <textarea id="dbRedisAddValue" class="hosts-textarea" rows="3" placeholder="${d.keyType === 'string' ? 'Plain text or JSON...' : 'Value'}" spellcheck="false">${esc(d.value)}</textarea>
+              </label>`
+            : ''
+        }
+        ${dbState.formError ? `<div class="hosts-error" role="alert">${esc(dbState.formError)}</div>` : ''}
+        <div class="hosts-form-actions">
+          <button type="submit" class="btn-sm primary" ${dbState.formBusy ? 'disabled' : ''}>${dbState.formBusy ? 'Creating...' : 'Create Key'}</button>
+          <button type="button" class="btn-sm secondary" id="btnDbCancelRedisAdd">Cancel</button>
+        </div>
+      </form>
+    `;
+  }
+
+  async function submitRedisAddForm() {
+    const d = dbState.redisAddDraft;
+    if (!d || dbState.formBusy) return;
+    dbState.formError = null;
+    if (!d.key.trim()) {
+      dbState.formError = 'Key name is required.';
+      rerenderSidebar();
+      return;
+    }
+    dbState.formBusy = true;
+    rerenderSidebar();
+    try {
+      const ttlNum = d.ttl.trim() ? Number(d.ttl.trim()) : null;
+      await callTool('sidekick_db', {
+        action: 'redis_action',
+        op: 'create_key',
+        connId: d.connId,
+        table: d.key.trim(),
+        keyType: d.keyType,
+        ttl: ttlNum && Number.isFinite(ttlNum) ? Math.floor(ttlNum) : null,
+        field: d.field,
+        member: d.member,
+        score: d.score !== '' ? Number(d.score) : 0,
+        value: d.value,
+        workspaces: getWorkspaceList(),
+      });
+      const createdKey = d.key.trim();
+      const conn = findConnection(d.connId);
+      dbState.sidebarPanel = null;
+      dbState.redisAddDraft = null;
+      dbState.expandedConns.add(d.connId);
+      showToast(`Created key "${createdKey}"`);
+      await loadTablesForConnection(d.connId, { force: true });
+      if (conn) {
+        openTablePreview(conn, { schema: `db${conn.database || '0'}`, name: createdKey });
+      }
+    } catch (err) {
+      dbState.formError = err.message;
+      rerenderSidebar();
+    } finally {
+      dbState.formBusy = false;
+    }
+  }
+
+  function matchesRedisKeyFilter(item, rawQuery) {
+    const q = String(rawQuery || '').trim();
+    if (!q) return true;
+    const lower = q.toLowerCase();
+    if (lower.startsWith('type:')) {
+      const t = lower.slice(5).trim();
+      return !t || String(item.type || '').toLowerCase().includes(t);
+    }
+    if (q.includes('*') || q.includes('?')) {
+      const escRe = q.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+      try {
+        return new RegExp(`^${escRe}$`, 'i').test(item.name);
+      } catch {
+        // fallback to substring
+      }
+    }
+    return item.name.toLowerCase().includes(lower) || String(item.type || '').toLowerCase().includes(lower);
+  }
+
+  function toRedisScanPattern(rawQuery) {
+    const q = String(rawQuery || '').trim();
+    if (!q || q.toLowerCase().startsWith('type:')) return '*';
+    if (q.includes('*') || q.includes('?')) return q;
+    return `*${q}*`;
+  }
+
+  async function searchRedisKeysOnServer(connId, rawQuery) {
+    const q = String(rawQuery || '').trim();
+    if (!q) {
+      dbState.redisSearchByConn.delete(connId);
+      rerenderSidebar();
+      return;
+    }
+    const pattern = toRedisScanPattern(q);
+    if (pattern === '*') {
+      dbState.redisSearchByConn.delete(connId);
+      rerenderSidebar();
+      return;
+    }
+    const prev = dbState.redisSearchByConn.get(connId);
+    dbState.redisSearchByConn.set(connId, {
+      query: q,
+      pattern,
+      loading: true,
+      error: null,
+      tables: prev?.tables || [],
+      hasMore: false,
+    });
+    rerenderSidebar();
+    try {
+      const res = await callTool('sidekick_db', {
+        action: 'list_tables',
+        connId,
+        pattern,
+        maxKeys: 2000,
+        workspaces: getWorkspaceList(),
+      });
+      // Ignore stale response if user changed the filter while request was in-flight
+      const latest = (dbState.tableFilterByConn.get(connId) || '').trim();
+      if (latest !== q) return;
+      dbState.redisSearchByConn.set(connId, {
+        query: q,
+        pattern,
+        loading: false,
+        error: null,
+        tables: Array.isArray(res.tables) ? res.tables : [],
+        hasMore: Boolean(res.hasMore),
+      });
+    } catch (err) {
+      dbState.redisSearchByConn.set(connId, {
+        query: q,
+        pattern,
+        loading: false,
+        error: err.message,
+        tables: [],
+        hasMore: false,
+      });
+    } finally {
+      rerenderSidebar();
+    }
+  }
+
+  function renderRedisSidebarChildrenHtml(c, tState) {
+    if (tState?.loading) {
+      return '<div class="db-tree-msg">Scanning Redis keys...</div>';
+    }
+    if (tState?.error) {
+      return `
+        <div class="db-tree-error" role="alert">
+          <div>${esc(tState.error)}</div>
+          <button type="button" class="btn-sm secondary" data-db-retry-conn="${esc(c.id)}">Retry</button>
+        </div>`;
+    }
+    if (!tState) return '';
+
+    const rawFilter = dbState.tableFilterByConn.get(c.id) || '';
+    const filterVal = rawFilter.trim();
+    const sState = filterVal ? dbState.redisSearchByConn.get(c.id) : null;
+    const baseKeys = sState && !sState.error && !sState.loading ? sState.tables : tState.tables || [];
+    const allKeys = tState.tables || [];
+    const filtered = filterVal ? baseKeys.filter((k) => matchesRedisKeyFilter(k, filterVal)) : allKeys;
+
+    const viewMode = dbState.redisViewModeByConn.get(c.id) || 'tree';
+    const dbIdx = tState.dbIndex ?? c.database ?? '0';
+    const countText =
+      tState.totalKeys != null && tState.totalKeys > allKeys.length
+        ? `${allKeys.length.toLocaleString()} of ${tState.totalKeys.toLocaleString()} keys`
+        : `${(tState.totalKeys ?? allKeys.length).toLocaleString()} key${(tState.totalKeys ?? allKeys.length) === 1 ? '' : 's'}`;
+
+    const summaryBar = `
+      <div class="db-redis-side-bar">
+        <span class="db-redis-side-meta" title="db${esc(dbIdx)} · ${esc(countText)}">db${esc(dbIdx)} · ${esc(countText)}</span>
+        <div class="db-redis-side-btns">
+          <button type="button" class="row-action-btn ${viewMode === 'tree' ? 'is-active' : ''}" data-db-redis-view="${esc(c.id)}" data-mode="tree" title="Tree View (group by :)" aria-label="Tree View" aria-pressed="${viewMode === 'tree'}">${DB_ICONS.listTree}</button>
+          <button type="button" class="row-action-btn ${viewMode === 'flat' ? 'is-active' : ''}" data-db-redis-view="${esc(c.id)}" data-mode="flat" title="List View" aria-label="List View" aria-pressed="${viewMode === 'flat'}">${DB_ICONS.listFlat}</button>
+        </div>
+      </div>`;
+
+    const filterBox =
+      allKeys.length > 0 || filterVal
+        ? `<div class="db-table-filter-wrap">
+            <div class="db-filter-input-box">
+              <input type="text" class="db-table-filter" data-db-filter="${esc(c.id)}" value="${esc(rawFilter)}" placeholder="Search keys (mfa*, *token*, type:hash)..." aria-label="Search keys in ${esc(c.label)}" />
+              ${rawFilter ? `<button type="button" class="db-filter-clear-btn" data-db-filter-clear="${esc(c.id)}" title="Clear search" aria-label="Clear search">${codicon('close')}</button>` : ''}
+            </div>
+          </div>`
+        : '';
+
+    const searchStatusHtml = sState?.loading
+      ? `<div class="db-redis-search-meta">Scanning Redis for <code>${esc(sState.pattern)}</code>…</div>`
+      : sState?.error
+        ? `<div class="db-redis-search-meta is-err">${esc(sState.error)}</div>`
+        : sState
+          ? `<div class="db-redis-search-meta">Server match <code>${esc(sState.pattern)}</code>: ${filtered.length} key${filtered.length === 1 ? '' : 's'}${sState.hasMore ? ' (partial)' : ''}</div>`
+          : filterVal && tState.hasMore
+            ? `<div class="db-redis-search-meta"><span>Filtering ${allKeys.length.toLocaleString()} loaded keys</span><button type="button" class="db-link-btn" data-db-redis-scan="${esc(c.id)}">Scan server</button></div>`
+            : filterVal
+              ? `<div class="db-redis-search-meta">${filtered.length} match${filtered.length === 1 ? '' : 'es'}</div>`
+              : '';
+
+    if (allKeys.length === 0 && !filterVal) {
+      return `
+        ${summaryBar}
+        <div class="db-tree-msg">
+          <span>No keys in db${esc(dbIdx)}.</span>
+          <button type="button" class="btn-sm secondary" data-db-redis-add="${esc(c.id)}">Add Key</button>
+          <button type="button" class="btn-sm secondary" data-db-sql="${esc(c.id)}">CLI</button>
+        </div>`;
+    }
+    if (filtered.length === 0) {
+      return `
+        ${summaryBar}${filterBox}${searchStatusHtml}
+        <div class="db-tree-msg">
+          <span>No keys match "${esc(filterVal)}".</span>
+          ${tState.hasMore && !sState?.loading ? `<button type="button" class="btn-sm secondary" data-db-redis-scan="${esc(c.id)}">Scan Server</button>` : ''}
+        </div>`;
+    }
+
+    const renderLeafRow = (item, labelText, depth = 0) => {
+      const key = `${c.id}:${item.schema}:${item.name}`;
+      const sel = dbState.selectedTableKey === key ? 'selected' : '';
+      const meta = redisTypeMeta(item.type);
+      const ttlShort = formatRedisTtlShort(item.ttl);
+      const padLeft = 22 + depth * 12;
+      return `
+        <button type="button" class="tree-row db-table-row db-redis-key-row ${sel}" style="padding-left:${padLeft}px" data-db-open-table="${esc(c.id)}" data-db-schema="${esc(item.schema || `db${dbIdx}`)}" data-db-table="${esc(item.name)}" title="${esc(item.name)} (${meta.label}${item.ttl != null ? ` · TTL ${formatRedisTtl(item.ttl)}` : ''})">
+          <span class="db-redis-type is-${meta.cls}">${meta.short}</span>
+          <span class="tree-name">${esc(labelText)}</span>
+          ${ttlShort ? `<span class="db-row-hint">${esc(ttlShort)}</span>` : ''}
+        </button>`;
+    };
+
+    let listHtml = '';
+    if (viewMode === 'flat') {
+      listHtml = filtered.map((item) => renderLeafRow(item, item.name, 0)).join('');
+    } else {
+      const tree = buildRedisNamespaceTree(filtered);
+      const renderNode = (node, depth) => {
+        let html = '';
+        const folders = [...node.folders.values()].sort((a, b) => a.segment.localeCompare(b.segment));
+        for (const folder of folders) {
+          const nsKey = `${c.id}:${folder.path}`;
+          const expanded = Boolean(filterVal) || dbState.expandedRedisNamespaces.has(nsKey);
+          const padLeft = 20 + depth * 12;
+          html += `
+            <button type="button" class="tree-row db-redis-ns-row" style="padding-left:${padLeft}px" data-db-redis-ns="${esc(nsKey)}" aria-expanded="${expanded}" title="${esc(folder.path)}:* (${folder.count})">
+              <span class="tree-chevron">${expanded ? ICONS.chevronDown : ICONS.chevronRight}</span>
+              <span class="tree-icon db-redis-ns-icon">${expanded ? DB_ICONS.folderOpened : DB_ICONS.folder}</span>
+              <span class="tree-name">${esc(folder.segment)}</span>
+              <span class="db-redis-ns-count">${folder.count}</span>
+            </button>`;
+          if (expanded) {
+            html += renderNode(folder, depth + 1);
+          }
+        }
+        for (const item of node.keys) {
+          html += renderLeafRow(item, item.leafName || item.name, depth);
+        }
+        return html;
+      };
+      listHtml = renderNode(tree, 0);
+    }
+
+    return `${summaryBar}${filterBox}${searchStatusHtml}<div class="db-table-list">${listHtml}</div>`;
+  }
+
   function renderDbSidebarBody(container) {
+    // Capture live scroll position before replacing innerHTML; skip zeroing when hidden (display: none in narrow-viewer)
+    const prevWrap = container.querySelector('.db-sidebar-wrap');
+    if (prevWrap && (prevWrap.scrollTop > 0 || prevWrap.clientHeight > 0)) {
+      dbState.sidebarScrollTop = prevWrap.scrollTop;
+    }
+
     if (!dbState.loaded && !dbState.loading) {
       queueMicrotask(() => refreshConnections({ silent: false }));
     }
@@ -1153,7 +1801,9 @@ export function createDbController({
         ? renderConnFormHtml()
         : dbState.sidebarPanel === 'import'
           ? renderImportPanelHtml()
-          : '';
+          : dbState.sidebarPanel === 'redis-add'
+            ? renderRedisAddFormHtml()
+            : '';
 
     let contentHtml = '';
     if (dbState.loading && !dbState.loaded) {
@@ -1189,7 +1839,9 @@ export function createDbController({
 
           let childrenHtml = '';
           if (isOpen) {
-            if (tState?.loading) {
+            if (c.driver === 'redis') {
+              childrenHtml = renderRedisSidebarChildrenHtml(c, tState);
+            } else if (tState?.loading) {
               childrenHtml = '<div class="db-tree-msg">Connecting and loading tables...</div>';
             } else if (tState?.error) {
               childrenHtml = `
@@ -1275,7 +1927,13 @@ export function createDbController({
                   </span>
                 </button>
                 <div class="db-conn-actions">
-                  <button type="button" class="row-action-btn" data-db-sql="${esc(c.id)}" title="Open SQL Query Runner" aria-label="Open SQL Runner for ${esc(c.label)}">${DB_ICONS.sql}</button>
+                  ${
+                    c.driver === 'redis'
+                      ? `<button type="button" class="row-action-btn" data-db-redis-add="${esc(c.id)}" title="Add Redis Key" aria-label="Add key to ${esc(c.label)}">${DB_ICONS.add}</button>
+                         <button type="button" class="row-action-btn" data-db-redis-monitor="${esc(c.id)}" title="Live Command Monitor (MONITOR)" aria-label="Open Redis Monitor for ${esc(c.label)}">${DB_ICONS.broadcast}</button>`
+                      : ''
+                  }
+                  <button type="button" class="row-action-btn" data-db-sql="${esc(c.id)}" title="${c.driver === 'redis' ? 'Open Redis CLI' : 'Open SQL Query Runner'}" aria-label="${c.driver === 'redis' ? 'Open Redis CLI' : 'Open SQL Runner'} for ${esc(c.label)}">${DB_ICONS.sql}</button>
                   ${
                     c.source === 'saved'
                       ? `
@@ -1294,6 +1952,15 @@ export function createDbController({
     }
 
     container.innerHTML = `<div class="scroller db-sidebar-wrap">${panelHtml}${contentHtml}</div>`;
+    const wrap = container.querySelector('.db-sidebar-wrap');
+    if (wrap) {
+      wrap.scrollTop = dbState.sidebarScrollTop;
+      wrap.addEventListener('scroll', () => {
+        if (wrap.scrollTop > 0 || wrap.clientHeight > 0) {
+          dbState.sidebarScrollTop = wrap.scrollTop;
+        }
+      });
+    }
     wireSidebarDom(container);
   }
 
@@ -1391,6 +2058,35 @@ export function createDbController({
       };
     }
 
+    // Redis Add Key form bindings
+    const redisAddForm = container.querySelector('#dbRedisAddForm');
+    if (redisAddForm && dbState.redisAddDraft) {
+      const d = dbState.redisAddDraft;
+      const syncRedisField = (id, key) => {
+        const el = redisAddForm.querySelector(id);
+        if (el) el.oninput = () => { d[key] = el.value; };
+      };
+      syncRedisField('#dbRedisAddKey', 'key');
+      syncRedisField('#dbRedisAddTtl', 'ttl');
+      syncRedisField('#dbRedisAddField', 'field');
+      syncRedisField('#dbRedisAddMember', 'member');
+      syncRedisField('#dbRedisAddScore', 'score');
+      syncRedisField('#dbRedisAddValue', 'value');
+      const rType = redisAddForm.querySelector('#dbRedisAddType');
+      if (rType) {
+        rType.onchange = () => {
+          d.keyType = rType.value;
+          rerenderSidebar();
+        };
+      }
+      const cancelRedisAdd = redisAddForm.querySelector('#btnDbCancelRedisAdd');
+      if (cancelRedisAdd) cancelRedisAdd.onclick = () => closeInlinePanel();
+      redisAddForm.onsubmit = (e) => {
+        e.preventDefault();
+        submitRedisAddForm();
+      };
+    }
+
     const retryBtn = container.querySelector('#btnDbRetryList');
     if (retryBtn) retryBtn.onclick = () => refreshConnections({ silent: false });
     const emptyAdd = container.querySelector('#btnDbEmptyAdd');
@@ -1398,23 +2094,73 @@ export function createDbController({
     const emptyImp = container.querySelector('#btnDbEmptyImport');
     if (emptyImp) emptyImp.onclick = () => openImportPanel();
 
-    // Table filter inputs
+    // Table / Redis key filter inputs
     container.querySelectorAll('[data-db-filter]').forEach((inp) => {
       inp.oninput = () => {
         const id = inp.dataset.dbFilter;
         const pos = inp.selectionStart;
-        dbState.tableFilterByConn.set(id, inp.value);
+        const val = inp.value;
+        dbState.tableFilterByConn.set(id, val);
+        const conn = findConnection(id);
+        const tState = dbState.tablesByConn.get(id);
+        const prevTimer = dbState.redisSearchTimers.get(id);
+        if (prevTimer) clearTimeout(prevTimer);
+        if (conn?.driver === 'redis') {
+          if (!val.trim()) {
+            dbState.redisSearchByConn.delete(id);
+          } else if (tState?.hasMore && val.trim().length >= 2) {
+            dbState.redisSearchTimers.set(
+              id,
+              setTimeout(() => {
+                dbState.redisSearchTimers.delete(id);
+                searchRedisKeysOnServer(id, val);
+              }, 320),
+            );
+          }
+        }
         rerenderSidebar();
         const next = document.querySelector(`[data-db-filter="${CSS.escape(id)}"]`);
         if (next) {
-          next.focus();
+          next.focus({ preventScroll: true });
           try { next.setSelectionRange(pos, pos); } catch {}
+        }
+      };
+      inp.onkeydown = (e) => {
+        const id = inp.dataset.dbFilter;
+        const conn = findConnection(id);
+        if (conn?.driver !== 'redis') return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const prevTimer = dbState.redisSearchTimers.get(id);
+          if (prevTimer) clearTimeout(prevTimer);
+          searchRedisKeysOnServer(id, inp.value);
+        } else if (e.key === 'Escape' && inp.value) {
+          e.preventDefault();
+          dbState.tableFilterByConn.set(id, '');
+          dbState.redisSearchByConn.delete(id);
+          rerenderSidebar();
+          document.querySelector(`[data-db-filter="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
         }
       };
     });
 
     // Delegated clicks for connections & tables
     container.onclick = (e) => {
+      const clearFilterBtn = e.target.closest('[data-db-filter-clear]');
+      if (clearFilterBtn) {
+        const id = clearFilterBtn.dataset.dbFilterClear;
+        dbState.tableFilterByConn.set(id, '');
+        dbState.redisSearchByConn.delete(id);
+        rerenderSidebar();
+        document.querySelector(`[data-db-filter="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+        return;
+      }
+      const redisScanBtn = e.target.closest('[data-db-redis-scan]');
+      if (redisScanBtn) {
+        const id = redisScanBtn.dataset.dbRedisScan;
+        searchRedisKeysOnServer(id, dbState.tableFilterByConn.get(id) || '');
+        return;
+      }
       const toggleEl = e.target.closest('[data-db-toggle]');
       if (toggleEl) {
         toggleConnection(toggleEl.dataset.dbToggle);
@@ -1423,6 +2169,32 @@ export function createDbController({
       const retryConn = e.target.closest('[data-db-retry-conn]');
       if (retryConn) {
         loadTablesForConnection(retryConn.dataset.dbRetryConn, { force: true });
+        return;
+      }
+      const redisAddBtn = e.target.closest('[data-db-redis-add]');
+      if (redisAddBtn) {
+        const conn = findConnection(redisAddBtn.dataset.dbRedisAdd);
+        if (conn) openRedisAddForm(conn);
+        return;
+      }
+      const redisMonBtn = e.target.closest('[data-db-redis-monitor]');
+      if (redisMonBtn) {
+        const conn = findConnection(redisMonBtn.dataset.dbRedisMonitor);
+        if (conn) openRedisMonitor(conn);
+        return;
+      }
+      const redisViewBtn = e.target.closest('[data-db-redis-view]');
+      if (redisViewBtn) {
+        dbState.redisViewModeByConn.set(redisViewBtn.dataset.dbRedisView, redisViewBtn.dataset.mode || 'tree');
+        rerenderSidebar();
+        return;
+      }
+      const redisNsBtn = e.target.closest('[data-db-redis-ns]');
+      if (redisNsBtn) {
+        const nsKey = redisNsBtn.dataset.dbRedisNs;
+        if (dbState.expandedRedisNamespaces.has(nsKey)) dbState.expandedRedisNamespaces.delete(nsKey);
+        else dbState.expandedRedisNamespaces.add(nsKey);
+        rerenderSidebar();
         return;
       }
       const sqlBtn = e.target.closest('[data-db-sql]');
@@ -1769,6 +2541,946 @@ export function createDbController({
       </div>`;
   }
 
+  // ---- Redis Key Inspector (Redis Insight style) ----
+  function inferRedisKeyType(res) {
+    if (res?.keyType && res.keyType !== 'none') return res.keyType;
+    const cols = (res?.schemaColumns || []).map((c) => c.name).join(',');
+    if (cols === 'field,value') return 'hash';
+    if (cols === 'member,score') return 'zset';
+    if (cols === 'index,value') return 'list';
+    if (cols === 'member') return 'set';
+    if (cols === 'id,fields') return 'stream';
+    return res?.keyType || 'string';
+  }
+
+  function renderRedisKeyTabBody(tab, body, db, res) {
+    const keyType = inferRedisKeyType(res);
+    const typeMeta = redisTypeMeta(keyType);
+    const ttl = res.ttl ?? (res.columns?.[1] === 'ttl' ? res.rows?.[0]?.[1] : null);
+    const totalCount = res.totalCount ?? res.rows?.length ?? 0;
+
+    if (!(db.selectedRows instanceof Set)) db.selectedRows = new Set();
+
+    const rawStrVal = res.fullValue !== undefined ? res.fullValue : (res.rows?.[0]?.[2] ?? '');
+    const strVal = rawStrVal == null ? '' : String(rawStrVal);
+    const sizeText =
+      keyType === 'string'
+        ? formatRedisBytes(res.keySize ?? strVal.length)
+        : keyType === 'hash'
+          ? `${totalCount.toLocaleString()} field${totalCount === 1 ? '' : 's'}`
+          : keyType === 'list'
+            ? `${totalCount.toLocaleString()} item${totalCount === 1 ? '' : 's'}`
+            : keyType === 'stream'
+              ? `${totalCount.toLocaleString()} entr${totalCount === 1 ? 'y' : 'ies'}`
+              : `${totalCount.toLocaleString()} member${totalCount === 1 ? '' : 's'}`;
+
+    const prevGrid = body.querySelector('.db-grid-wrap');
+    const prevCode = body.querySelector('.db-redis-str-pane, .db-redis-code');
+    const viewSig = JSON.stringify([tab.key, keyType, db.offset, db.limit]);
+    const keepScroll = body.dataset.dbViewSig === viewSig;
+    const scrollState = keepScroll
+      ? {
+          gridTop: prevGrid?.scrollTop || 0,
+          gridLeft: prevGrid?.scrollLeft || 0,
+          codeTop: prevCode?.scrollTop || 0,
+        }
+      : null;
+
+    const ttlTitle =
+      ttl != null && Number(ttl) >= 0
+        ? `Exact TTL: ${ttl}s · Click to edit TTL`
+        : `${formatRedisTtl(ttl)} · Click to set TTL`;
+
+    const headerHtml = `
+      <div class="db-redis-header">
+        <div class="db-redis-title-group">
+          <span class="db-redis-type is-${typeMeta.cls}">${esc(typeMeta.label)}</span>
+          <code class="db-redis-keyname" title="${esc(db.table)}">${esc(db.table)}</code>
+          ${actionBtn({ id: 'btnRedisCopyKey', icon: 'copy', title: 'Copy key name' })}
+        </div>
+        <div class="db-redis-meta">
+          <button type="button" class="db-redis-pill is-clickable ${db.redisTtlEditing ? 'is-active' : ''}" id="btnRedisEditTtl" title="${esc(ttlTitle)}">
+            TTL: <strong>${esc(formatRedisTtl(ttl))}</strong>
+          </button>
+          <span class="db-redis-pill">Size: <strong>${esc(sizeText)}</strong></span>
+          ${res.encoding ? `<span class="db-redis-pill">Encoding: <strong>${esc(res.encoding)}</strong></span>` : ''}
+          <span class="db-redis-pill">${esc(db.schema || 'db0')}</span>
+        </div>
+        <div class="db-actionbar" role="toolbar" aria-label="Redis key actions">
+          ${actionBtn({ id: 'btnRedisRefresh', icon: 'refresh', title: tab.loading ? 'Loading…' : 'Refresh Key', disabled: tab.loading, extraClass: tab.loading ? 'is-spinning' : '' })}
+          ${actionBtn({ id: 'btnRedisRename', icon: 'rename', title: 'Rename Key', active: Boolean(db.redisRenameEditing) })}
+          ${actionBtn({ id: 'btnRedisOpenCli', icon: 'terminal', title: 'Open in Redis CLI' })}
+          ${actionBtn({ id: 'btnRedisDeleteKey', icon: 'trash', title: 'Delete Key', active: Boolean(db.redisConfirmDeleteKey) })}
+        </div>
+      </div>
+      ${tab.error ? `<div class="db-banner-error" role="alert">${esc(tab.error)}</div>` : ''}
+    `;
+
+    let inlineBarHtml = '';
+    if (db.redisTtlEditing) {
+      const te = db.redisTtlEditing;
+      inlineBarHtml = `
+        <form id="dbRedisTtlForm" class="db-redis-inline-bar">
+          <label for="inpRedisTtl">TTL (seconds):</label>
+          <input type="number" id="inpRedisTtl" class="db-filter-input" min="1" placeholder="e.g. 3600" value="${esc(te.value)}" ${te.saving ? 'disabled' : ''} />
+          <button type="submit" class="btn-sm primary" ${te.saving ? 'disabled' : ''}>${te.saving ? 'Saving…' : 'Set TTL'}</button>
+          <button type="button" class="btn-sm secondary" id="btnRedisPersist" ${te.saving ? 'disabled' : ''}>No limit</button>
+          <button type="button" class="btn-sm secondary" id="btnRedisTtlCancel" ${te.saving ? 'disabled' : ''}>Cancel</button>
+          ${te.error ? `<span class="db-cell-edit-error">${esc(te.error)}</span>` : ''}
+        </form>`;
+    } else if (db.redisRenameEditing) {
+      const re = db.redisRenameEditing;
+      inlineBarHtml = `
+        <form id="dbRedisRenameForm" class="db-redis-inline-bar">
+          <label for="inpRedisRename">New key name:</label>
+          <input type="text" id="inpRedisRename" class="db-filter-input" style="flex:1;max-width:360px" value="${esc(re.value)}" ${re.saving ? 'disabled' : ''} spellcheck="false" autocomplete="off" />
+          <button type="submit" class="btn-sm primary" ${re.saving ? 'disabled' : ''}>${re.saving ? 'Renaming…' : 'Rename'}</button>
+          <button type="button" class="btn-sm secondary" id="btnRedisRenameCancel" ${re.saving ? 'disabled' : ''}>Cancel</button>
+          ${re.error ? `<span class="db-cell-edit-error">${esc(re.error)}</span>` : ''}
+        </form>`;
+    } else if (db.redisConfirmDeleteKey) {
+      const dk = db.redisConfirmDeleteKey;
+      inlineBarHtml = `
+        <div class="db-confirm-bar" role="alertdialog" aria-label="Confirm delete key">
+          <span class="db-confirm-icon">${codicon('warning')}</span>
+          <span class="db-confirm-text">Delete Redis key <code>${esc(db.table)}</code>?
+            <span class="db-confirm-sub">This permanently removes the key from ${esc(db.schema || 'db0')}.</span></span>
+          <span class="db-confirm-actions">
+            <button type="button" class="btn-sm primary" id="btnRedisConfirmDelKey" ${dk.busy ? 'disabled' : ''}>${dk.busy ? 'Deleting…' : 'Delete Key'}</button>
+            <button type="button" class="btn-sm secondary" id="btnRedisCancelDelKey" ${dk.busy ? 'disabled' : ''}>Cancel</button>
+          </span>
+        </div>`;
+    } else if (db.confirmDelete) {
+      const c = db.confirmDelete;
+      const n = c.pkFilters.length;
+      inlineBarHtml = `
+        <div class="db-confirm-bar" role="alertdialog" aria-label="Confirm delete entries">
+          <span class="db-confirm-icon">${codicon('warning')}</span>
+          <span class="db-confirm-text">Remove ${n} selected entr${n === 1 ? 'y' : 'ies'} from <code>${esc(db.table)}</code>?</span>
+          <span class="db-confirm-actions">
+            <button type="button" class="btn-sm primary" id="btnDbConfirmDelete" ${c.busy ? 'disabled' : ''}>${c.busy ? 'Removing…' : 'Remove'}</button>
+            <button type="button" class="btn-sm secondary" id="btnDbCancelDelete" ${c.busy ? 'disabled' : ''}>Cancel</button>
+          </span>
+        </div>`;
+    }
+
+    let contentHtml = '';
+    let filteredEntries = [];
+    let selectedEntry = null;
+
+    if (keyType === 'none') {
+      contentHtml = '<div class="sidebar-empty">This key no longer exists or has expired.</div>';
+    } else if (keyType === 'string') {
+      const jsonCheck = tryPrettyJson(strVal);
+      const fmt = db.redisFormat || 'auto';
+      const showJson = (fmt === 'auto' || fmt === 'json') && jsonCheck.ok;
+      const editing = db.redisStringEditing;
+
+      const subbar = `
+        <div class="db-redis-subbar">
+          <div class="db-redis-seg" role="group" aria-label="Value format">
+            <button type="button" class="db-redis-seg-btn ${fmt === 'auto' ? 'is-active' : ''}" data-redis-fmt="auto">Auto${jsonCheck.ok ? ' (JSON)' : ''}</button>
+            <button type="button" class="db-redis-seg-btn ${fmt === 'json' ? 'is-active' : ''}" data-redis-fmt="json" ${!jsonCheck.ok ? 'disabled title="Value is not valid JSON"' : ''}>JSON</button>
+            <button type="button" class="db-redis-seg-btn ${fmt === 'text' ? 'is-active' : ''}" data-redis-fmt="text">Plain Text</button>
+          </div>
+          <span class="db-page-meta">${strVal.length.toLocaleString()} chars · ${esc(formatRedisBytes(res.keySize ?? strVal.length))}</span>
+          <div class="db-toolbar-spacer"></div>
+          ${
+            editing
+              ? `
+                ${tryPrettyJson(editing.value).ok ? '<button type="button" class="btn-sm secondary" id="btnRedisStrPretty">Format JSON</button>' : ''}
+                <button type="button" class="btn-sm primary" id="btnRedisStrSave" ${editing.saving ? 'disabled' : ''}>${editing.saving ? 'Saving…' : 'Save'}</button>
+                <button type="button" class="btn-sm secondary" id="btnRedisStrCancel" ${editing.saving ? 'disabled' : ''}>Cancel</button>`
+              : `
+                <button type="button" class="btn-sm secondary" id="btnRedisStrCopy">Copy Value</button>
+                <button type="button" class="btn-sm primary" id="btnRedisStrEdit">Edit</button>`
+          }
+        </div>`;
+
+      let viewer = '';
+      if (editing) {
+        viewer = `
+          <div class="db-redis-str-pane">
+            ${editing.error ? `<div class="db-banner-error" role="alert">${esc(editing.error)}</div>` : ''}
+            <textarea id="inpRedisStrVal" class="db-redis-str-textarea scroller" spellcheck="false" aria-label="Redis string value">${esc(editing.value)}</textarea>
+          </div>`;
+      } else if (showJson) {
+        viewer = `<pre class="db-redis-code scroller">${highlightJsonHtml(jsonCheck.formatted)}</pre>`;
+      } else if (strVal === '') {
+        viewer = '<div class="sidebar-empty">(empty string)</div>';
+      } else {
+        viewer = `<pre class="db-redis-code is-plain scroller">${esc(strVal)}</pre>`;
+      }
+      contentHtml = `${subbar}${viewer}`;
+    } else {
+      // Collection types: hash, list, set, zset, stream
+      const canMutate = keyType === 'hash' || keyType === 'list' || keyType === 'set' || keyType === 'zset';
+      const filterStr = (db.redisFilter || '').trim().toLowerCase();
+      const rows = res.rows || [];
+      filteredEntries = rows
+        .map((r, ri) => ({ r, ri }))
+        .filter(({ r }) => !filterStr || r.some((cell) => cell != null && String(cell).toLowerCase().includes(filterStr)));
+
+      const startIdx = rows.length ? db.offset + 1 : 0;
+      const endIdx = db.offset + rows.length;
+      const pageMeta =
+        res.totalCount != null ? `${startIdx}–${endIdx} of ${res.totalCount.toLocaleString()}` : `${rows.length} item(s)`;
+      const canPrev = db.offset > 0;
+      const canNext = res.totalCount != null ? db.offset + db.limit < res.totalCount : rows.length >= db.limit;
+      const addLabel = keyType === 'hash' ? 'Add Field' : keyType === 'list' ? 'Push Item' : 'Add Member';
+      const filterPlaceholder =
+        keyType === 'hash'
+          ? 'Filter fields & values...'
+          : keyType === 'list'
+            ? 'Filter list items...'
+            : keyType === 'stream'
+              ? 'Filter stream entries...'
+              : 'Filter members...';
+
+      const subbar = `
+        <div class="db-redis-subbar">
+          <input type="text" id="inpRedisColFilter" class="db-filter-input db-redis-col-filter" value="${esc(db.redisFilter || '')}" placeholder="${esc(filterPlaceholder)}" spellcheck="false" autocomplete="off" aria-label="${esc(filterPlaceholder)}" />
+          ${
+            canMutate
+              ? `
+                <button type="button" class="btn-sm primary db-btn-icon-text" id="btnRedisAddEntry">${codicon('add')}<span>${addLabel}</span></button>
+                <button type="button" class="btn-sm secondary db-btn-icon-text" id="btnRedisDelEntries" ${db.selectedRows.size === 0 ? 'disabled' : ''}>${codicon('trash')}<span>Delete${db.selectedRows.size > 1 ? ` (${db.selectedRows.size})` : ''}</span></button>`
+              : ''
+          }
+          <div class="db-toolbar-spacer"></div>
+          <div class="db-pager">
+            <span class="db-page-meta">${esc(pageMeta)}</span>
+            ${actionBtn({ id: 'btnDbPrev', icon: 'chevronLeft', title: 'Previous Page', disabled: !(canPrev && !tab.loading) })}
+            ${actionBtn({ id: 'btnDbNext', icon: 'chevronRight', title: 'Next Page', disabled: !(canNext && !tab.loading) })}
+            <select id="selDbLimit" class="db-select" aria-label="Items per page">
+              ${[50, 100, 200, 500].map((n) => `<option value="${n}" ${db.limit === n ? 'selected' : ''}>${n} items</option>`).join('')}
+            </select>
+          </div>
+          ${rows.length > 0 ? actionBtn({ id: 'btnDbExport', icon: 'export', title: 'Export…' }) : ''}
+        </div>`;
+
+      const cols =
+        keyType === 'hash'
+          ? ['Field', 'Value']
+          : keyType === 'list'
+            ? ['Value']
+            : keyType === 'set'
+              ? ['Member']
+              : keyType === 'zset'
+                ? ['Member', 'Score']
+                : ['Entry ID', 'Fields'];
+
+      if (db.redisSelectedIndex != null && !rows[db.redisSelectedIndex]) {
+        db.redisSelectedIndex = null;
+      }
+      if (db.redisSelectedIndex != null && rows[db.redisSelectedIndex]) {
+        selectedEntry = { r: rows[db.redisSelectedIndex], ri: db.redisSelectedIndex };
+      }
+
+      const allSelected = canMutate && rows.length > 0 && db.selectedRows.size === rows.length;
+      const rownumHead = canMutate
+        ? `<th class="db-rownum-col"><button type="button" class="db-rowsel-all ${allSelected ? 'active' : ''}" data-row-select-all title="${allSelected ? 'Clear selection' : 'Select all'}" aria-label="${allSelected ? 'Clear selection' : 'Select all'}">${allSelected ? '✓' : keyType === 'list' ? 'Idx' : '#'}</button></th>`
+        : `<th class="db-rownum-col">#</th>`;
+
+      const tableRowsHtml = filteredEntries.length
+        ? filteredEntries
+            .map(({ r, ri }) => {
+              const isRowSel = db.selectedRows.has(ri) || db.redisSelectedIndex === ri;
+              let cellsHtml = '';
+              if (keyType === 'list') {
+                const val = r[1] == null ? '' : String(r[1]);
+                const isJson = tryPrettyJson(val).ok;
+                cellsHtml = `<td class="db-cell">${esc(val)}${isJson ? ' <span class="db-redis-json-tag">JSON</span>' : ''}</td>`;
+              } else if (keyType === 'stream') {
+                const entryId = String(r[0] || '');
+                const ts = formatStreamIdTime(entryId);
+                let preview = String(r[1] || '');
+                try {
+                  const obj = JSON.parse(preview);
+                  preview = Object.entries(obj)
+                    .map(([k, v]) => `${k}: ${v}`)
+                    .join(' · ');
+                } catch {}
+                cellsHtml = `
+                  <td class="db-cell"><span class="db-redis-entry-id">${esc(entryId)}</span>${ts ? ` <span class="db-redis-entry-ts">${esc(ts)}</span>` : ''}</td>
+                  <td class="db-cell">${esc(preview)}</td>`;
+              } else {
+                cellsHtml = r
+                  .map((cell, ci) => {
+                    const txt = cell == null ? '' : String(cell);
+                    const isScore = keyType === 'zset' && ci === 1;
+                    const isJson = !isScore && ci === r.length - 1 && tryPrettyJson(txt).ok;
+                    return `<td class="db-cell ${isScore ? 'db-num' : ''}">${esc(txt)}${isJson ? ' <span class="db-redis-json-tag">JSON</span>' : ''}</td>`;
+                  })
+                  .join('');
+              }
+              const rowNumLabel = keyType === 'list' ? String(r[0]) : String(db.offset + ri + 1);
+              return `
+                <tr class="${isRowSel ? 'is-row-selected' : ''}" data-redis-row="${ri}">
+                  <td class="db-rownum-col ${canMutate ? 'db-rowsel' : ''}" data-row-select="${ri}" title="Click to inspect · ⌘/Ctrl-click to multi-select">${esc(rowNumLabel)}</td>
+                  ${cellsHtml}
+                </tr>`;
+            })
+            .join('')
+        : '';
+
+      const gridHtml = rows.length
+        ? filteredEntries.length
+          ? `
+            <div class="db-grid-wrap scroller" tabindex="-1">
+              <table class="db-grid db-redis-grid">
+                <thead>
+                  <tr>
+                    ${rownumHead}
+                    ${cols.map((c) => `<th><span class="db-th-text">${esc(c)}</span></th>`).join('')}
+                  </tr>
+                </thead>
+                <tbody>${tableRowsHtml}</tbody>
+              </table>
+            </div>`
+          : `<div class="sidebar-empty">No entries match "${esc(filterStr)}".</div>`
+        : '<div class="sidebar-empty">This key has no entries.</div>';
+
+      let sidePaneHtml = '';
+      if (db.redisAddEntry) {
+        const ae = db.redisAddEntry;
+        const addTitle =
+          keyType === 'hash'
+            ? 'Add Hash Field'
+            : keyType === 'list'
+              ? 'Push List Item'
+              : keyType === 'zset'
+                ? 'Add Sorted Set Member'
+                : 'Add Set Member';
+        sidePaneHtml = `
+          <aside class="db-row-form" aria-label="${esc(addTitle)}">
+            <div class="db-row-form-head">
+              <strong>${esc(addTitle)}</strong>
+              <div class="db-toolbar-spacer"></div>
+              <button type="button" class="db-action" id="btnRedisSideClose" title="Close">${codicon('close')}</button>
+            </div>
+            <div class="db-row-form-body scroller">
+              ${
+                keyType === 'hash'
+                  ? `<div class="db-field">
+                      <label class="db-field-label" for="inpRedisAddField"><span class="db-field-name">Field</span></label>
+                      <div class="db-field-row"><input type="text" id="inpRedisAddField" class="db-field-input" value="${esc(ae.field)}" placeholder="field_name" spellcheck="false" autocomplete="off" /></div>
+                    </div>`
+                  : ''
+              }
+              ${
+                keyType === 'list'
+                  ? `<div class="db-field">
+                      <label class="db-field-label" for="selRedisAddPos"><span class="db-field-name">Push Position</span></label>
+                      <div class="db-field-row">
+                        <select id="selRedisAddPos" class="db-field-input">
+                          <option value="tail" ${ae.position !== 'head' ? 'selected' : ''}>Tail (RPUSH)</option>
+                          <option value="head" ${ae.position === 'head' ? 'selected' : ''}>Head (LPUSH)</option>
+                        </select>
+                      </div>
+                    </div>`
+                  : ''
+              }
+              ${
+                keyType === 'zset'
+                  ? `<div class="db-field">
+                      <label class="db-field-label" for="inpRedisAddScore"><span class="db-field-name">Score</span></label>
+                      <div class="db-field-row"><input type="number" step="any" id="inpRedisAddScore" class="db-field-input" value="${esc(ae.score)}" placeholder="0" /></div>
+                    </div>`
+                  : ''
+              }
+              <div class="db-field">
+                <label class="db-field-label" for="inpRedisAddVal"><span class="db-field-name">${keyType === 'set' || keyType === 'zset' ? 'Member' : 'Value'}</span></label>
+                <div class="db-field-row">
+                  <textarea id="inpRedisAddVal" class="db-field-input is-multiline" rows="5" placeholder="Plain text or JSON..." spellcheck="false">${esc(keyType === 'set' || keyType === 'zset' ? ae.member : ae.value)}</textarea>
+                </div>
+              </div>
+            </div>
+            <div class="db-row-form-foot">
+              ${ae.error ? `<div class="db-row-form-error" role="alert">${esc(ae.error)}</div>` : ''}
+              <div class="db-row-form-actions">
+                <button type="button" class="btn-sm primary" id="btnRedisAddSubmit" ${ae.saving ? 'disabled' : ''}>${ae.saving ? 'Adding…' : 'Add'}</button>
+                <button type="button" class="btn-sm secondary" id="btnRedisSideClose2" ${ae.saving ? 'disabled' : ''}>Cancel</button>
+              </div>
+            </div>
+          </aside>`;
+      } else if (selectedEntry) {
+        const sr = selectedEntry.r;
+        const sri = selectedEntry.ri;
+        const de = db.redisDetailEditing;
+        const primaryLabel =
+          keyType === 'hash'
+            ? `Field: ${sr[0]}`
+            : keyType === 'list'
+              ? `Index #${sr[0]}`
+              : keyType === 'set'
+                ? 'Set Member'
+                : keyType === 'zset'
+                  ? 'Sorted Set Member'
+                  : `Entry ${sr[0]}`;
+        const rawDetailVal =
+          keyType === 'hash' || keyType === 'list' || keyType === 'stream'
+            ? String(sr[1] ?? '')
+            : String(sr[0] ?? '');
+        const detailJson = tryPrettyJson(rawDetailVal);
+        const detailFmt = db.redisDetailFormat || 'auto';
+        const showDetailJson = detailJson.ok && detailFmt !== 'text';
+        const streamTs = keyType === 'stream' ? formatStreamIdTime(sr[0]) : '';
+
+        sidePaneHtml = `
+          <aside class="db-row-form db-redis-detail" aria-label="Entry details">
+            <div class="db-row-form-head">
+              <strong>${esc(primaryLabel)}</strong>
+              ${streamTs ? `<span class="db-row-form-sub">${esc(streamTs)}</span>` : ''}
+              <div class="db-toolbar-spacer"></div>
+              <button type="button" class="db-action" id="btnRedisSideClose" title="Close">${codicon('close')}</button>
+            </div>
+            <div class="db-row-form-body scroller">
+              ${
+                keyType === 'hash'
+                  ? `<div class="db-redis-detail-kv"><span class="db-redis-detail-lbl">Field</span><code class="db-redis-detail-key">${esc(sr[0])}</code></div>`
+                  : keyType === 'zset' && !de
+                    ? `<div class="db-redis-detail-kv"><span class="db-redis-detail-lbl">Score</span><code class="db-redis-detail-key">${esc(sr[1])}</code></div>`
+                    : ''
+              }
+              ${
+                de
+                  ? `
+                    ${
+                      keyType === 'zset'
+                        ? `<div class="db-field">
+                            <label class="db-field-label" for="inpRedisDetailScore"><span class="db-field-name">Score</span></label>
+                            <div class="db-field-row"><input type="number" step="any" id="inpRedisDetailScore" class="db-field-input" value="${esc(de.score)}" /></div>
+                          </div>`
+                        : ''
+                    }
+                    ${
+                      keyType !== 'zset'
+                        ? `<div class="db-field">
+                            <label class="db-field-label" for="inpRedisDetailVal"><span class="db-field-name">${keyType === 'set' ? 'Member' : 'Value'}</span></label>
+                            <div class="db-field-row">
+                              <textarea id="inpRedisDetailVal" class="db-field-input is-multiline" rows="8" spellcheck="false">${esc(de.val)}</textarea>
+                            </div>
+                          </div>`
+                        : `<div class="db-redis-detail-kv"><span class="db-redis-detail-lbl">Member</span><pre class="db-redis-detail-pre">${esc(sr[0])}</pre></div>`
+                    }`
+                  : `
+                    <div class="db-redis-detail-bar">
+                      <span class="db-redis-detail-lbl">${keyType === 'stream' ? 'Fields (JSON)' : keyType === 'set' || keyType === 'zset' ? 'Member' : 'Value'}</span>
+                      ${
+                        detailJson.ok
+                          ? `<div class="db-redis-seg">
+                              <button type="button" class="db-redis-seg-btn ${detailFmt !== 'text' ? 'is-active' : ''}" data-redis-dfmt="auto">JSON</button>
+                              <button type="button" class="db-redis-seg-btn ${detailFmt === 'text' ? 'is-active' : ''}" data-redis-dfmt="text">Raw</button>
+                            </div>`
+                          : ''
+                      }
+                    </div>
+                    <pre class="db-redis-detail-pre scroller">${
+                      showDetailJson ? highlightJsonHtml(detailJson.formatted) : esc(rawDetailVal || '(empty)')
+                    }</pre>`
+              }
+            </div>
+            <div class="db-row-form-foot">
+              ${de?.error ? `<div class="db-row-form-error" role="alert">${esc(de.error)}</div>` : ''}
+              <div class="db-row-form-actions">
+                ${
+                  de
+                    ? `
+                      ${keyType !== 'zset' && tryPrettyJson(de.val).ok ? '<button type="button" class="btn-sm secondary" id="btnRedisDetailPretty">Format JSON</button>' : ''}
+                      <button type="button" class="btn-sm primary" id="btnRedisDetailSave" ${de.saving ? 'disabled' : ''}>${de.saving ? 'Saving…' : 'Save'}</button>
+                      <button type="button" class="btn-sm secondary" id="btnRedisDetailCancel" ${de.saving ? 'disabled' : ''}>Cancel</button>`
+                    : `
+                      <button type="button" class="btn-sm secondary" id="btnRedisDetailCopy">Copy</button>
+                      ${canMutate ? `<button type="button" class="btn-sm primary" id="btnRedisDetailEdit">${keyType === 'zset' ? 'Edit Score' : 'Edit'}</button>` : ''}
+                      ${canMutate ? `<button type="button" class="btn-sm secondary" data-redis-del-one="${sri}">Delete</button>` : ''}`
+                }
+              </div>
+            </div>
+          </aside>`;
+      }
+
+      const mainBody = sidePaneHtml ? `<div class="db-split"><div class="db-split-main">${gridHtml}</div>${sidePaneHtml}</div>` : gridHtml;
+      contentHtml = `${subbar}${mainBody}`;
+    }
+
+    body.innerHTML = `${headerHtml}${inlineBarHtml}${contentHtml}`;
+    body.dataset.dbViewSig = viewSig;
+
+    const newGrid = body.querySelector('.db-grid-wrap');
+    if (scrollState && newGrid) {
+      newGrid.scrollTop = scrollState.gridTop;
+      newGrid.scrollLeft = scrollState.gridLeft;
+    }
+    const newCode = body.querySelector('.db-redis-str-pane, .db-redis-code');
+    if (scrollState && newCode) newCode.scrollTop = scrollState.codeTop;
+
+    // Header actions
+    body.querySelector('#btnRedisCopyKey')?.addEventListener('click', () => copyText(db.table, 'Copied key name'));
+    body.querySelector('#btnRedisRefresh')?.addEventListener('click', () => loadTableTabData(tab));
+    body.querySelector('#btnRedisOpenCli')?.addEventListener('click', () => {
+      const conn = findConnection(db.connId) || db.connSnapshot;
+      if (conn) openQueryRunner(conn, buildSelectSql('redis', db.schema, db.table));
+    });
+
+    body.querySelector('#btnRedisEditTtl')?.addEventListener('click', () => {
+      db.redisRenameEditing = null;
+      db.redisConfirmDeleteKey = null;
+      db.redisTtlEditing = db.redisTtlEditing
+        ? null
+        : { value: ttl != null && Number(ttl) > 0 ? String(ttl) : '', saving: false, error: null };
+      rerenderViewer();
+      body.querySelector('#inpRedisTtl')?.focus();
+    });
+    body.querySelector('#btnRedisRename')?.addEventListener('click', () => {
+      db.redisTtlEditing = null;
+      db.redisConfirmDeleteKey = null;
+      db.redisRenameEditing = db.redisRenameEditing ? null : { value: db.table, saving: false, error: null };
+      rerenderViewer();
+      const inp = body.querySelector('#inpRedisRename');
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    });
+    body.querySelector('#btnRedisDeleteKey')?.addEventListener('click', () => {
+      db.redisTtlEditing = null;
+      db.redisRenameEditing = null;
+      db.redisConfirmDeleteKey = db.redisConfirmDeleteKey ? null : { busy: false };
+      rerenderViewer();
+    });
+
+    // Inline TTL form
+    const ttlForm = body.querySelector('#dbRedisTtlForm');
+    if (ttlForm && db.redisTtlEditing) {
+      const inpTtl = ttlForm.querySelector('#inpRedisTtl');
+      if (inpTtl) inpTtl.oninput = () => { db.redisTtlEditing.value = inpTtl.value; };
+      const applyTtl = async (newTtl) => {
+        db.redisTtlEditing.saving = true;
+        db.redisTtlEditing.error = null;
+        rerenderViewer();
+        try {
+          await callTool('sidekick_db', {
+            action: 'redis_action',
+            op: 'set_ttl',
+            connId: db.connId,
+            table: db.table,
+            ttl: newTtl,
+            workspaces: getWorkspaceList(),
+          });
+          db.redisTtlEditing = null;
+          showToast(newTtl == null ? 'Removed TTL (No limit)' : `Set TTL to ${formatRedisTtl(newTtl)}`);
+          await loadTableTabData(tab);
+          loadTablesForConnection(db.connId, { force: true });
+        } catch (err) {
+          if (db.redisTtlEditing) {
+            db.redisTtlEditing.saving = false;
+            db.redisTtlEditing.error = err.message;
+          }
+          rerenderViewer();
+        }
+      };
+      ttlForm.onsubmit = (e) => {
+        e.preventDefault();
+        const raw = (db.redisTtlEditing.value || '').trim();
+        applyTtl(raw === '' ? null : Number(raw));
+      };
+      ttlForm.querySelector('#btnRedisPersist')?.addEventListener('click', () => applyTtl(null));
+      ttlForm.querySelector('#btnRedisTtlCancel')?.addEventListener('click', () => {
+        db.redisTtlEditing = null;
+        rerenderViewer();
+      });
+    }
+
+    // Inline Rename form
+    const renameForm = body.querySelector('#dbRedisRenameForm');
+    if (renameForm && db.redisRenameEditing) {
+      const inpRen = renameForm.querySelector('#inpRedisRename');
+      if (inpRen) inpRen.oninput = () => { db.redisRenameEditing.value = inpRen.value; };
+      renameForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const newKey = (db.redisRenameEditing.value || '').trim();
+        if (!newKey) {
+          db.redisRenameEditing.error = 'New key name is required.';
+          rerenderViewer();
+          return;
+        }
+        db.redisRenameEditing.saving = true;
+        db.redisRenameEditing.error = null;
+        rerenderViewer();
+        try {
+          const out = await callTool('sidekick_db', {
+            action: 'redis_action',
+            op: 'rename_key',
+            connId: db.connId,
+            table: db.table,
+            newKey,
+            workspaces: getWorkspaceList(),
+          });
+          db.redisRenameEditing = null;
+          if (out?.renamed !== false) {
+            db.table = newKey;
+            tab.name = newKey;
+            tab.relPath = `${db.schema}.${newKey}`;
+            dbState.selectedTableKey = `${db.connId}:${db.schema}:${newKey}`;
+            showToast(`Renamed key to "${newKey}"`);
+            loadTablesForConnection(db.connId, { force: true });
+          }
+          await loadTableTabData(tab);
+        } catch (err) {
+          if (db.redisRenameEditing) {
+            db.redisRenameEditing.saving = false;
+            db.redisRenameEditing.error = err.message;
+          }
+          rerenderViewer();
+        }
+      };
+      renameForm.querySelector('#btnRedisRenameCancel')?.addEventListener('click', () => {
+        db.redisRenameEditing = null;
+        rerenderViewer();
+      });
+    }
+
+    // Inline Delete Key confirm
+    body.querySelector('#btnRedisCancelDelKey')?.addEventListener('click', () => {
+      db.redisConfirmDeleteKey = null;
+      rerenderViewer();
+    });
+    body.querySelector('#btnRedisConfirmDelKey')?.addEventListener('click', async () => {
+      if (!db.redisConfirmDeleteKey) return;
+      db.redisConfirmDeleteKey.busy = true;
+      rerenderViewer();
+      try {
+        await callTool('sidekick_db', {
+          action: 'redis_action',
+          op: 'delete_key',
+          connId: db.connId,
+          table: db.table,
+          workspaces: getWorkspaceList(),
+        });
+        db.redisConfirmDeleteKey = null;
+        showToast(`Deleted key "${db.table}"`);
+        loadTablesForConnection(db.connId, { force: true });
+        await loadTableTabData(tab);
+      } catch (err) {
+        if (db.redisConfirmDeleteKey) db.redisConfirmDeleteKey.busy = false;
+        showToast(`Delete failed: ${err.message}`, 'error');
+        rerenderViewer();
+      }
+    });
+
+    // String controls
+    body.querySelectorAll('[data-redis-fmt]').forEach((btn) => {
+      btn.onclick = () => {
+        db.redisFormat = btn.dataset.redisFmt;
+        rerenderViewer();
+      };
+    });
+    body.querySelector('#btnRedisStrCopy')?.addEventListener('click', () => copyText(strVal, 'Copied string value'));
+    body.querySelector('#btnRedisStrEdit')?.addEventListener('click', () => {
+      const jsonCheck = tryPrettyJson(strVal);
+      db.redisStringEditing = { value: jsonCheck.ok ? jsonCheck.formatted : strVal, saving: false, error: null };
+      rerenderViewer();
+      body.querySelector('#inpRedisStrVal')?.focus();
+    });
+    body.querySelector('#btnRedisStrCancel')?.addEventListener('click', () => {
+      db.redisStringEditing = null;
+      rerenderViewer();
+    });
+    body.querySelector('#btnRedisStrPretty')?.addEventListener('click', () => {
+      if (!db.redisStringEditing) return;
+      const p = tryPrettyJson(db.redisStringEditing.value);
+      if (p.ok) {
+        db.redisStringEditing.value = p.formatted;
+        rerenderViewer();
+      }
+    });
+    const inpStr = body.querySelector('#inpRedisStrVal');
+    if (inpStr && db.redisStringEditing) {
+      inpStr.oninput = () => { db.redisStringEditing.value = inpStr.value; };
+    }
+    body.querySelector('#btnRedisStrSave')?.addEventListener('click', async () => {
+      if (!db.redisStringEditing || db.redisStringEditing.saving) return;
+      db.redisStringEditing.saving = true;
+      db.redisStringEditing.error = null;
+      rerenderViewer();
+      try {
+        await callTool('sidekick_db', {
+          action: 'update_cell',
+          connId: db.connId,
+          schema: db.schema,
+          table: db.table,
+          column: 'value',
+          value: db.redisStringEditing.value,
+          isNull: false,
+          pkFilter: { key: db.table },
+          workspaces: getWorkspaceList(),
+        });
+        db.redisStringEditing = null;
+        showToast(`Saved "${db.table}"`);
+        await loadTableTabData(tab);
+      } catch (err) {
+        if (db.redisStringEditing) {
+          db.redisStringEditing.saving = false;
+          db.redisStringEditing.error = err.message;
+        }
+        rerenderViewer();
+      }
+    });
+
+    // Collection filter, pagination, export, and CRUD
+    const colFilter = body.querySelector('#inpRedisColFilter');
+    if (colFilter) {
+      colFilter.oninput = () => {
+        const pos = colFilter.selectionStart;
+        db.redisFilter = colFilter.value;
+        rerenderViewer();
+        const next = body.querySelector('#inpRedisColFilter');
+        if (next) {
+          next.focus({ preventScroll: true });
+          try { next.setSelectionRange(pos, pos); } catch {}
+        }
+      };
+    }
+
+    body.querySelector('#btnDbPrev')?.addEventListener('click', () => {
+      db.offset = Math.max(0, db.offset - db.limit);
+      onSessionChange?.();
+      loadTableTabData(tab);
+    });
+    body.querySelector('#btnDbNext')?.addEventListener('click', () => {
+      db.offset += db.limit;
+      onSessionChange?.();
+      loadTableTabData(tab);
+    });
+    const limitSel = body.querySelector('#selDbLimit');
+    if (limitSel) {
+      limitSel.onchange = () => {
+        db.limit = Number(limitSel.value) || 100;
+        db.offset = 0;
+        onSessionChange?.();
+        loadTableTabData(tab);
+      };
+    }
+    const expBtn = body.querySelector('#btnDbExport');
+    if (expBtn) expBtn.onclick = () => openExportMenu(expBtn, res.columns, res.rows, db.table);
+
+    body.querySelector('#btnRedisAddEntry')?.addEventListener('click', () => {
+      db.redisDetailEditing = null;
+      db.redisAddEntry = { field: '', value: '', member: '', score: '0', position: 'tail', saving: false, error: null };
+      rerenderViewer();
+      body.querySelector('#inpRedisAddField, #inpRedisAddVal')?.focus();
+    });
+    body.querySelector('#btnRedisDelEntries')?.addEventListener('click', () => requestDeleteRows(tab));
+    body.querySelector('#btnDbConfirmDelete')?.addEventListener('click', () => performDeleteRows(tab));
+    body.querySelector('#btnDbCancelDelete')?.addEventListener('click', () => {
+      db.confirmDelete = null;
+      rerenderViewer();
+    });
+
+    // Add entry form bindings
+    if (db.redisAddEntry) {
+      const ae = db.redisAddEntry;
+      body.querySelector('#inpRedisAddField')?.addEventListener('input', (e) => { ae.field = e.target.value; });
+      body.querySelector('#inpRedisAddScore')?.addEventListener('input', (e) => { ae.score = e.target.value; });
+      body.querySelector('#selRedisAddPos')?.addEventListener('change', (e) => { ae.position = e.target.value; });
+      body.querySelector('#inpRedisAddVal')?.addEventListener('input', (e) => {
+        if (keyType === 'set' || keyType === 'zset') ae.member = e.target.value;
+        else ae.value = e.target.value;
+      });
+      body.querySelector('#btnRedisAddSubmit')?.addEventListener('click', async () => {
+        if (ae.saving) return;
+        ae.saving = true;
+        ae.error = null;
+        rerenderViewer();
+        try {
+          const values =
+            keyType === 'hash'
+              ? { field: ae.field, value: ae.value }
+              : keyType === 'list'
+                ? { value: ae.value, position: ae.position }
+                : keyType === 'set'
+                  ? { member: ae.member }
+                  : { member: ae.member, score: Number(ae.score) };
+          await callTool('sidekick_db', {
+            action: 'insert_row',
+            connId: db.connId,
+            schema: db.schema,
+            table: db.table,
+            values,
+            workspaces: getWorkspaceList(),
+          });
+          db.redisAddEntry = null;
+          showToast(`Added entry to "${db.table}"`);
+          await loadTableTabData(tab);
+        } catch (err) {
+          if (db.redisAddEntry) {
+            db.redisAddEntry.saving = false;
+            db.redisAddEntry.error = err.message;
+          }
+          rerenderViewer();
+        }
+      });
+    }
+
+    // Side pane close / detail actions
+    const closeSide = () => {
+      db.redisAddEntry = null;
+      db.redisDetailEditing = null;
+      db.redisSelectedIndex = null;
+      rerenderViewer();
+    };
+    body.querySelector('#btnRedisSideClose')?.addEventListener('click', closeSide);
+    body.querySelector('#btnRedisSideClose2')?.addEventListener('click', closeSide);
+
+    if (selectedEntry) {
+      const sr = selectedEntry.r;
+      const rawDetailVal =
+        keyType === 'hash' || keyType === 'list' || keyType === 'stream' ? String(sr[1] ?? '') : String(sr[0] ?? '');
+      body.querySelectorAll('[data-redis-dfmt]').forEach((b) => {
+        b.onclick = () => {
+          db.redisDetailFormat = b.dataset.redisDfmt;
+          rerenderViewer();
+        };
+      });
+      body.querySelector('#btnRedisDetailCopy')?.addEventListener('click', () => copyText(rawDetailVal, 'Copied value'));
+      body.querySelector('#btnRedisDetailEdit')?.addEventListener('click', () => {
+        const j = tryPrettyJson(rawDetailVal);
+        db.redisDetailEditing = {
+          val: j.ok ? j.formatted : rawDetailVal,
+          score: keyType === 'zset' ? String(sr[1] ?? '0') : '',
+          saving: false,
+          error: null,
+        };
+        rerenderViewer();
+        body.querySelector('#inpRedisDetailVal, #inpRedisDetailScore')?.focus();
+      });
+      body.querySelector('#btnRedisDetailCancel')?.addEventListener('click', () => {
+        db.redisDetailEditing = null;
+        rerenderViewer();
+      });
+      body.querySelector('#btnRedisDetailPretty')?.addEventListener('click', () => {
+        if (!db.redisDetailEditing) return;
+        const p = tryPrettyJson(db.redisDetailEditing.val);
+        if (p.ok) {
+          db.redisDetailEditing.val = p.formatted;
+          rerenderViewer();
+        }
+      });
+      body.querySelector('#inpRedisDetailVal')?.addEventListener('input', (e) => {
+        if (db.redisDetailEditing) db.redisDetailEditing.val = e.target.value;
+      });
+      body.querySelector('#inpRedisDetailScore')?.addEventListener('input', (e) => {
+        if (db.redisDetailEditing) db.redisDetailEditing.score = e.target.value;
+      });
+      body.querySelector('#btnRedisDetailSave')?.addEventListener('click', async () => {
+        const de = db.redisDetailEditing;
+        if (!de || de.saving) return;
+        de.saving = true;
+        de.error = null;
+        rerenderViewer();
+        try {
+          const pkFilter = pkFilterForRow(res, selectedEntry.ri);
+          await callTool('sidekick_db', {
+            action: 'update_cell',
+            connId: db.connId,
+            schema: db.schema,
+            table: db.table,
+            column: keyType === 'zset' ? 'score' : keyType === 'set' ? 'member' : 'value',
+            value: keyType === 'zset' ? de.score : de.val,
+            isNull: false,
+            pkFilter,
+            workspaces: getWorkspaceList(),
+          });
+          db.redisDetailEditing = null;
+          showToast(`Updated "${db.table}"`);
+          await loadTableTabData(tab);
+        } catch (err) {
+          if (db.redisDetailEditing) {
+            db.redisDetailEditing.saving = false;
+            db.redisDetailEditing.error = err.message;
+          }
+          rerenderViewer();
+        }
+      });
+    }
+
+    // Delegated clicks for table rows & single-entry delete
+    body.oncontextmenu = null;
+    body.onclick = (e) => {
+      const delOne = e.target.closest('[data-redis-del-one]');
+      if (delOne) {
+        const ri = Number(delOne.dataset.redisDelOne);
+        db.selectedRows = new Set([ri]);
+        requestDeleteRows(tab);
+        return;
+      }
+      if (e.target.closest('[data-row-select-all]')) {
+        const rows = res.rows || [];
+        if (db.selectedRows.size === rows.length) db.selectedRows.clear();
+        else db.selectedRows = new Set(rows.map((_, i) => i));
+        rerenderViewer();
+        return;
+      }
+      const rowSelEl = e.target.closest('[data-row-select]');
+      const rowEl = e.target.closest('tr[data-redis-row]');
+      if (rowSelEl || rowEl) {
+        const ri = Number(rowSelEl ? rowSelEl.dataset.rowSelect : rowEl.dataset.redisRow);
+        if (e.metaKey || e.ctrlKey) {
+          if (db.selectedRows.has(ri)) db.selectedRows.delete(ri);
+          else db.selectedRows.add(ri);
+          db.rowAnchor = ri;
+        } else if (e.shiftKey && db.rowAnchor != null) {
+          const [a, b] = db.rowAnchor < ri ? [db.rowAnchor, ri] : [ri, db.rowAnchor];
+          db.selectedRows.clear();
+          for (let i = a; i <= b; i++) db.selectedRows.add(i);
+        } else {
+          db.selectedRows = new Set([ri]);
+          db.rowAnchor = ri;
+        }
+        db.redisAddEntry = null;
+        db.redisDetailEditing = null;
+        db.redisSelectedIndex = ri;
+        rerenderViewer();
+      }
+    };
+
+    body.onkeydown = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        if (db.redisStringEditing) {
+          e.preventDefault();
+          body.querySelector('#btnRedisStrSave')?.click();
+        } else if (db.redisAddEntry) {
+          e.preventDefault();
+          body.querySelector('#btnRedisAddSubmit')?.click();
+        } else if (db.redisDetailEditing) {
+          e.preventDefault();
+          body.querySelector('#btnRedisDetailSave')?.click();
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (db.redisTtlEditing || db.redisRenameEditing || db.redisConfirmDeleteKey || db.confirmDelete) {
+          e.preventDefault();
+          db.redisTtlEditing = null;
+          db.redisRenameEditing = null;
+          db.redisConfirmDeleteKey = null;
+          db.confirmDelete = null;
+          rerenderViewer();
+        } else if (db.redisStringEditing) {
+          e.preventDefault();
+          db.redisStringEditing = null;
+          rerenderViewer();
+        } else if (db.redisAddEntry || db.redisDetailEditing) {
+          e.preventDefault();
+          db.redisAddEntry = null;
+          db.redisDetailEditing = null;
+          rerenderViewer();
+        }
+      }
+    };
+  }
+
   // ---- Main Viewer: Table Preview Tab ----
   function renderDbTableTabBody(tab, body) {
     body.classList.add('db-mode');
@@ -1793,6 +3505,10 @@ export function createDbController({
     const res = db.data || { columns: [], schemaColumns: [], rows: [], rowCount: 0, totalCount: null };
     const mode = db.viewMode || 'data';
     const isRedis = db.driver === 'redis' || res.driver === 'redis';
+    if (isRedis) {
+      renderRedisKeyTabBody(tab, body, db, res);
+      return;
+    }
     if (!(db.selectedRows instanceof Set)) db.selectedRows = new Set();
     const clippedSet = clippedKeySet(res);
 
@@ -2472,11 +4188,455 @@ export function createDbController({
     }
   }
 
+  // ---- Redis CLI / Workbench Renderer ----
+  function renderRedisCliResultHtml(res) {
+    if (!res) {
+      return '<div class="sidebar-empty">Run a Redis command to inspect the response here.</div>';
+    }
+    const raw = res.rawResult;
+    if (res.command === 'INFO' && typeof raw === 'string') {
+      const sections = parseRedisInfo(raw);
+      if (sections.length) {
+        return `
+          <div class="db-redis-info-wrap scroller">
+            ${sections
+              .map(
+                (sec) => `
+              <div class="db-redis-info-sec">
+                <div class="db-redis-info-title">${esc(sec.section)}</div>
+                <table class="db-grid db-redis-info-table">
+                  <tbody>
+                    ${sec.entries
+                      .map(
+                        ([k, v]) => `
+                      <tr>
+                        <td class="db-cell db-redis-info-k">${esc(k)}</td>
+                        <td class="db-cell db-redis-info-v">${esc(v)}</td>
+                      </tr>`,
+                      )
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>`,
+              )
+              .join('')}
+          </div>`;
+      }
+    }
+    if (res.command === 'SCAN' && Array.isArray(raw) && raw.length === 2 && Array.isArray(raw[1])) {
+      const nextCursor = String(raw[0] ?? '0');
+      const keys = raw[1];
+      return `
+        <div class="db-redis-scan-wrap scroller">
+          <div class="db-redis-scan-head">
+            <span class="db-redis-pill">Next cursor: <strong>${esc(nextCursor)}</strong></span>
+            <span class="db-redis-pill">Matched: <strong>${keys.length} key${keys.length === 1 ? '' : 's'}</strong></span>
+            ${
+              nextCursor !== '0'
+                ? `<button type="button" class="btn-sm secondary" data-redis-next-scan="${esc(nextCursor)}">Scan Next (${esc(nextCursor)})</button>`
+                : ''
+            }
+          </div>
+          ${
+            keys.length
+              ? `<div class="db-redis-scan-list">
+                  ${keys
+                    .map(
+                      (k) => `<button type="button" class="db-redis-scan-item" data-redis-cli-open-key="${esc(k)}" title="Open key ${esc(k)} in inspector">${DB_ICONS.key}<span>${esc(k)}</span></button>`,
+                    )
+                    .join('')}
+                </div>`
+              : '<div class="sidebar-empty">No keys returned in this SCAN batch.</div>'
+          }
+        </div>`;
+    }
+    if (raw === null) {
+      return '<div class="db-redis-cli-scalar scroller"><span class="db-redis-cli-nil">(nil)</span></div>';
+    }
+    if (typeof raw === 'number') {
+      return `<div class="db-redis-cli-scalar scroller"><span class="db-redis-cli-tag">(integer)</span> <code>${esc(String(raw))}</code></div>`;
+    }
+    if (typeof raw === 'string') {
+      const j = tryPrettyJson(raw);
+      if (j.ok) {
+        return `<pre class="db-redis-code scroller">${highlightJsonHtml(j.formatted)}</pre>`;
+      }
+      if (raw === 'OK' || raw === 'PONG') {
+        return `<div class="db-redis-cli-scalar scroller"><span class="db-redis-cli-ok">${esc(raw)}</span></div>`;
+      }
+      return `<pre class="db-redis-code is-plain scroller">${esc(raw)}</pre>`;
+    }
+    return renderGridHtml({
+      columns: res.columns || [],
+      rows: res.rows || [],
+      rowOffset: 0,
+      sortable: false,
+      canEdit: false,
+    });
+  }
+
+  function renderRedisCliTabBody(tab, body, q) {
+    const res = q.result;
+    if (!Array.isArray(q.history)) q.history = [];
+    const statusText = q.running
+      ? 'Running command...'
+      : q.error
+        ? ''
+        : res
+          ? `${res.command || 'CMD'} · ${res.durationMs ?? 0} ms${Array.isArray(res.rawResult) ? ` · ${res.rawResult.length} item(s)` : ''}`
+          : 'Enter a Redis command (e.g. GET key, HGETALL key, SCAN 0 COUNT 50, INFO) · ⌘/Ctrl+Enter to run.';
+
+    body.innerHTML = `
+      <div class="db-toolbar">
+        <div class="db-toolbar-group">
+          <button type="button" class="btn-sm primary db-run-btn" id="btnDbRunSql" title="Run Command (⌘/Ctrl+Enter)" ${q.running ? 'disabled' : ''}>${codicon('play')}<span>${q.running ? 'Running…' : 'Run'}</span></button>
+          <select id="selDbQueryLimit" class="db-select" aria-label="Max returned items" title="Max returned items">
+            ${[100, 250, 500].map((n) => `<option value="${n}" ${q.limit === n ? 'selected' : ''}>Max ${n}</option>`).join('')}
+          </select>
+          <div class="db-actionbar">${actionBtn({ id: 'btnDbClearSql', icon: 'clear', title: 'Clear Command and Output' })}</div>
+        </div>
+        <div class="db-redis-cli-presets">
+          ${['PING', 'DBSIZE', 'INFO', 'SCAN 0 COUNT 50']
+            .map((cmd) => `<button type="button" class="db-redis-preset" data-redis-preset="${esc(cmd)}" title="Run ${esc(cmd)}">${esc(cmd)}</button>`)
+            .join('')}
+        </div>
+        <div class="db-toolbar-spacer"></div>
+        <div class="db-actionbar" role="toolbar" aria-label="Result actions">
+          ${res?.rows?.length ? actionBtn({ id: 'btnDbQueryExport', icon: 'export', title: 'Export…' }) : ''}
+        </div>
+      </div>
+
+      <div class="db-sql-editor-wrap db-redis-cli-prompt-wrap">
+        <span class="db-redis-cli-prompt" aria-hidden="true">redis&gt;</span>
+        <textarea id="dbSqlInput" class="db-sql-input db-redis-cli-input" rows="2" placeholder="GET user:100 · HGETALL session:abc · SCAN 0 MATCH * COUNT 50 · INFO" spellcheck="false" aria-label="Redis command input">${esc(q.sql || '')}</textarea>
+      </div>
+
+      <div class="db-query-status ${q.error ? 'is-error' : ''}" role="${q.error ? 'alert' : 'status'}">
+        ${q.error ? esc(q.error) : esc(statusText)}
+      </div>
+
+      <div class="db-query-result-pane">
+        ${renderRedisCliResultHtml(res)}
+      </div>
+    `;
+
+    const inputEl = body.querySelector('#dbSqlInput');
+    const execCmd = () => {
+      if (inputEl) q.sql = inputEl.value;
+      const trimmed = (q.sql || '').trim();
+      if (trimmed && q.history[0] !== trimmed) {
+        q.history.unshift(trimmed);
+        if (q.history.length > 50) q.history.pop();
+      }
+      q.historyIdx = -1;
+      runQueryTab(tab);
+    };
+
+    if (inputEl) {
+      inputEl.oninput = () => {
+        q.sql = inputEl.value;
+        onSessionChange?.();
+      };
+      inputEl.onkeydown = (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          execCmd();
+        } else if (e.key === 'ArrowUp' && !inputEl.value.includes('\n') && q.history.length) {
+          e.preventDefault();
+          q.historyIdx = Math.min(q.history.length - 1, (q.historyIdx ?? -1) + 1);
+          q.sql = q.history[q.historyIdx] || '';
+          inputEl.value = q.sql;
+        } else if (e.key === 'ArrowDown' && !inputEl.value.includes('\n') && (q.historyIdx ?? -1) >= 0) {
+          e.preventDefault();
+          q.historyIdx -= 1;
+          q.sql = q.historyIdx >= 0 ? q.history[q.historyIdx] : '';
+          inputEl.value = q.sql;
+        }
+      };
+    }
+
+    body.querySelector('#btnDbRunSql')?.addEventListener('click', execCmd);
+    body.querySelector('#selDbQueryLimit')?.addEventListener('change', (e) => {
+      q.limit = Number(e.target.value) || 100;
+      onSessionChange?.();
+    });
+    body.querySelector('#btnDbClearSql')?.addEventListener('click', () => {
+      q.sql = '';
+      q.result = null;
+      q.error = null;
+      onSessionChange?.();
+      rerenderViewer();
+    });
+    const qExp = body.querySelector('#btnDbQueryExport');
+    if (qExp && res) qExp.onclick = () => openExportMenu(qExp, res.columns, res.rows, 'redis-output');
+
+    body.querySelectorAll('[data-redis-preset]').forEach((btn) => {
+      btn.onclick = () => {
+        q.sql = btn.dataset.redisPreset;
+        onSessionChange?.();
+        execCmd();
+      };
+    });
+    body.querySelector('[data-redis-next-scan]')?.addEventListener('click', (e) => {
+      const cursor = e.currentTarget.dataset.redisNextScan;
+      q.sql = `SCAN ${cursor} COUNT 50`;
+      onSessionChange?.();
+      execCmd();
+    });
+    body.querySelectorAll('[data-redis-cli-open-key]').forEach((btn) => {
+      btn.onclick = () => {
+        const conn = findConnection(q.connId);
+        if (conn) {
+          openTablePreview(conn, { schema: `db${conn.database || '0'}`, name: btn.dataset.redisCliOpenKey });
+        }
+      };
+    });
+  }
+
+  // ---- Redis Live Command Monitor (MONITOR) ----
+  const REDIS_KEY_CMDS = new Set([
+    'GET', 'SET', 'SETEX', 'PSETEX', 'SETNX', 'MGET', 'DEL', 'UNLINK', 'EXISTS', 'EXPIRE', 'PEXPIRE',
+    'PERSIST', 'TTL', 'PTTL', 'TYPE', 'RENAME', 'RENAMENX', 'INCR', 'DECR', 'INCRBY', 'APPEND',
+    'HGET', 'HSET', 'HMGET', 'HMSET', 'HGETALL', 'HDEL', 'HEXISTS', 'HLEN', 'HINCRBY',
+    'LPUSH', 'RPUSH', 'LPOP', 'RPOP', 'LRANGE', 'LLEN', 'LSET', 'LREM',
+    'SADD', 'SREM', 'SMEMBERS', 'SCARD', 'SISMEMBER',
+    'ZADD', 'ZREM', 'ZRANGE', 'ZREVRANGE', 'ZSCORE', 'ZCARD',
+    'XADD', 'XRANGE', 'XLEN',
+  ]);
+  const REDIS_WRITE_CMDS = new Set([
+    'SET', 'SETEX', 'PSETEX', 'SETNX', 'MSET', 'DEL', 'UNLINK', 'EXPIRE', 'PEXPIRE', 'PERSIST',
+    'RENAME', 'RENAMENX', 'INCR', 'DECR', 'INCRBY', 'APPEND',
+    'HSET', 'HMSET', 'HDEL', 'HINCRBY', 'LPUSH', 'RPUSH', 'LPOP', 'RPOP', 'LSET', 'LREM',
+    'SADD', 'SREM', 'ZADD', 'ZREM', 'ZINCRBY', 'XADD', 'FLUSHDB', 'FLUSHALL',
+  ]);
+
+  function filterMonitorEvents(m) {
+    const dbF = m.dbFilter || 'all';
+    const q = (m.textFilter || '').trim().toLowerCase();
+    return (m.events || []).filter((ev) => {
+      if (dbF !== 'all' && String(ev.db) !== String(dbF)) return false;
+      if (!q) return true;
+      return (
+        String(ev.cmd || '').toLowerCase().includes(q) ||
+        String(ev.client || '').toLowerCase().includes(q) ||
+        String(ev.raw || '').toLowerCase().includes(q) ||
+        (ev.args || []).some((a) => String(a).toLowerCase().includes(q))
+      );
+    });
+  }
+
+  function renderMonitorRowsHtml(m) {
+    const list = filterMonitorEvents(m);
+    if (!list.length) {
+      return `<tr><td colspan="5" class="db-mon-empty">${
+        m.events.length
+          ? 'No captured commands match current filters.'
+          : m.status === 'running'
+            ? 'Listening for Redis commands… Trigger an action in your app (e.g. OTP / login) to see commands in real time.'
+            : 'Click Start Monitor to stream live Redis commands.'
+      }</td></tr>`;
+    }
+    return list
+      .map((ev) => {
+        const isWrite = REDIS_WRITE_CMDS.has(ev.cmd);
+        const sel = m.selectedSeq === ev.seq ? 'is-row-selected' : '';
+        const hasKeyArg = REDIS_KEY_CMDS.has(ev.cmd) && ev.args?.length > 0;
+        const argsHtml = (ev.args || [])
+          .map((arg, idx) => {
+            const s = String(arg);
+            if (idx === 0 && hasKeyArg) {
+              return `<button type="button" class="db-mon-key-btn" data-mon-open-key="${esc(s)}" data-mon-db="${esc(ev.db)}" title="Inspect key ${esc(s)} in db${esc(ev.db)}">${esc(s)}</button>`;
+            }
+            return `<span class="db-mon-arg">${esc(s)}</span>`;
+          })
+          .join(' ');
+        return `
+          <tr class="${sel}" data-mon-seq="${ev.seq}">
+            <td class="db-cell db-mon-time">${esc(ev.timeStr || '')}</td>
+            <td class="db-cell db-mon-db"><span class="db-mon-db-pill">db${esc(ev.db || '?')}</span></td>
+            <td class="db-cell"><span class="db-mon-cmd ${isWrite ? 'is-write' : 'is-read'}">${esc(ev.cmd || '')}</span></td>
+            <td class="db-cell db-mon-args">${argsHtml || '<span class="db-null">—</span>'}</td>
+            <td class="db-cell db-mon-client">${esc(ev.client || '')}</td>
+          </tr>`;
+      })
+      .join('');
+  }
+
+  function patchRedisMonitorDom(tab) {
+    const q = tab?.dbQuery;
+    const m = q?.monitor;
+    if (!m) return;
+    const root = document.querySelector(`[data-db-monitor-tab="${CSS.escape(tab.key)}"]`);
+    if (!root) return;
+    const tbody = root.querySelector('#dbMonitorRows');
+    if (tbody) tbody.innerHTML = renderMonitorRowsHtml(m);
+    const meta = root.querySelector('#dbMonitorMeta');
+    if (meta) {
+      const shown = filterMonitorEvents(m).length;
+      meta.textContent = shown === m.events.length ? `${m.events.length} cmd(s)` : `${shown} / ${m.events.length} cmd(s)`;
+    }
+    const wrap = root.querySelector('.db-grid-wrap');
+    if (wrap && !m.paused) {
+      wrap.scrollTop = wrap.scrollHeight;
+    }
+  }
+
+  function renderRedisMonitorTabBody(tab, body, q) {
+    const m = ensureMonitorState(q);
+    const isRunning = m.status === 'running';
+    const isStarting = m.status === 'starting';
+    const filtered = filterMonitorEvents(m);
+    const dbSet = new Set(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
+    for (const ev of m.events) {
+      if (ev.db !== '') dbSet.add(String(ev.db));
+    }
+    const dbOptions = [...dbSet].sort((a, b) => Number(a) - Number(b));
+    const selEv = m.selectedSeq != null ? m.events.find((e) => e.seq === m.selectedSeq) : null;
+
+    body.innerHTML = `
+      <div class="db-mon-shell" data-db-monitor-tab="${esc(tab.key)}">
+        <div class="db-toolbar">
+          <div class="db-toolbar-group">
+            ${
+              isRunning || isStarting
+                ? `<button type="button" class="btn-sm primary db-run-btn db-mon-stop-btn" id="btnDbMonStop">${codicon('stop')}<span>${isStarting ? 'Starting…' : 'Stop'}</span></button>`
+                : `<button type="button" class="btn-sm primary db-run-btn" id="btnDbMonStart">${codicon('play')}<span>Start Monitor</span></button>`
+            }
+            <span class="db-mon-status ${isRunning ? 'is-live' : ''}">
+              <span class="db-dot ${isRunning ? 'connected' : m.error ? 'error' : 'idle'}"></span>
+              <span>${isRunning ? 'Streaming' : isStarting ? 'Connecting…' : 'Stopped'}</span>
+            </span>
+            <span class="db-page-meta" id="dbMonitorMeta">${filtered.length === m.events.length ? `${m.events.length} cmd(s)` : `${filtered.length} / ${m.events.length} cmd(s)`}</span>
+          </div>
+          <div class="db-toolbar-spacer"></div>
+          <div class="db-mon-filters">
+            <select id="selDbMonDb" class="db-select" aria-label="Filter by DB index">
+              <option value="all" ${m.dbFilter === 'all' ? 'selected' : ''}>All DBs</option>
+              ${dbOptions.map((d) => `<option value="${esc(d)}" ${m.dbFilter === d ? 'selected' : ''}>db${esc(d)}</option>`).join('')}
+            </select>
+            <input type="text" id="inpDbMonFilter" class="db-filter-input db-mon-filter" value="${esc(m.textFilter)}" placeholder="Filter key, command, client (e.g. mfa)..." spellcheck="false" autocomplete="off" aria-label="Filter monitor events" />
+          </div>
+          <div class="db-actionbar">
+            <button type="button" class="btn-sm secondary ${m.paused ? 'active' : ''}" id="btnDbMonPause" title="Pause auto-scroll">${m.paused ? 'Resume scroll' : 'Pause scroll'}</button>
+            ${actionBtn({ id: 'btnDbMonClear', icon: 'clear', title: 'Clear captured events' })}
+            ${m.events.length ? actionBtn({ id: 'btnDbMonExport', icon: 'export', title: 'Export captured events…' }) : ''}
+          </div>
+        </div>
+        ${m.error ? `<div class="db-banner-error" role="alert">${esc(m.error)}</div>` : ''}
+        <div class="notice-banner db-mon-notice">Redis <code>MONITOR</code> streams every command executed on this server across all DBs in real time. Stop when done.</div>
+        <div class="db-grid-wrap scroller" tabindex="-1">
+          <table class="db-grid db-mon-grid">
+            <thead>
+              <tr>
+                <th><span class="db-th-text">Time</span></th>
+                <th><span class="db-th-text">DB</span></th>
+                <th><span class="db-th-text">Command</span></th>
+                <th><span class="db-th-text">Arguments</span></th>
+                <th><span class="db-th-text">Client</span></th>
+              </tr>
+            </thead>
+            <tbody id="dbMonitorRows">${renderMonitorRowsHtml(m)}</tbody>
+          </table>
+        </div>
+        ${
+          selEv
+            ? `<div class="db-cell-inspector">
+                <span class="db-inspector-meta">db${esc(selEv.db)} · ${esc(selEv.timeStr)} · ${esc(selEv.client)}</span>
+                <code class="db-inspector-val">${esc(selEv.raw)}</code>
+                <button type="button" class="btn-sm secondary" id="btnDbMonCopy">Copy</button>
+                <button type="button" class="db-action" id="btnDbMonCloseSel" title="Close">${codicon('close')}</button>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+
+    const wrap = body.querySelector('.db-grid-wrap');
+    if (wrap && !m.paused) wrap.scrollTop = wrap.scrollHeight;
+
+    body.querySelector('#btnDbMonStart')?.addEventListener('click', () => startRedisMonitorTab(tab));
+    body.querySelector('#btnDbMonStop')?.addEventListener('click', () => stopRedisMonitorTab(tab));
+    body.querySelector('#btnDbMonPause')?.addEventListener('click', () => {
+      m.paused = !m.paused;
+      rerenderViewer();
+    });
+    body.querySelector('#btnDbMonClear')?.addEventListener('click', () => {
+      m.events = [];
+      m.selectedSeq = null;
+      rerenderViewer();
+      rerenderStatus?.();
+    });
+    const expBtn = body.querySelector('#btnDbMonExport');
+    if (expBtn) {
+      expBtn.onclick = () =>
+        openExportMenu(
+          expBtn,
+          ['time', 'db', 'command', 'args', 'client', 'raw'],
+          filtered.map((e) => [e.timeStr, `db${e.db}`, e.cmd, (e.args || []).join(' '), e.client, e.raw]),
+          'redis-monitor',
+        );
+    }
+    const dbSel = body.querySelector('#selDbMonDb');
+    if (dbSel) {
+      dbSel.onchange = () => {
+        m.dbFilter = dbSel.value;
+        patchRedisMonitorDom(tab);
+      };
+    }
+    const fInp = body.querySelector('#inpDbMonFilter');
+    if (fInp) {
+      fInp.oninput = () => {
+        m.textFilter = fInp.value;
+        patchRedisMonitorDom(tab);
+      };
+    }
+    body.querySelector('#btnDbMonCopy')?.addEventListener('click', () => {
+      if (selEv) copyText(selEv.raw, 'Copied command');
+    });
+    body.querySelector('#btnDbMonCloseSel')?.addEventListener('click', () => {
+      m.selectedSeq = null;
+      rerenderViewer();
+    });
+
+    body.oncontextmenu = null;
+    body.onkeydown = null;
+    body.onclick = (e) => {
+      const keyBtn = e.target.closest('[data-mon-open-key]');
+      if (keyBtn) {
+        const keyName = keyBtn.dataset.monOpenKey;
+        const evDb = keyBtn.dataset.monDb;
+        const conn = findConnection(q.connId);
+        if (conn) {
+          if (evDb && String(conn.database || '0') !== String(evDb)) {
+            showToast(`Key "${keyName}" was logged on db${evDb} (current connection uses db${conn.database || '0'}).`);
+          } else {
+            openTablePreview(conn, { schema: `db${conn.database || '0'}`, name: keyName });
+          }
+        }
+        return;
+      }
+      const row = e.target.closest('tr[data-mon-seq]');
+      if (row) {
+        const seq = Number(row.dataset.monSeq);
+        m.selectedSeq = m.selectedSeq === seq ? null : seq;
+        rerenderViewer();
+      }
+    };
+  }
+
   // ---- Main Viewer: SQL Query Runner Tab ----
   function renderDbQueryTabBody(tab, body) {
     body.classList.add('db-mode');
     const q = tab.dbQuery;
     if (!q) return;
+    if (q.mode === 'monitor') {
+      renderRedisMonitorTabBody(tab, body, q);
+      return;
+    }
+    if (q.driver === 'redis') {
+      renderRedisCliTabBody(tab, body, q);
+      return;
+    }
     const res = q.result;
 
     const editTarget = res?.columns?.length ? detectSingleTableSelect(q.resultSql, q.driver) : null;
@@ -2787,6 +4947,7 @@ export function createDbController({
     renderDbSidebarBody,
     renderDbTableTabBody,
     renderDbQueryTabBody,
+    disposeDbQueryTab,
     hasInlinePanel: () => Boolean(dbState.sidebarPanel),
     closeInlinePanel,
   };

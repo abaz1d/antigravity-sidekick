@@ -14,6 +14,7 @@ import {
 import {
   RedisClient,
   isReadOnlyRedisCommand,
+  parseMonitorLine,
   tokenizeRedisCommand,
 } from './redis_client.mjs';
 
@@ -1332,6 +1333,8 @@ export class DbManager {
     this.envCache = new Map(); // id -> full discovered connection (with sourceFile)
     this.activeClients = new Map(); // id -> { driver, client, timer, connectedAt }
     this._connecting = new Map(); // id -> in-flight connect promise
+    this._redisMonitors = new Map(); // sessionId -> monitor session
+    this._monitorSeq = 1;
     this._pgMod = null;
     this._mysqlMod = null;
     this._sqliteMod = null;
@@ -1587,6 +1590,9 @@ export class DbManager {
   }
 
   async disconnect(connId) {
+    for (const [sid, mon] of this._redisMonitors) {
+      if (mon.connId === connId) this.stopRedisMonitor(sid);
+    }
     const entry = this.activeClients.get(connId);
     if (!entry) return { disconnected: false };
     this.activeClients.delete(connId);
@@ -1601,8 +1607,107 @@ export class DbManager {
   }
 
   async closeAll() {
+    for (const sid of [...this._redisMonitors.keys()]) {
+      this.stopRedisMonitor(sid);
+    }
     const ids = [...this.activeClients.keys()];
     await Promise.all(ids.map((id) => this.disconnect(id)));
+  }
+
+  async startRedisMonitor(connId, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver !== 'redis') throw new Error('MONITOR is only supported for Redis connections.');
+    const sessionId = `rmon_${this._monitorSeq++}_${Date.now().toString(36)}`;
+    const client = new RedisClient({
+      host: conn.host || '127.0.0.1',
+      port: conn.port || 6379,
+      username: conn.username || '',
+      password: conn.password ?? '',
+      database: '0',
+      tls: Boolean(conn.ssl),
+      rejectUnauthorized: Boolean(conn.sslRejectUnauthorized),
+      timeoutMs: PG_CONNECT_TIMEOUT_MS,
+    });
+    const session = {
+      id: sessionId,
+      connId: conn.id,
+      client,
+      status: 'running',
+      error: null,
+      events: [],
+      cursor: 0,
+      idleTimer: null,
+    };
+    const resetIdle = () => {
+      if (session.idleTimer) clearTimeout(session.idleTimer);
+      session.idleTimer = setTimeout(() => {
+        session.status = 'stopped';
+        session.error = 'Monitor auto-stopped after 60s of inactivity.';
+        try {
+          session.client?.close();
+        } catch {}
+      }, 60_000);
+      session.idleTimer.unref?.();
+    };
+    session.resetIdle = resetIdle;
+
+    client.onError = (err) => {
+      if (session.status === 'running') {
+        session.status = 'stopped';
+        session.error = err?.message || 'Redis monitor connection closed.';
+      }
+    };
+    client.onMonitorLine = (line) => {
+      const parsed = parseMonitorLine(line);
+      session.cursor += 1;
+      session.events.push({ seq: session.cursor, ...parsed });
+      if (session.events.length > 1000) {
+        session.events.splice(0, session.events.length - 1000);
+      }
+    };
+
+    try {
+      await client.connect();
+      await client.command('MONITOR');
+    } catch (err) {
+      try {
+        client.close();
+      } catch {}
+      throw err;
+    }
+
+    this._redisMonitors.set(sessionId, session);
+    resetIdle();
+    return { sessionId, connId: conn.id, status: session.status, cursor: 0 };
+  }
+
+  pollRedisMonitor(sessionId, since = 0) {
+    const session = this._redisMonitors.get(sessionId);
+    if (!session) {
+      return { sessionId, status: 'stopped', error: 'Monitor session ended.', events: [], cursor: since };
+    }
+    if (session.status === 'running') session.resetIdle();
+    const minSeq = Number(since) || 0;
+    const events = session.events.filter((e) => e.seq > minSeq);
+    return {
+      sessionId,
+      status: session.status,
+      error: session.error,
+      events,
+      cursor: session.cursor,
+    };
+  }
+
+  stopRedisMonitor(sessionId) {
+    const session = this._redisMonitors.get(sessionId);
+    if (!session) return { sessionId, status: 'stopped' };
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    session.status = 'stopped';
+    try {
+      session.client?.close();
+    } catch {}
+    this._redisMonitors.delete(sessionId);
+    return { sessionId, status: 'stopped' };
   }
 
   async testConnection(connId, workspaces = []) {
@@ -1662,7 +1767,7 @@ export class DbManager {
     };
   }
 
-  async listTables(connId, workspaces = []) {
+  async listTables(connId, workspaces = [], { pattern = '*', maxKeys = 2000 } = {}) {
     const conn = this._resolveConnection(connId, workspaces);
     const t0 = Date.now();
     if (conn.driver === 'postgres') {
@@ -1724,28 +1829,65 @@ export class DbManager {
 
     if (conn.driver === 'redis') {
       const client = await this._getRedisClient(conn);
-      const scanRes = await client.command('SCAN', '0', 'MATCH', '*', 'COUNT', '200');
-      const keys = Array.isArray(scanRes?.[1]) ? scanRes[1].slice(0, 200) : [];
-      const dbLabel = `db${conn.database || '0'}`;
-      const tables = [];
-      for (const key of keys) {
-        let keyType = 'key';
-        try {
-          keyType = String((await client.command('TYPE', key)) || 'key');
-        } catch {
-          // keep default
+      let totalKeys = null;
+      try {
+        const dbSz = await client.command('DBSIZE');
+        if (Number.isFinite(Number(dbSz))) totalKeys = Number(dbSz);
+      } catch {
+        // DBSIZE may be unsupported or restricted
+      }
+      const matchPattern = String(pattern || '*').trim() || '*';
+      const cap = Math.max(50, Math.min(5000, Number(maxKeys) || 2000));
+      const scanCount = matchPattern === '*' ? '500' : '1000';
+      const seen = new Set();
+      let cursor = '0';
+      let scanCalls = 0;
+      const deadline = Date.now() + 5000;
+      do {
+        const scanRes = await client.command('SCAN', cursor, 'MATCH', matchPattern, 'COUNT', scanCount);
+        cursor = scanRes?.[0] != null ? String(scanRes[0]) : '0';
+        const batch = Array.isArray(scanRes?.[1]) ? scanRes[1] : [];
+        for (const k of batch) {
+          seen.add(String(k));
+          if (seen.size >= cap) break;
         }
-        tables.push({
-          schema: dbLabel,
-          name: String(key),
-          type: keyType,
-          approxRows: null,
-        });
+        scanCalls += 1;
+      } while (cursor !== '0' && seen.size < cap && scanCalls < 120 && Date.now() < deadline);
+
+      const keys = [...seen].slice(0, cap);
+      const dbLabel = `db${conn.database || '0'}`;
+      const tables = new Array(keys.length);
+      // Pipeline TYPE and TTL in parallel chunks so hundreds of keys resolve in a handful of round-trips
+      const CHUNK = 50;
+      for (let i = 0; i < keys.length; i += CHUNK) {
+        const chunk = keys.slice(i, i + CHUNK);
+        await Promise.all(
+          chunk.map(async (key, offset) => {
+            const [typeRes, ttlRes] = await Promise.allSettled([
+              client.command('TYPE', key),
+              client.command('TTL', key),
+            ]);
+            const keyType =
+              typeRes.status === 'fulfilled' && typeRes.value ? String(typeRes.value) : 'key';
+            const rawTtl = ttlRes.status === 'fulfilled' ? Number(ttlRes.value) : NaN;
+            tables[i + offset] = {
+              schema: dbLabel,
+              name: key,
+              type: keyType,
+              ttl: Number.isFinite(rawTtl) ? rawTtl : null,
+              approxRows: null,
+            };
+          }),
+        );
       }
       tables.sort((a, b) => a.name.localeCompare(b.name));
       return {
         connId: conn.id,
         driver: 'redis',
+        dbIndex: String(conn.database || '0'),
+        totalKeys,
+        hasMore: cursor !== '0',
+        pattern: matchPattern,
         tables,
         durationMs: Date.now() - t0,
       };
@@ -1847,6 +1989,13 @@ export class DbManager {
       const client = await this._getRedisClient(conn);
       const keyType = String((await client.command('TYPE', table)) || 'none');
       const ttl = Number(await client.command('TTL', table));
+      let encoding = null;
+      try {
+        const enc = await client.command('OBJECT', 'ENCODING', table);
+        if (enc != null) encoding = String(enc);
+      } catch {
+        // OBJECT ENCODING optional
+      }
       const columns =
         keyType === 'hash'
           ? [
@@ -1863,17 +2012,25 @@ export class DbManager {
                   { name: 'index', type: 'integer', nullable: false, defaultVal: null, isPk: true },
                   { name: 'value', type: 'string', nullable: true, defaultVal: null, isPk: false },
                 ]
-              : [
-                  { name: 'key', type: keyType, nullable: false, defaultVal: null, isPk: true },
-                  { name: 'ttl', type: 'integer', nullable: false, defaultVal: String(ttl), isPk: false },
-                  { name: 'value', type: 'string', nullable: true, defaultVal: null, isPk: false },
-                ];
+              : keyType === 'set'
+                ? [{ name: 'member', type: 'string', nullable: false, defaultVal: null, isPk: true }]
+                : keyType === 'stream'
+                  ? [
+                      { name: 'id', type: 'string', nullable: false, defaultVal: null, isPk: true },
+                      { name: 'fields', type: 'json', nullable: true, defaultVal: null, isPk: false },
+                    ]
+                  : [
+                      { name: 'key', type: keyType, nullable: false, defaultVal: null, isPk: true },
+                      { name: 'ttl', type: 'integer', nullable: false, defaultVal: String(ttl), isPk: false },
+                      { name: 'value', type: 'string', nullable: true, defaultVal: null, isPk: false },
+                    ];
       return {
         connId: conn.id,
         schema: `db${conn.database || '0'}`,
         table,
         keyType,
         ttl,
+        encoding,
         columns,
         durationMs: Date.now() - t0,
       };
@@ -1935,11 +2092,20 @@ export class DbManager {
       let colNames = ['key', 'ttl', 'value'];
       let rawRows = [];
       let totalCount = null;
+      let keySize = null;
+      let fullValue = null;
 
       if (keyType === 'string') {
         const val = await client.command('GET', table);
         rawRows = [[table, ttl, val]];
         totalCount = 1;
+        if (val != null) {
+          const s = String(val);
+          keySize = Buffer.byteLength(s, 'utf8');
+          if (s.length <= 200_000) fullValue = s;
+        } else {
+          keySize = 0;
+        }
       } else if (keyType === 'hash') {
         colNames = ['field', 'value'];
         const pairs = (await client.command('HGETALL', table)) || [];
@@ -1947,28 +2113,48 @@ export class DbManager {
           rawRows.push([pairs[i], pairs[i + 1] ?? null]);
         }
         totalCount = rawRows.length;
+        keySize = totalCount;
         rawRows = rawRows.slice(safeOffset, safeOffset + safeLimit);
       } else if (keyType === 'list') {
         colNames = ['index', 'value'];
         totalCount = Number(await client.command('LLEN', table));
+        keySize = totalCount;
         const items = (await client.command('LRANGE', table, String(safeOffset), String(safeOffset + safeLimit - 1))) || [];
         rawRows = items.map((v, i) => [safeOffset + i, v]);
       } else if (keyType === 'set') {
-        colNames = ['key', 'ttl', 'value'];
+        colNames = ['member'];
         const members = (await client.command('SMEMBERS', table)) || [];
         totalCount = members.length;
-        rawRows = members.slice(safeOffset, safeOffset + safeLimit).map((m) => [table, ttl, m]);
+        keySize = totalCount;
+        rawRows = members.slice(safeOffset, safeOffset + safeLimit).map((m) => [m]);
       } else if (keyType === 'zset') {
         colNames = ['member', 'score'];
         totalCount = Number(await client.command('ZCARD', table));
+        keySize = totalCount;
         const pairs =
           (await client.command('ZRANGE', table, String(safeOffset), String(safeOffset + safeLimit - 1), 'WITHSCORES')) || [];
         for (let i = 0; i < pairs.length; i += 2) {
           rawRows.push([pairs[i], pairs[i + 1] ?? null]);
         }
+      } else if (keyType === 'stream') {
+        colNames = ['id', 'fields'];
+        totalCount = Number(await client.command('XLEN', table));
+        keySize = totalCount;
+        const entries = (await client.command('XRANGE', table, '-', '+', 'COUNT', String(safeLimit))) || [];
+        for (const entry of entries) {
+          if (!Array.isArray(entry)) continue;
+          const id = entry[0];
+          const kv = Array.isArray(entry[1]) ? entry[1] : [];
+          const obj = {};
+          for (let i = 0; i < kv.length; i += 2) {
+            obj[String(kv[i])] = kv[i + 1] ?? null;
+          }
+          rawRows.push([String(id), JSON.stringify(obj)]);
+        }
       } else {
         rawRows = [[table, ttl, `(${keyType})`]];
         totalCount = 0;
+        keySize = 0;
       }
 
       const packed = packRows(rawRows, colNames, safeLimit);
@@ -1977,6 +2163,11 @@ export class DbManager {
         driver: 'redis',
         schema: `db${conn.database || '0'}`,
         table,
+        keyType,
+        ttl,
+        keySize,
+        encoding: schemaRes.encoding || null,
+        ...(fullValue !== null ? { fullValue } : {}),
         columns: colNames,
         schemaColumns: schemaRes.columns,
         rows: packed.rows,
@@ -2241,8 +2432,22 @@ export class DbManager {
         return { ...base, column: 'value', value: newVal };
       }
       if (keyType === 'zset' && column === 'score' && pkFilter?.member !== undefined) {
-        await client.command('ZADD', table, String(Number(newVal)), String(pkFilter.member));
-        return { ...base, column: 'score', value: newVal };
+        const numScore = Number(newVal);
+        if (!Number.isFinite(numScore)) throw new Error('Score must be a valid number.');
+        await client.command('ZADD', table, String(numScore), String(pkFilter.member));
+        return { ...base, column: 'score', value: String(numScore) };
+      }
+      if (keyType === 'list' && pkFilter?.index !== undefined) {
+        await client.command('LSET', table, String(pkFilter.index), newVal);
+        return { ...base, column: 'value', value: newVal };
+      }
+      if (keyType === 'set' && pkFilter?.member !== undefined) {
+        const oldMember = String(pkFilter.member);
+        if (oldMember !== newVal) {
+          await client.command('SREM', table, oldMember);
+          await client.command('SADD', table, newVal);
+        }
+        return { ...base, column: 'member', value: newVal };
       }
       if (keyType === 'string') {
         try {
@@ -2315,6 +2520,18 @@ export class DbManager {
         await client.command('HSET', table, field, String(values.value ?? ''));
         return { ...base, row: { field, value: String(values.value ?? '') } };
       }
+      if (keyType === 'list') {
+        const val = String(values.value ?? '');
+        const cmd = values.position === 'head' ? 'LPUSH' : 'RPUSH';
+        await client.command(cmd, table, val);
+        return { ...base, row: { value: val } };
+      }
+      if (keyType === 'set') {
+        const member = String(values.member ?? '');
+        if (!member) throw new Error('Set member is required.');
+        await client.command('SADD', table, member);
+        return { ...base, row: { member } };
+      }
       if (keyType === 'zset') {
         const member = String(values.member ?? '');
         const score = Number(values.score);
@@ -2374,6 +2591,24 @@ export class DbManager {
         const n = Number(await client.command('HDEL', table, ...fields));
         return { ...base, affected: n, requested: list.length };
       }
+      if (keyType === 'set') {
+        const members = list.map((f) => f?.member).filter((m) => m !== undefined && m !== null).map(String);
+        if (!members.length) throw new Error('Missing set member to delete.');
+        const n = Number(await client.command('SREM', table, ...members));
+        return { ...base, affected: n, requested: list.length };
+      }
+      if (keyType === 'list') {
+        const indices = list
+          .map((f) => Number(f?.index))
+          .filter((n) => Number.isInteger(n) && n >= 0);
+        if (!indices.length) throw new Error('Missing list index to delete.');
+        const sentinel = `__SIDEKICK_DEL_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
+        for (const idx of indices) {
+          await client.command('LSET', table, String(idx), sentinel);
+        }
+        const n = Number(await client.command('LREM', table, '0', sentinel));
+        return { ...base, affected: n, requested: list.length };
+      }
       if (keyType === 'zset') {
         const members = list.map((f) => f?.member).filter((m) => m !== undefined && m !== null).map(String);
         if (!members.length) throw new Error('Missing sorted-set member to delete.');
@@ -2396,6 +2631,74 @@ export class DbManager {
       affected: res.affected,
       requested: list.length,
     };
+  }
+
+  async redisAction(connId, { op, table, newKey, ttl, keyType = 'string', value, field, member, score }, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver !== 'redis') throw new Error('redis_action is only valid for Redis connections.');
+    const client = await this._getRedisClient(conn);
+    const key = String(table || '');
+    if (!key) throw new Error('Key name is required.');
+
+    if (op === 'set_ttl') {
+      if (ttl === null || ttl === undefined || ttl === '' || Number(ttl) < 0) {
+        const persisted = Number(await client.command('PERSIST', key));
+        return { connId: conn.id, driver: 'redis', table: key, ttl: -1, persisted };
+      }
+      const sec = Math.floor(Number(ttl));
+      if (!Number.isFinite(sec) || sec <= 0) {
+        throw new Error('TTL must be a positive integer (in seconds), or empty for no limit.');
+      }
+      const ok = Number(await client.command('EXPIRE', key, String(sec)));
+      if (!ok) throw new Error(`Key "${key}" does not exist.`);
+      return { connId: conn.id, driver: 'redis', table: key, ttl: sec };
+    }
+
+    if (op === 'rename_key') {
+      const target = String(newKey || '');
+      if (!target) throw new Error('New key name is required.');
+      if (target === key) return { connId: conn.id, driver: 'redis', table: key, renamed: false };
+      const ok = Number(await client.command('RENAMENX', key, target));
+      if (!ok) throw new Error(`Cannot rename: key "${target}" already exists or "${key}" is missing.`);
+      return { connId: conn.id, driver: 'redis', oldKey: key, table: target, renamed: true };
+    }
+
+    if (op === 'delete_key') {
+      const deleted = Number(await client.command('DEL', key));
+      return { connId: conn.id, driver: 'redis', table: key, deleted };
+    }
+
+    if (op === 'create_key') {
+      const exists = Number(await client.command('EXISTS', key));
+      if (exists) throw new Error(`Key "${key}" already exists.`);
+      if (keyType === 'string') {
+        await client.command('SET', key, String(value ?? ''));
+      } else if (keyType === 'hash') {
+        const f = String(field ?? '').trim();
+        if (!f) throw new Error('Initial hash field name is required.');
+        await client.command('HSET', key, f, String(value ?? ''));
+      } else if (keyType === 'list') {
+        await client.command('RPUSH', key, String(value ?? ''));
+      } else if (keyType === 'set') {
+        const m = String(member ?? value ?? '');
+        if (!m) throw new Error('Initial set member is required.');
+        await client.command('SADD', key, m);
+      } else if (keyType === 'zset') {
+        const m = String(member ?? value ?? '');
+        const sc = Number(score ?? 0);
+        if (!m) throw new Error('Initial sorted-set member is required.');
+        if (!Number.isFinite(sc)) throw new Error('Score must be a valid number.');
+        await client.command('ZADD', key, String(sc), m);
+      } else {
+        throw new Error(`Unsupported Redis key type "${keyType}".`);
+      }
+      if (ttl !== null && ttl !== undefined && ttl !== '' && Number(ttl) > 0) {
+        await client.command('EXPIRE', key, String(Math.floor(Number(ttl))));
+      }
+      return { connId: conn.id, driver: 'redis', schema: `db${conn.database || '0'}`, table: key, keyType };
+    }
+
+    throw new Error(`Unsupported Redis operation "${op}".`);
   }
 
   async runQuery(connId, { sql, limit = DEFAULT_PREVIEW_LIMIT, readOnly = false }, workspaces = []) {
@@ -2422,6 +2725,18 @@ export class DbManager {
       } else {
         rawRows = [[result]];
       }
+      let rawResult;
+      if (result === null || result === undefined) rawResult = null;
+      else if (typeof result === 'string') rawResult = result.length <= 200_000 ? result : result.slice(0, 200_000);
+      else if (typeof result === 'number' || typeof result === 'boolean') rawResult = result;
+      else if (Array.isArray(result) && result.length <= 500) {
+        const mapped = result.map((v) => (v instanceof Error ? `ERR: ${v.message}` : v));
+        try {
+          if (JSON.stringify(mapped).length <= 200_000) rawResult = mapped;
+        } catch {
+          // ignore unserializable raw result
+        }
+      }
       const packed = packRows(rawRows, colNames, safeLimit);
       return {
         connId: conn.id,
@@ -2429,6 +2744,7 @@ export class DbManager {
         command: cmd,
         columns: colNames,
         rows: packed.rows,
+        ...(rawResult !== undefined ? { rawResult } : {}),
         clippedCells: packed.clippedCells,
         rowCount: packed.rows.length,
         totalReturned: rawRows.length,

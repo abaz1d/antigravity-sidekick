@@ -17,6 +17,7 @@ import {
   quoteIdent,
   sanitizeConnection,
 } from '../src/db.mjs';
+import { createDbController } from '../src/ui/db_view.mjs';
 import { isKeychainAvailable } from '../src/shared.mjs';
 
 const HAS_SECRET_STORE = isKeychainAvailable();
@@ -598,6 +599,7 @@ test('MySQL/Redis URI parsing, read-only SQL guard, and live RESP2 RedisClient o
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
   const tmp = mkdtempSync(join(tmpdir(), 'sidekick-redis-'));
+  let mgr = null;
   try {
     writeFileSync(
       join(tmp, '.env'),
@@ -608,7 +610,7 @@ test('MySQL/Redis URI parsing, read-only SQL guard, and live RESP2 RedisClient o
     assert.ok(found.some((c) => c.driver === 'mysql'));
 
     const store = new DbConnectionStore(join(tmp, 'data'));
-    const mgr = new DbManager(store);
+    mgr = new DbManager(store);
     const list = mgr.listConnections([tmp]);
     const redisConn = list.connections.find((c) => c.driver === 'redis');
     assert.ok(redisConn);
@@ -634,8 +636,353 @@ test('MySQL/Redis URI parsing, read-only SQL guard, and live RESP2 RedisClient o
     const okGet = await mgr.runQuery(redisConn.id, { sql: 'GET foo', readOnly: true }, [tmp]);
     assert.equal(okGet.rows[0][0], 'ok');
 
-    await mgr.closeAll();
   } finally {
+    await mgr?.closeAll().catch(() => {});
+    server.closeAllConnections?.();
+    server.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('createDbController preserves sidebar table list scrollTop when selecting a table', async () => {
+  const conn = { id: 'pg_1', label: 'local', driver: 'postgres', host: 'localhost', port: 5432, database: 'app', source: 'env' };
+  const tables = Array.from({ length: 40 }, (_, i) => ({ schema: 'public', name: `table_${i}`, type: 'table', approxRows: i }));
+  let currentWrap = null;
+  let scrollHandler = null;
+  const makeWrap = () => {
+    scrollHandler = null;
+    currentWrap = {
+      scrollTop: 0,
+      clientHeight: 320,
+      addEventListener(ev, fn) {
+        if (ev === 'scroll') scrollHandler = fn;
+      },
+    };
+    return currentWrap;
+  };
+  const container = {
+    innerHTML: '',
+    onclick: null,
+    querySelector(sel) {
+      if (sel === '.db-sidebar-wrap') return currentWrap;
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  };
+  const origSetHtml = Object.getOwnPropertyDescriptor(container, 'innerHTML');
+  let htmlVal = '';
+  Object.defineProperty(container, 'innerHTML', {
+    get: () => htmlVal,
+    set: (v) => {
+      htmlVal = v;
+      makeWrap();
+    },
+  });
+
+  let ctrl;
+  const rerenderSidebar = () => ctrl.renderDbSidebarBody(container);
+  ctrl = createDbController({
+    callTool: async (_name, args) => {
+      if (args.action === 'list_connections') return { connections: [conn], sqliteSupported: true };
+      if (args.action === 'list_tables') return { tables };
+      if (args.action === 'preview_table') return { columns: ['id'], schemaColumns: [], rows: [], rowCount: 0, totalCount: 0 };
+      return {};
+    },
+    ICONS: { chevronDown: 'v', chevronRight: '>', refresh: 'r' },
+    getWorkspaces: () => [],
+    showToast: () => {},
+    openDbTableTabInWorkbench: () => {
+      rerenderSidebar();
+      return { key: 't1', db: {} };
+    },
+    openDbQueryTabInWorkbench: () => {},
+    closeDbTabsForConnection: () => {},
+    rerenderSidebar,
+    rerenderViewer: () => {},
+  });
+
+  await ctrl.refresh({ silent: false });
+  ctrl.renderDbSidebarBody(container);
+  await container.onclick({ target: { closest: (s) => (s === '[data-db-toggle]' ? { dataset: { dbToggle: 'pg_1' } } : null) } });
+
+  // Simulate user scrolling down the table list, then clicking a table
+  currentWrap.scrollTop = 260;
+  scrollHandler?.();
+  await container.onclick({
+    target: {
+      closest: (s) =>
+        s === '[data-db-open-table]'
+          ? { dataset: { dbOpenTable: 'pg_1', dbSchema: 'public', dbTable: 'table_30' } }
+          : null,
+    },
+  });
+  assert.equal(ctrl.getState().selectedTableKey, 'pg_1:public:table_30');
+  assert.equal(currentWrap.scrollTop, 260);
+
+  // Simulate narrow-viewer hiding .sidebar (browser resets hidden scrollTop to 0 and clientHeight to 0)
+  currentWrap.scrollTop = 0;
+  currentWrap.clientHeight = 0;
+  ctrl.renderDbSidebarBody(container);
+  assert.equal(currentWrap.scrollTop, 260);
+  if (origSetHtml) Object.defineProperty(container, 'innerHTML', origSetHtml);
+});
+
+test('Redis extended DbManager operations (set, list, stream, redisAction, rawResult) and Redis Insight UI views', async () => {
+  const { DbConnectionStore, DbManager } = await import('../src/db.mjs');
+  const { parseRespValue } = await import('../src/redis_client.mjs');
+  const { JSDOM } = await import('jsdom');
+  const net = await import('node:net');
+
+  const recorded = [];
+  const server = net.createServer((socket) => {
+    let buf = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        const parsed = parseRespValue(buf, 0);
+        if (!parsed) break;
+        buf = buf.subarray(parsed.nextOffset);
+        const [cmd, ...args] = parsed.value;
+        const upper = String(cmd).toUpperCase();
+        recorded.push([upper, ...args.map(String)]);
+        if (upper === 'PING') socket.write('+PONG\r\n');
+        else if (upper === 'DBSIZE') socket.write(':4\r\n');
+        else if (upper === 'SCAN') {
+          const cur = String(args[0] ?? '0');
+          const matchIdx = args.findIndex((a) => String(a).toUpperCase() === 'MATCH');
+          const pat = matchIdx !== -1 ? String(args[matchIdx + 1] ?? '*') : '*';
+          if (pat === '*mfa*' || pat === 'mfa:*') {
+            socket.write('*2\r\n$1\r\n0\r\n*1\r\n$17\r\nmfa:otp:mfa_token\r\n');
+          } else if (cur === '0') {
+            socket.write('*2\r\n$2\r\n10\r\n*2\r\n$11\r\nsession:abc\r\n$8\r\ntags:all\r\n');
+          } else {
+            socket.write('*2\r\n$1\r\n0\r\n*2\r\n$17\r\nmfa:otp:mfa_token\r\n$10\r\nqueue:jobs\r\n');
+          }
+        } else if (upper === 'TYPE') {
+          const k = String(args[0]);
+          if (k === 'session:abc' || k === 'mfa:otp:mfa_token') socket.write('+string\r\n');
+          else if (k === 'tags:all') socket.write('+set\r\n');
+          else if (k === 'queue:jobs') socket.write('+list\r\n');
+          else if (k === 'events:log') socket.write('+stream\r\n');
+          else socket.write('+none\r\n');
+        } else if (upper === 'TTL') socket.write(':3665\r\n');
+        else if (upper === 'OBJECT') socket.write('+embstr\r\n');
+        else if (upper === 'GET') {
+          const payload = JSON.stringify({ user: 'alice', roles: ['admin'] });
+          socket.write(`$${Buffer.byteLength(payload)}\r\n${payload}\r\n`);
+        } else if (upper === 'SMEMBERS') socket.write('*2\r\n$3\r\ndev\r\n$3\r\nops\r\n');
+        else if (upper === 'LLEN') socket.write(':2\r\n');
+        else if (upper === 'LRANGE') socket.write('*2\r\n$4\r\njob1\r\n$4\r\njob2\r\n');
+        else if (upper === 'XLEN') socket.write(':1\r\n');
+        else if (upper === 'XRANGE') {
+          socket.write('*1\r\n*2\r\n$15\r\n1700000000000-0\r\n*2\r\n$5\r\nevent\r\n$5\r\nlogin\r\n');
+        } else if (upper === 'INFO') {
+          const info = '# Server\r\nredis_version:7.2.4\r\n# Keyspace\r\ndb0:keys=4,expires=1\r\n';
+          socket.write(`$${Buffer.byteLength(info)}\r\n${info}\r\n`);
+        } else if (['SADD', 'SREM', 'RPUSH', 'LSET', 'LREM', 'EXPIRE', 'PERSIST', 'RENAMENX', 'DEL'].includes(upper)) {
+          socket.write(':1\r\n');
+        } else if (upper === 'EXISTS') {
+          socket.write(':0\r\n');
+        } else if (upper === 'SET') {
+          socket.write('+OK\r\n');
+        } else if (upper === 'MONITOR') {
+          socket.write('+OK\r\n');
+          socket.write('+1700000000.123456 [5 127.0.0.1:50000] "SET" "mfa:otp:mfa_token" "991122"\r\n');
+        } else {
+          socket.write('-ERR unknown\r\n');
+        }
+      }
+    });
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const tmp = mkdtempSync(join(tmpdir(), 'sidekick-redis-ui-'));
+  let mgr = null;
+  try {
+    writeFileSync(join(tmp, '.env'), `REDIS_URL=redis://127.0.0.1:${port}/0\n`);
+    const store = new DbConnectionStore(join(tmp, 'data'));
+    mgr = new DbManager(store);
+    const conn = mgr.listConnections([tmp]).connections.find((c) => c.driver === 'redis');
+    assert.ok(conn);
+
+    const listRes = await mgr.listTables(conn.id, [tmp]);
+    assert.equal(listRes.totalKeys, 4);
+    assert.equal(listRes.tables.length, 4);
+    assert.equal(listRes.hasMore, false);
+    assert.ok(listRes.tables.some((t) => t.name === 'mfa:otp:mfa_token'));
+    assert.equal(listRes.tables[0].ttl, 3665);
+
+    const searchRes = await mgr.listTables(conn.id, [tmp], { pattern: 'mfa:*' });
+    assert.equal(searchRes.tables.length, 1);
+    assert.equal(searchRes.tables[0].name, 'mfa:otp:mfa_token');
+
+    const strPrev = await mgr.previewTable(conn.id, { table: 'session:abc' }, [tmp]);
+    assert.equal(strPrev.keyType, 'string');
+    assert.equal(strPrev.ttl, 3665);
+    assert.equal(strPrev.encoding, 'embstr');
+    assert.ok(strPrev.fullValue.includes('"alice"'));
+
+    const setPrev = await mgr.previewTable(conn.id, { table: 'tags:all' }, [tmp]);
+    assert.deepEqual(setPrev.columns, ['member']);
+    assert.deepEqual(setPrev.rows, [['dev'], ['ops']]);
+
+    const streamPrev = await mgr.previewTable(conn.id, { table: 'events:log' }, [tmp]);
+    assert.deepEqual(streamPrev.columns, ['id', 'fields']);
+    assert.equal(streamPrev.rows[0][0], '1700000000000-0');
+    assert.equal(JSON.parse(streamPrev.rows[0][1]).event, 'login');
+
+    await mgr.insertRow(conn.id, { table: 'tags:all', values: { member: 'qa' } }, [tmp]);
+    await mgr.deleteRows(conn.id, { table: 'queue:jobs', pkFilters: [{ index: 0 }] }, [tmp]);
+    assert.ok(recorded.some((r) => r[0] === 'SADD' && r[1] === 'tags:all' && r[2] === 'qa'));
+    assert.ok(recorded.some((r) => r[0] === 'LSET' && r[1] === 'queue:jobs' && r[2] === '0'));
+    assert.ok(recorded.some((r) => r[0] === 'LREM' && r[1] === 'queue:jobs'));
+
+    const ttlRes = await mgr.redisAction(conn.id, { op: 'set_ttl', table: 'session:abc', ttl: 120 }, [tmp]);
+    assert.equal(ttlRes.ttl, 120);
+    const renRes = await mgr.redisAction(conn.id, { op: 'rename_key', table: 'session:abc', newKey: 'session:xyz' }, [tmp]);
+    assert.equal(renRes.renamed, true);
+    const createRes = await mgr.redisAction(conn.id, { op: 'create_key', table: 'cfg:flag', keyType: 'string', value: 'on', ttl: 60 }, [tmp]);
+    assert.equal(createRes.table, 'cfg:flag');
+
+    const infoQuery = await mgr.runQuery(conn.id, { sql: 'INFO', readOnly: true }, [tmp]);
+    assert.ok(typeof infoQuery.rawResult === 'string' && infoQuery.rawResult.includes('redis_version:7.2.4'));
+
+    // Live MONITOR streaming over dedicated RedisClient
+    const monStart = await mgr.startRedisMonitor(conn.id, [tmp]);
+    assert.equal(monStart.status, 'running');
+    await new Promise((r) => setTimeout(r, 25));
+    const monPoll = mgr.pollRedisMonitor(monStart.sessionId, 0);
+    assert.equal(monPoll.events.length, 1);
+    assert.equal(monPoll.events[0].db, '5');
+    assert.equal(monPoll.events[0].cmd, 'SET');
+    assert.deepEqual(monPoll.events[0].args, ['mfa:otp:mfa_token', '991122']);
+    const monStop = mgr.stopRedisMonitor(monStart.sessionId);
+    assert.equal(monStop.status, 'stopped');
+
+    // UI Rendering tests via JSDOM
+    const dom = new JSDOM('<!doctype html><html><body><div id="side"></div><div id="viewer"></div></body></html>');
+    const prevDoc = globalThis.document;
+    const prevCss = globalThis.CSS;
+    globalThis.document = dom.window.document;
+    globalThis.CSS = { escape: (s) => String(s).replace(/([^\w-])/g, '\\$1') };
+    try {
+      const sideEl = dom.window.document.getElementById('side');
+      const viewerEl = dom.window.document.getElementById('viewer');
+      let ctrl;
+      let serverSearchCalls = 0;
+      ctrl = createDbController({
+        callTool: async (_name, args) => {
+          if (args.action === 'list_connections') return { connections: [conn], sqliteSupported: true };
+          if (args.action === 'list_tables') {
+            if (args.pattern) {
+              serverSearchCalls += 1;
+              return searchRes;
+            }
+            return listRes;
+          }
+          if (args.action === 'preview_table') return strPrev;
+          if (args.action === 'run_query') return infoQuery;
+          return {};
+        },
+        ICONS: { chevronDown: 'v', chevronRight: '>', refresh: 'r' },
+        getWorkspaces: () => [tmp],
+        showToast: () => {},
+        openDbTableTabInWorkbench: () => ({ key: 'r1', db: {} }),
+        openDbQueryTabInWorkbench: () => {},
+        closeDbTabsForConnection: () => {},
+        rerenderSidebar: () => ctrl.renderDbSidebarBody(sideEl),
+        rerenderViewer: () => {},
+      });
+
+      await ctrl.refresh({ silent: false });
+      ctrl.renderDbSidebarBody(sideEl);
+      await ctrl.getState();
+      await sideEl.querySelector('[data-db-toggle]').click();
+      // Wait for async loadTablesForConnection
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(sideEl.innerHTML.includes('db0 · 4 keys'));
+      assert.ok(sideEl.innerHTML.includes('db-redis-ns-row')); // Namespace folder for mfa / session / tags
+      sideEl.querySelector('[data-db-redis-ns$=":mfa"]').click();
+      sideEl.querySelector('[data-db-redis-ns$=":mfa:otp"]').click();
+      assert.ok(sideEl.innerHTML.includes('mfa_token'));
+
+      // Glob search + Enter triggers server-side SCAN MATCH
+      const filterInp = sideEl.querySelector('[data-db-filter]');
+      filterInp.value = 'mfa:*';
+      filterInp.oninput();
+      assert.ok(sideEl.innerHTML.includes('1 match'));
+      await sideEl.querySelector('[data-db-filter]').onkeydown({ key: 'Enter', preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(serverSearchCalls, 1);
+      assert.ok(sideEl.innerHTML.includes('mfa_token'));
+
+      // Render String JSON key inspector
+      const tab = {
+        key: 'db-table:r:db0:session:abc',
+        name: 'session:abc',
+        db: { connId: conn.id, driver: 'redis', schema: 'db0', table: 'session:abc', limit: 100, offset: 0, data: strPrev },
+      };
+      ctrl.renderDbTableTabBody(tab, viewerEl);
+      assert.ok(viewerEl.innerHTML.includes('STRING'));
+      assert.ok(viewerEl.innerHTML.includes('1h 1m')); // 3665s formatted human-readably
+      assert.ok(viewerEl.innerHTML.includes('db-json-key')); // Pretty JSON syntax highlighting
+      assert.ok(!viewerEl.innerHTML.includes('Schema')); // No SQL Schema tab
+
+      // Render Set collection inspector and select a row
+      const setTab = {
+        key: 'db-table:r:db0:tags:all',
+        name: 'tags:all',
+        db: { connId: conn.id, driver: 'redis', schema: 'db0', table: 'tags:all', limit: 100, offset: 0, data: setPrev },
+      };
+      ctrl.renderDbTableTabBody(setTab, viewerEl);
+      assert.ok(viewerEl.innerHTML.includes('SET'));
+      assert.ok(viewerEl.innerHTML.includes('2 members'));
+      assert.ok(viewerEl.innerHTML.includes('Add Member'));
+
+      // Render Redis CLI INFO sections
+      const qTab = {
+        key: 'db-query:r:1',
+        dbQuery: { connId: conn.id, driver: 'redis', sql: 'INFO', limit: 100, running: false, result: infoQuery },
+      };
+      ctrl.renderDbQueryTabBody(qTab, viewerEl);
+      assert.ok(viewerEl.innerHTML.includes('redis&gt;'));
+      assert.ok(viewerEl.innerHTML.includes('db-redis-info-sec'));
+      assert.ok(viewerEl.innerHTML.includes('7.2.4'));
+
+      // Render Redis MONITOR tab
+      const monTab = {
+        key: 'db-query:r:mon',
+        dbQuery: {
+          connId: conn.id,
+          driver: 'redis',
+          mode: 'monitor',
+          monitor: {
+            sessionId: null,
+            status: 'running',
+            cursor: 1,
+            events: monPoll.events,
+            error: null,
+            dbFilter: 'all',
+            textFilter: '',
+            paused: false,
+          },
+        },
+      };
+      ctrl.renderDbQueryTabBody(monTab, viewerEl);
+      assert.ok(viewerEl.innerHTML.includes('Streaming'));
+      assert.ok(viewerEl.innerHTML.includes('db5'));
+      assert.ok(viewerEl.innerHTML.includes('mfa:otp:mfa_token'));
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.CSS = prevCss;
+    }
+
+  } finally {
+    await mgr?.closeAll().catch(() => {});
+    server.closeAllConnections?.();
     server.close();
     rmSync(tmp, { recursive: true, force: true });
   }
