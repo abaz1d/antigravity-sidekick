@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to v<package.json version>)'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -35,10 +40,18 @@ jobs:
           node-version: '22'
           cache: npm
 
-      - name: Install production modules and build UI
+      - name: Install dependencies, build UI, and run tests
         run: |
-          npm ci --omit=dev
+          npm ci
           npm run build
+          npm test
+          npm prune --omit=dev
+
+      - name: Build macOS Menu Bar VPN helper
+        if: matrix.os == 'macos-latest'
+        run: |
+          /usr/bin/swiftc -O src/macos/sidekick-vpn-menubar.swift -o bin/sidekick-vpn-menubar
+          chmod +x bin/sidekick-vpn-menubar
 
       - name: Bundle portable Node.js 22 binary (Unix)
         if: matrix.os != 'windows-latest'
@@ -57,6 +70,7 @@ jobs:
       - name: Package Unix archive
         if: matrix.ext == 'tar.gz'
         run: |
+          touch dist/app.html
           mkdir -p release-artifacts
           tar -czf "release-artifacts/sidekick-${{ matrix.target }}.tar.gz" \
             --exclude='.git' \
@@ -78,6 +92,7 @@ jobs:
           Get-ChildItem -Force | Where-Object { $_.Name -notin @('.git','.github','test','docs','benchmark','coverage','release-artifacts') } | ForEach-Object {
             Copy-Item $_.FullName -Destination (Join-Path $staging $_.Name) -Recurse -Force
           }
+          (Get-Item (Join-Path $staging "dist\app.html")).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(5)
           Compress-Archive -Path (Join-Path $staging "*") -DestinationPath "release-artifacts/sidekick-${{ matrix.target }}.zip" -Force
 
       - uses: actions/upload-artifact@v4
@@ -86,16 +101,51 @@ jobs:
           path: release-artifacts/sidekick-${{ matrix.target }}.${{ matrix.ext }}
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
     needs: package
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: Attach release assets
-        uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG:-v${PKG_VERSION}}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+
+          NOTES=$(printf '%s\n' \
+            "### Quick Install (Prebuilt, Zero-Build)" \
+            "" \
+            "**macOS / Linux:**" \
+            "\`\`\`bash" \
+            "curl -fsSL https://raw.githubusercontent.com/abaz1d/antigravity-sidekick/main/install.sh | bash" \
+            "\`\`\`" \
+            "" \
+            "**Windows (PowerShell):**" \
+            "\`\`\`powershell" \
+            "irm https://raw.githubusercontent.com/abaz1d/antigravity-sidekick/main/install.ps1 | iex" \
+            "\`\`\`" \
+            "" \
+            "### Manual Archive Install" \
+            "1. Download the archive for your platform under **Assets** (\`sidekick-darwin-arm64.tar.gz\`, \`sidekick-linux-x64.tar.gz\`, or \`sidekick-win32-x64.zip\`)." \
+            "2. Extract it to a permanent folder and run \`bash install.sh\` (macOS/Linux) or \`powershell -ExecutionPolicy Bypass -File install.ps1\` (Windows)." \
+            "3. Open Antigravity Desktop and run \`/sk\` in chat.")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --target "${{ github.sha }}" \
+              --title "Sidekick ${TAG}" \
+              --notes "$NOTES"
+          fi
