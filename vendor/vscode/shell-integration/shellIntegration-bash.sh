@@ -487,12 +487,20 @@ __vsc_prompt_cmd() {
 	__vsc_precmd
 }
 
-# PROMPT_COMMAND arrays and strings seem to be handled the same (handling only the first entry of
-# the array?)
-__vsc_original_prompt_command=${PROMPT_COMMAND:-}
+# Preserve all entries when PROMPT_COMMAND is a bash array (e.g. systemd osc-context on Ubuntu 24.04)
+__vsc_original_prompt_command=()
+if [[ -n "${PROMPT_COMMAND[*]:-}" ]]; then
+	for __vsc_cmd in "${PROMPT_COMMAND[@]}"; do
+		if [[ -n "$__vsc_cmd" && "$__vsc_cmd" != "__vsc_prompt_cmd" && "$__vsc_cmd" != "__vsc_prompt_cmd_original" ]]; then
+			__vsc_original_prompt_command+=("$__vsc_cmd")
+		fi
+	done
+	builtin unset __vsc_cmd
+fi
 
 if [[ -z "${bash_preexec_imported:-}" ]]; then
-	if [[ -n "${__vsc_original_prompt_command:-}" && "${__vsc_original_prompt_command:-}" != "__vsc_prompt_cmd" ]]; then
+	builtin unset PROMPT_COMMAND
+	if [[ ${#__vsc_original_prompt_command[@]} -gt 0 ]]; then
 		PROMPT_COMMAND=__vsc_prompt_cmd_original
 	else
 		PROMPT_COMMAND=__vsc_prompt_cmd
