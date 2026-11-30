@@ -55,7 +55,10 @@ test('parseDotEnv, parseConnectionUri, and discoverWorkspaceConnections parse .e
   assert.equal(strictPgUri.ssl, true);
   assert.equal(strictPgUri.sslRejectUnauthorized, true);
 
-  assert.throws(() => parseConnectionUri('mongodb://root@localhost/test'), /Unsupported URI scheme/);
+  const mongoUri = parseConnectionUri('mongodb://root@localhost/test');
+  assert.equal(mongoUri.driver, 'mongodb');
+  assert.equal(mongoUri.database, 'test');
+  assert.throws(() => parseConnectionUri('cassandra://root@localhost/test'), /Unsupported URI scheme/);
   assert.equal(quoteIdent('weird"col'), '"weird""col"');
 
   const ws = mkdtempSync(join(tmpdir(), 'sidekick-db-env-'));

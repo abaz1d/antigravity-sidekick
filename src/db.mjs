@@ -17,6 +17,22 @@ import {
   parseMonitorLine,
   tokenizeRedisCommand,
 } from './redis_client.mjs';
+import {
+  buildMongoUri,
+  collStats,
+  executeMongoPlan,
+  inferSchema,
+  isMongoUri,
+  isReadOnlyMongoPlan,
+  loadMongoModule,
+  parseImportDocuments,
+  parseMongoCommand,
+  parseMongoUri,
+  parseShellValue,
+  pipelineWrites,
+  serializeDocs,
+  topLevelColumns,
+} from './mongo.mjs';
 
 export { parseDotEnv, isReadOnlyRedisCommand, tokenizeRedisCommand };
 
@@ -31,6 +47,10 @@ const PG_CONNECT_TIMEOUT_MS = 8000;
 const PG_STATEMENT_TIMEOUT_MS = 15000;
 
 const SQLITE_EXTS = new Set(['.sqlite', '.sqlite3', '.db']);
+const ENV_TAGS = new Set(['', 'local', 'dev', 'staging', 'production']);
+const MAX_SCRIPT_STATEMENTS = 50;
+const HISTORY_PER_CONN = 100;
+const MAX_SAVED_QUERIES = 200;
 const SKIP_SCAN_DIRS = new Set([
   'node_modules',
   '.git',
@@ -618,7 +638,9 @@ export function parseConnectionUri(uri, baseDir = null) {
     };
   }
 
-  throw new Error('Unsupported URI scheme. Supported: postgresql://, postgres://, mysql://, mariadb://, redis://, rediss://, sqlite:, file:');
+  if (isMongoUri(raw)) return parseMongoUri(raw);
+
+  throw new Error('Unsupported URI scheme. Supported: postgresql://, postgres://, mysql://, mariadb://, mongodb://, mongodb+srv://, redis://, rediss://, sqlite:, file:');
 }
 
 function normalizeDriverName(raw) {
@@ -628,6 +650,7 @@ function normalizeDriverName(raw) {
   if (['sqlite', 'sqlite3', 'better-sqlite3'].includes(v)) return 'sqlite';
   if (['mysql', 'mysql2', 'mariadb'].includes(v)) return 'mysql';
   if (['redis', 'rediss'].includes(v)) return 'redis';
+  if (['mongodb', 'mongo', 'mongodb+srv'].includes(v)) return 'mongodb';
   return 'unsupported';
 }
 
@@ -659,6 +682,7 @@ function extractConnectionsFromEnvMap(envMap, envFilePath, workspaceRoot) {
       ssl: Boolean(spec.ssl),
       sslRejectUnauthorized: Boolean(spec.sslRejectUnauthorized),
       filePath: spec.filePath || '',
+      ...(spec.driver === 'mongodb' ? { srv: Boolean(spec.srv), options: spec.options || '' } : {}),
       hasPassword: Boolean(spec.password),
     });
   };
@@ -673,6 +697,16 @@ function extractConnectionsFromEnvMap(envMap, envFilePath, workspaceRoot) {
     'MARIADB_URL',
     'REDIS_URL',
     'SQLITE_URL',
+    'MONGO_URL',
+    'MONGODB_URL',
+    'MONGO_URI',
+    'MONGODB_URI',
+    'MONGO_DSN',
+    'MONGODB_DSN',
+    'MONGO_CONNECTION_STRING',
+    'MONGODB_CONNECTION_STRING',
+    'DB_URI',
+    'DB_DSN',
   ];
   const seenSignatures = new Set();
   for (const key of urlKeys) {
@@ -706,6 +740,8 @@ function extractConnectionsFromEnvMap(envMap, envFilePath, workspaceRoot) {
     driver = 'sqlite';
   } else if (!driver && (dbHost || dbName) && dbPort === 3306) {
     driver = 'mysql';
+  } else if (!driver && (dbHost || dbName) && dbPort === 27017) {
+    driver = 'mongodb';
   } else if (!driver && (dbHost || dbName) && (dbPort === 5432 || !dbPort)) {
     driver = 'postgres';
   }
@@ -789,6 +825,36 @@ function extractConnectionsFromEnvMap(envMap, envFilePath, workspaceRoot) {
         username: myUser,
         password: myPass,
         ssl: false,
+      });
+    }
+  }
+
+  // 4b. MongoDB: DB_CONNECTION=mongodb (Laravel) or MONGO_* / MONGODB_* discrete keys
+  const moHost = envMap.MONGO_HOST || envMap.MONGODB_HOST || (driver === 'mongodb' ? dbHost : '') || '';
+  if (moHost || (driver === 'mongodb' && dbName)) {
+    const host = moHost || 'localhost';
+    const port = Number(envMap.MONGO_PORT || envMap.MONGODB_PORT || (driver === 'mongodb' ? dbPort : 0)) || 27017;
+    const database =
+      envMap.MONGO_DB || envMap.MONGO_DATABASE || envMap.MONGODB_DB || envMap.MONGODB_DATABASE || envMap.MONGO_INITDB_DATABASE || (driver === 'mongodb' ? dbName : '') || '';
+    const username =
+      envMap.MONGO_USER || envMap.MONGO_USERNAME || envMap.MONGODB_USER || envMap.MONGODB_USERNAME || envMap.MONGO_INITDB_ROOT_USERNAME || (driver === 'mongodb' ? dbUser : '') || '';
+    const password =
+      envMap.MONGO_PASSWORD || envMap.MONGO_PASS || envMap.MONGODB_PASSWORD || envMap.MONGO_INITDB_ROOT_PASSWORD || (driver === 'mongodb' ? dbPass : '') || '';
+    const authSource = envMap.MONGO_AUTH_SOURCE || envMap.MONGODB_AUTH_SOURCE || envMap.DB_AUTHENTICATION_DATABASE || '';
+    const sig = `mongodb:${host}:${port}/${database}@${username}`;
+    if (!seenSignatures.has(sig) && ![...seenSignatures].some((x) => x.startsWith(`mongodb:${host}:`))) {
+      seenSignatures.add(sig);
+      pushConn('MONGO_ENV', {
+        driver: 'mongodb',
+        host,
+        port,
+        database,
+        username,
+        password,
+        ssl: ['1', 'true', 'yes'].includes(String(envMap.MONGO_TLS || envMap.MONGODB_TLS || '').toLowerCase()),
+        sslRejectUnauthorized: true,
+        srv: false,
+        options: authSource ? `authSource=${encodeURIComponent(authSource)}` : username && !database ? '' : username ? 'authSource=admin' : '',
       });
     }
   }
@@ -941,7 +1007,10 @@ export function sanitizeConnection(conn) {
     ssl: Boolean(conn.ssl),
     sslRejectUnauthorized: Boolean(conn.sslRejectUnauthorized),
     filePath: conn.filePath || '',
+    ...(conn.driver === 'mongodb' ? { srv: Boolean(conn.srv), options: conn.options || '' } : {}),
     hasPassword: Boolean(conn.hasPassword),
+    readOnly: Boolean(conn.readOnly),
+    envTag: conn.envTag || '',
   };
 }
 
@@ -956,7 +1025,7 @@ export function parseImportPayload(format, rawText) {
     for (const line of lines) {
       const parsed = parseConnectionUri(line);
       items.push({
-        label: parsed.driver === 'sqlite' ? basename(parsed.filePath) : `${parsed.database}@${parsed.host}`,
+        label: parsed.driver === 'sqlite' ? basename(parsed.filePath) : `${parsed.database || parsed.driver}@${parsed.host}`,
         ...parsed,
       });
     }
@@ -1075,7 +1144,43 @@ export class DbConnectionStore {
   }
 
   listSaved() {
-    return this._loadRaw().map((c) => sanitizeConnection({ ...c, source: 'saved' }));
+    return this._loadRaw().map((c) => sanitizeConnection({ ...c, source: 'saved', ...this.getPrefs(c.id) }));
+  }
+
+  // Per-connection safety preferences (read-only lock, environment tag). Kept apart from db_connections.json so
+  // auto-detected .env connections can carry them too.
+  _prefsPath() {
+    return join(this.dataDir, 'db_conn_prefs.json');
+  }
+
+  _loadPrefs() {
+    try {
+      const p = this._prefsPath();
+      if (!existsSync(p)) return {};
+      const parsed = JSON.parse(readFileSync(p, 'utf-8'));
+      return parsed && typeof parsed.prefs === 'object' && parsed.prefs ? parsed.prefs : {};
+    } catch {
+      return {};
+    }
+  }
+
+  getPrefs(id) {
+    const p = this._loadPrefs()[id];
+    return { readOnly: Boolean(p?.readOnly), envTag: ENV_TAGS.has(p?.envTag) ? p.envTag : '' };
+  }
+
+  setPrefs(id, { readOnly, envTag } = {}) {
+    if (!id || !SAFE_ID_RE.test(String(id))) throw new Error('Invalid connection id.');
+    const all = this._loadPrefs();
+    const cur = all[id] || {};
+    const next = {
+      readOnly: readOnly === undefined ? Boolean(cur.readOnly) : Boolean(readOnly),
+      envTag: envTag === undefined ? cur.envTag || '' : ENV_TAGS.has(envTag) ? envTag : '',
+    };
+    if (!next.readOnly && !next.envTag) delete all[id];
+    else all[id] = next;
+    writeJsonAtomic(this._prefsPath(), { version: 1, prefs: all }, { mode: 0o600, dirMode: 0o700 });
+    return this.getPrefs(id);
   }
 
   findSavedById(id) {
@@ -1094,6 +1199,8 @@ export class DbConnectionStore {
       ssl: Boolean(input.ssl),
       sslRejectUnauthorized: Boolean(input.sslRejectUnauthorized),
       filePath: input.filePath || '',
+      srv: Boolean(input.srv),
+      options: String(input.options || '').replace(/^\?/, ''),
     };
 
     if (input.uri && String(input.uri).trim()) {
@@ -1104,11 +1211,21 @@ export class DbConnectionStore {
       };
     }
 
-    if (!['postgres', 'sqlite', 'mysql', 'redis'].includes(spec.driver)) {
-      throw new Error('Driver must be "postgres", "mysql", "redis", or "sqlite".');
+    if (!['postgres', 'sqlite', 'mysql', 'redis', 'mongodb'].includes(spec.driver)) {
+      throw new Error('Driver must be "postgres", "mysql", "mongodb", "redis", or "sqlite".');
     }
 
-    if (spec.driver === 'postgres' || spec.driver === 'mysql' || spec.driver === 'redis') {
+    if (spec.driver === 'mongodb') {
+      spec.host = String(spec.host || '').trim() || 'localhost';
+      const multiHost = spec.srv || spec.host.includes(',') || /:\d+$/.test(spec.host);
+      spec.port = multiHost ? 0 : Number(spec.port) || 27017;
+      if (spec.port && (spec.port < 1 || spec.port > 65535)) throw new Error('Port must be between 1 and 65535.');
+      spec.database = String(spec.database || '').trim();
+      spec.username = String(spec.username || '').trim();
+      spec.filePath = '';
+      // Validate the assembled URI early so a typo fails on Save instead of on first connect
+      parseMongoUri(buildMongoUri({ ...spec, password: '' }));
+    } else if (spec.driver === 'postgres' || spec.driver === 'mysql' || spec.driver === 'redis') {
       const defaultPort = spec.driver === 'mysql' ? 3306 : spec.driver === 'redis' ? 6379 : 5432;
       spec.host = String(spec.host || '').trim() || (spec.driver === 'redis' ? '127.0.0.1' : 'localhost');
       spec.port = Number(spec.port) || defaultPort;
@@ -1135,7 +1252,9 @@ export class DbConnectionStore {
         ? basename(spec.filePath)
         : spec.driver === 'redis'
           ? `redis@${spec.host}:${spec.port}/${spec.database}`
-          : `${spec.database || spec.driver}@${spec.host}`);
+          : spec.driver === 'mongodb'
+            ? `${spec.database || 'mongo'}@${spec.host.split(',')[0]}`
+            : `${spec.database || spec.driver}@${spec.host}`);
 
     const list = this._loadRaw();
     const id = input.id && SAFE_ID_RE.test(input.id) ? input.id : `db-${randomBytes(6).toString('hex')}`;
@@ -1166,13 +1285,18 @@ export class DbConnectionStore {
       ssl: spec.ssl,
       sslRejectUnauthorized: Boolean(spec.sslRejectUnauthorized),
       filePath: spec.filePath,
+      ...(spec.driver === 'mongodb' ? { srv: Boolean(spec.srv), options: spec.options || '' } : {}),
       hasPassword,
     };
+
+    if (input.readOnly !== undefined || input.envTag !== undefined) {
+      this.setPrefs(id, { readOnly: input.readOnly, envTag: input.envTag });
+    }
 
     if (existingIdx >= 0) list[existingIdx] = record;
     else list.push(record);
     this._saveRaw(list);
-    return sanitizeConnection(record);
+    return sanitizeConnection({ ...record, ...this.getPrefs(id) });
   }
 
   deleteConnection(id) {
@@ -1181,6 +1305,11 @@ export class DbConnectionStore {
     if (next.length === list.length) throw new Error('Saved database connection not found.');
     this._saveRaw(next);
     deleteDbPassword(id);
+    try {
+      this.setPrefs(id, { readOnly: false, envTag: '' });
+    } catch {
+      // ignore
+    }
     return { deleted: id };
   }
 
@@ -1191,6 +1320,99 @@ export class DbConnectionStore {
       saved.push(this.saveConnection(item));
     }
     return { imported: saved.length, connections: saved };
+  }
+}
+
+// ---- Query history + saved queries (per connection, kept in dataDir) ----
+export class DbHistoryStore {
+  constructor(dataDir) {
+    this.filePath = join(dataDir, 'db_history.json');
+    this._cache = null;
+  }
+
+  _load() {
+    if (this._cache) return this._cache;
+    let data = { version: 1, history: {}, saved: [] };
+    try {
+      if (existsSync(this.filePath)) {
+        const parsed = JSON.parse(readFileSync(this.filePath, 'utf-8'));
+        if (parsed && typeof parsed === 'object') {
+          data = {
+            version: 1,
+            history: parsed.history && typeof parsed.history === 'object' ? parsed.history : {},
+            saved: Array.isArray(parsed.saved) ? parsed.saved : [],
+          };
+        }
+      }
+    } catch {
+      // corrupt file: start fresh
+    }
+    this._cache = data;
+    return data;
+  }
+
+  _save() {
+    writeJsonAtomic(this.filePath, this._cache, { mode: 0o600, dirMode: 0o700 });
+  }
+
+  list(connId) {
+    const data = this._load();
+    return {
+      history: (data.history[connId] || []).slice(),
+      saved: data.saved.filter((q) => !q.connId || q.connId === connId),
+    };
+  }
+
+  add(connId, { sql, ok = true, durationMs = null, rows = null, error = null, db = null } = {}) {
+    const text = String(sql || '').trim();
+    if (!connId || !text || text.length > 50_000) return;
+    const data = this._load();
+    const list = (data.history[connId] || []).filter((h) => h.sql !== text);
+    list.unshift({
+      sql: text,
+      at: Date.now(),
+      ok: Boolean(ok),
+      ...(durationMs != null ? { ms: durationMs } : {}),
+      ...(rows != null ? { rows } : {}),
+      ...(error ? { error: String(error).slice(0, 200) } : {}),
+      ...(db ? { db } : {}),
+    });
+    data.history[connId] = list.slice(0, HISTORY_PER_CONN);
+    try {
+      this._save();
+    } catch {
+      // history is best-effort
+    }
+  }
+
+  clear(connId) {
+    const data = this._load();
+    delete data.history[connId];
+    this._save();
+    return this.list(connId);
+  }
+
+  saveQuery({ id, name, sql, connId = null, driver = '' }) {
+    const text = String(sql || '').trim();
+    if (!text) throw new Error('Query is empty.');
+    const data = this._load();
+    const label = String(name || '').trim().slice(0, 80) || text.split('\n')[0].slice(0, 60);
+    const existing = id ? data.saved.find((q) => q.id === id) : null;
+    if (existing) {
+      Object.assign(existing, { name: label, sql: text, at: Date.now() });
+    } else {
+      if (data.saved.length >= MAX_SAVED_QUERIES) throw new Error(`At most ${MAX_SAVED_QUERIES} saved queries.`);
+      data.saved.push({ id: `q-${randomBytes(5).toString('hex')}`, name: label, sql: text, connId: connId || null, driver, at: Date.now() });
+    }
+    this._save();
+    return this.list(connId);
+  }
+
+  deleteQuery(id, connId) {
+    const data = this._load();
+    data.saved = data.saved.filter((q) => q.id !== id);
+    this._save();
+    return this.list(connId);
   }
 }
 
@@ -1327,6 +1549,67 @@ export async function loadSqliteModule() {
 }
 
 // ---- Lazy DB driver manager (pg + mysql2 + redis + node:sqlite / sqlite3 CLI fallback) ----
+function pgLiteral(text) {
+  return `'${String(text).replace(/'/g, "''")}'`;
+}
+
+export function friendlyMongoError(err) {
+  const msg = String(err?.message || err || 'MongoDB error');
+  if (/ECONNREFUSED|Server selection timed out|connect ETIMEDOUT/i.test(msg)) {
+    return `Cannot reach MongoDB (${msg.split('\n')[0]}). Check host/port, VPN, and that mongod is running.`;
+  }
+  if (/Authentication failed|auth failed|bad auth/i.test(msg)) {
+    return 'MongoDB authentication failed. Check username/password and authSource (often authSource=admin).';
+  }
+  if (/E11000/.test(msg)) return `Duplicate key: ${msg.replace(/^.*E11000/, 'E11000')}`;
+  return msg;
+}
+
+/** Split a mongosh script into commands: on top-level ";" or new lines that start a new command. */
+export function splitMongoScript(text) {
+  const out = [];
+  let cur = '';
+  let depth = 0;
+  let quote = null;
+  const src = String(text || '');
+  const flush = () => {
+    const t = cur.trim();
+    if (t && !/^\/\//.test(t)) out.push(t);
+    cur = '';
+  };
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\') {
+        cur += src[++i] ?? '';
+      } else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/' && depth === 0 && !cur.trim()) {
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') quote = ch;
+    else if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
+    if (depth === 0 && ch === ';') {
+      flush();
+      continue;
+    }
+    if (depth === 0 && ch === '\n') {
+      const rest = src.slice(i + 1).replace(/^\s+/, '');
+      if (cur.trim() && !rest.startsWith('.')) {
+        flush();
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  flush();
+  return out;
+}
+
 export class DbManager {
   constructor(store) {
     this.store = store;
@@ -1335,6 +1618,7 @@ export class DbManager {
     this._connecting = new Map(); // id -> in-flight connect promise
     this._redisMonitors = new Map(); // sessionId -> monitor session
     this._monitorSeq = 1;
+    this._redisDbOverride = new Map(); // connId -> db index chosen in the UI (Redis SELECT)
     this._pgMod = null;
     this._mysqlMod = null;
     this._sqliteMod = null;
@@ -1368,15 +1652,17 @@ export class DbManager {
       this.envCache.set(c.id, c);
     }
     const saved = this.store.listSaved();
-    const all = [
-      ...discovered.map((c) => ({
-        ...sanitizeConnection(c),
-        connected: this.activeClients.has(c.id),
-      })),
-      ...saved.map((c) => ({
+    const withRuntime = (c) => {
+      const override = c.driver === 'redis' ? this._redisDbOverride.get(c.id) : undefined;
+      return {
         ...c,
+        ...(override !== undefined ? { database: override, configuredDatabase: c.database } : {}),
         connected: this.activeClients.has(c.id),
-      })),
+      };
+    };
+    const all = [
+      ...discovered.map((c) => withRuntime(sanitizeConnection({ ...c, ...this.store.getPrefs(c.id) }))),
+      ...saved.map(withRuntime),
     ];
     return {
       connections: all,
@@ -1387,6 +1673,19 @@ export class DbManager {
   }
 
   _resolveConnection(connId, workspaces = []) {
+    const base = this._resolveConnectionBase(connId, workspaces);
+    const prefs = this.store.getPrefs?.(base.id) || {};
+    const override = base.driver === 'redis' ? this._redisDbOverride.get(base.id) : undefined;
+    return { ...base, ...prefs, ...(override !== undefined ? { database: override } : {}) };
+  }
+
+  _assertWritable(conn, what = 'change data') {
+    if (conn.readOnly) {
+      throw new Error(`"${conn.label || conn.id}" is locked as read-only, so Sidekick will not ${what}. Unlock it from the connection's context menu.`);
+    }
+  }
+
+  _resolveConnectionBase(connId, workspaces = []) {
     if (!connId) throw new Error('Connection ID is required.');
     // Saved connection: fetch password lazily from Keychain
     const saved = this.store.findSavedById(connId);
@@ -1589,6 +1888,39 @@ export class DbManager {
     });
   }
 
+  async _getMongoClient(conn) {
+    const mongo = await loadMongoModule();
+    const client = await this._connectDedup(conn.id, 'mongodb', (e) => !e.broken, async () => {
+      const opts = {
+        serverSelectionTimeoutMS: PG_CONNECT_TIMEOUT_MS,
+        connectTimeoutMS: PG_CONNECT_TIMEOUT_MS,
+        appName: 'sidekick',
+        maxPoolSize: 4,
+        ignoreUndefined: true,
+      };
+      if (conn.ssl && conn.sslRejectUnauthorized === false) opts.tlsAllowInvalidCertificates = true;
+      const c = new mongo.MongoClient(buildMongoUri(conn), opts);
+      try {
+        await c.connect();
+      } catch (err) {
+        await c.close().catch(() => {});
+        throw new Error(friendlyMongoError(err));
+      }
+      const entry = { driver: 'mongodb', client: c, timer: null, broken: false, connectedAt: Date.now() };
+      c.on?.('topologyClosed', () => {
+        entry.broken = true;
+        if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
+      });
+      return entry;
+    });
+    return { client, mongo };
+  }
+
+  _mongoDbName(conn, schema) {
+    const s = String(schema || '').trim();
+    return s && s !== 'public' ? s : conn.database || 'test';
+  }
+
   async disconnect(connId) {
     for (const [sid, mon] of this._redisMonitors) {
       if (mon.connId === connId) this.stopRedisMonitor(sid);
@@ -1599,6 +1931,7 @@ export class DbManager {
     if (entry.timer) clearTimeout(entry.timer);
     try {
       if (entry.driver === 'postgres' || entry.driver === 'mysql') await entry.client.end();
+      else if (entry.driver === 'mongodb') await entry.client.close();
       else if (entry.driver === 'sqlite' || entry.driver === 'redis') entry.client.close();
     } catch {
       // Ignore close errors
@@ -1756,6 +2089,17 @@ export class DbManager {
         durationMs: Date.now() - t0,
       };
     }
+    if (conn.driver === 'mongodb') {
+      const { client } = await this._getMongoClient(conn);
+      const info = await client.db(conn.database || 'admin').admin().command({ buildInfo: 1 });
+      return {
+        ok: true,
+        driver: 'mongodb',
+        database: conn.database || '',
+        serverVersion: `MongoDB ${info?.version || ''}`.trim(),
+        durationMs: Date.now() - t0,
+      };
+    }
     const db = await this._getSqliteDb(conn);
     const row = await db.prepare('SELECT sqlite_version() AS ver').get();
     return {
@@ -1767,9 +2111,10 @@ export class DbManager {
     };
   }
 
-  async listTables(connId, workspaces = [], { pattern = '*', maxKeys = 2000 } = {}) {
+  async listTables(connId, workspaces = [], { pattern = '*', maxKeys = 2000, database = '' } = {}) {
     const conn = this._resolveConnection(connId, workspaces);
     const t0 = Date.now();
+    if (conn.driver === 'mongodb') return this._listMongoCollections(conn, { database, t0 });
     if (conn.driver === 'postgres') {
       const client = await this._getPgClient(conn);
       const res = await client.query(`
@@ -1916,6 +2261,7 @@ export class DbManager {
 
   async _getTableSchemaForConn(conn, { schema = 'public', table }) {
     const t0 = Date.now();
+    if (conn.driver === 'mongodb') return this._mongoSchema(conn, { schema, table });
 
     if (conn.driver === 'postgres') {
       const client = await this._getPgClient(conn);
@@ -2068,11 +2414,15 @@ export class DbManager {
       orderBy = '',
       orderDir = 'ASC',
       filters = [],
+      query = '',
+      projection = '',
+      sort = '',
     },
     workspaces = [],
   ) {
     if (!table) throw new Error('Table name is required.');
     const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver === 'mongodb') return this._previewMongo(conn, { schema, table, limit, offset, query, projection, sort });
     const safeLimit = clampLimit(limit, DEFAULT_PREVIEW_LIMIT);
     const safeOffset = clampOffset(offset);
     const safeDir = String(orderDir || 'ASC').toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
@@ -2419,6 +2769,7 @@ export class DbManager {
     if (!table) throw new Error('Table name is required.');
     if (!column) throw new Error('Column name is required.');
     const conn = this._resolveConnection(connId, workspaces);
+    this._assertWritable(conn, 'edit data');
 
     if (conn.driver === 'redis') {
       const schemaRes = await this._getTableSchemaForConn(conn, { schema, table });
@@ -2476,6 +2827,7 @@ export class DbManager {
 
   async updateRow(connId, { schema = 'public', table, values = {}, pkFilter = {} }, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
+    this._assertWritable(conn, 'edit data');
     if (conn.driver === 'redis') throw new Error('Use updateCell for Redis keys.');
     const ctx = { ...(await this._getEditContext(conn, { schema, table })), table };
     const entries = this._normalizeValues(ctx, conn.driver, values);
@@ -2508,6 +2860,7 @@ export class DbManager {
 
   async insertRow(connId, { schema = 'public', table, values = {} }, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
+    this._assertWritable(conn, 'insert rows');
 
     if (conn.driver === 'redis') {
       const schemaRes = await this._getTableSchemaForConn(conn, { schema, table });
@@ -2574,6 +2927,7 @@ export class DbManager {
 
   async deleteRows(connId, { schema = 'public', table, pkFilters = [] }, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
+    this._assertWritable(conn, 'delete rows');
     const list = Array.isArray(pkFilters) ? pkFilters : [];
     if (!list.length) throw new Error('No rows selected to delete.');
     if (list.length > MAX_MUTATION_ROWS) {
@@ -2636,6 +2990,7 @@ export class DbManager {
   async redisAction(connId, { op, table, newKey, ttl, keyType = 'string', value, field, member, score }, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
     if (conn.driver !== 'redis') throw new Error('redis_action is only valid for Redis connections.');
+    this._assertWritable(conn, 'change keys');
     const client = await this._getRedisClient(conn);
     const key = String(table || '');
     if (!key) throw new Error('Key name is required.');
@@ -2701,10 +3056,24 @@ export class DbManager {
     throw new Error(`Unsupported Redis operation "${op}".`);
   }
 
-  async runQuery(connId, { sql, limit = DEFAULT_PREVIEW_LIMIT, readOnly = false }, workspaces = []) {
+  async runQuery(connId, { sql, limit = DEFAULT_PREVIEW_LIMIT, readOnly = false, mongoDb = '' }, workspaces = []) {
     const trimmed = String(sql || '').trim();
     if (!trimmed) throw new Error('Query is empty.');
     const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver === 'mongodb') {
+      try {
+        return await this._runMongoQuery(conn, { sql: trimmed, limit, readOnly, mongoDb });
+      } catch (err) {
+        throw new Error(friendlyMongoError(err));
+      }
+    }
+    if (conn.readOnly && !readOnly) {
+      const lockedOk = conn.driver === 'redis' ? isReadOnlyRedisCommand(tokenizeRedisCommand(trimmed)[0] || '') : isReadOnlySql(trimmed);
+      if (!lockedOk) {
+        throw new Error(`"${conn.label || conn.id}" is locked as read-only: only SELECT / SHOW / EXPLAIN (or read-only Redis commands) can run.`);
+      }
+      readOnly = true;
+    }
     const safeLimit = clampLimit(limit, DEFAULT_PREVIEW_LIMIT);
     const t0 = Date.now();
 
@@ -2895,6 +3264,859 @@ export class DbManager {
         }
       }
     }
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // MongoDB
+  // ---------------------------------------------------------------------------------------------------------------
+
+  async _listMongoCollections(conn, { database = '', t0 = Date.now() } = {}) {
+    const { client } = await this._getMongoClient(conn);
+    const listColls = async (dbName) => {
+      const colls = await client.db(dbName).listCollections({}, { nameOnly: true, authorizedCollections: true }).toArray();
+      const rows = colls
+        .filter((c) => !String(c.name).startsWith('system.') || dbName === 'admin')
+        .map((c) => ({ schema: dbName, name: String(c.name), type: c.type === 'view' ? 'view' : c.type === 'timeseries' ? 'timeseries' : 'collection', approxRows: null }));
+      // Estimated counts read collection metadata only, so this stays fast on big collections
+      await Promise.all(
+        rows.slice(0, 300).map(async (r) => {
+          if (r.type === 'view') return;
+          try {
+            r.approxRows = await client.db(dbName).collection(r.name).estimatedDocumentCount({ maxTimeMS: 3000 });
+          } catch {
+            // counts are optional
+          }
+        }),
+      );
+      return rows.sort((a, b) => a.name.localeCompare(b.name));
+    };
+
+    if (database) {
+      const tables = await listColls(database);
+      return { connId: conn.id, driver: 'mongodb', database, tables, durationMs: Date.now() - t0 };
+    }
+
+    let databases = [];
+    try {
+      const r = await client.db('admin').admin().listDatabases({ nameOnly: false, authorizedDatabases: true });
+      databases = (r.databases || []).map((d) => ({ name: String(d.name), sizeOnDisk: Number(d.sizeOnDisk) || 0, empty: Boolean(d.empty) }));
+    } catch {
+      // listDatabases needs a privilege some users lack: fall back to the URI database
+    }
+    const systemDbs = new Set(['admin', 'local', 'config']);
+    if (conn.database && !databases.some((d) => d.name === conn.database)) {
+      databases.unshift({ name: conn.database, sizeOnDisk: null, empty: false });
+    }
+    databases = databases.filter((d) => !systemDbs.has(d.name) || d.name === conn.database);
+    if (!databases.length) databases = [{ name: conn.database || 'test', sizeOnDisk: null, empty: true }];
+    databases.sort((a, b) => (a.name === conn.database ? -1 : b.name === conn.database ? 1 : a.name.localeCompare(b.name)));
+
+    const eager = databases.length <= 12 ? databases : databases.filter((d) => d.name === conn.database).concat(databases.slice(0, 1));
+    const tables = [];
+    for (const d of databases) {
+      if (eager.includes(d)) {
+        try {
+          const rows = await listColls(d.name);
+          tables.push(...rows);
+          d.collections = rows.length;
+          d.loaded = true;
+        } catch (err) {
+          d.error = err.message;
+          d.loaded = true;
+        }
+      } else {
+        d.loaded = false;
+      }
+    }
+    return {
+      connId: conn.id,
+      driver: 'mongodb',
+      defaultDatabase: conn.database || '',
+      databases,
+      tables,
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  async _mongoSchema(conn, { schema, table, sampleSize = 200 }) {
+    const t0 = Date.now();
+    const { client, mongo } = await this._getMongoClient(conn);
+    const dbName = this._mongoDbName(conn, schema);
+    const coll = client.db(dbName).collection(table);
+    let sample = [];
+    try {
+      sample = await coll.aggregate([{ $sample: { size: sampleSize } }], { maxTimeMS: 8000 }).toArray();
+    } catch {
+      sample = await coll.find({}, { maxTimeMS: 8000 }).limit(sampleSize).toArray();
+    }
+    const fields = inferSchema(sample);
+    let indexes = [];
+    try {
+      indexes = (await coll.indexes()).map((ix) => JSON.parse(mongo.BSON.EJSON.stringify(ix, { relaxed: true })));
+    } catch {
+      // views have no indexes
+    }
+    const stats = await collStats(coll);
+    const columns = fields
+      .filter((f) => !f.path.includes('.'))
+      .map((f) => ({ name: f.path, type: f.types.join(' | '), nullable: f.presence < 100 || f.types.includes('null'), defaultVal: null, isPk: f.path === '_id', presence: f.presence }));
+    return {
+      connId: conn.id,
+      driver: 'mongodb',
+      schema: dbName,
+      table,
+      columns,
+      fields,
+      sampleSize: sample.length,
+      indexes,
+      stats: stats ? JSON.parse(mongo.BSON.EJSON.stringify(stats, { relaxed: true })) : null,
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  async _previewMongo(conn, { schema, table, limit, offset, query = '', projection = '', sort = '' }) {
+    const t0 = Date.now();
+    const { client, mongo } = await this._getMongoClient(conn);
+    const { EJSON } = mongo.BSON;
+    const dbName = this._mongoDbName(conn, schema);
+    const coll = client.db(dbName).collection(table);
+    const filter = EJSON.deserialize(parseShellValue(query, {}), { relaxed: true });
+    const proj = EJSON.deserialize(parseShellValue(projection, {}), { relaxed: true });
+    const sortSpec = EJSON.deserialize(parseShellValue(sort, {}), { relaxed: true });
+    for (const [name, v] of [['Filter', filter], ['Projection', proj], ['Sort', sortSpec]]) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`${name} must be a document, e.g. { field: 1 }.`);
+    }
+    const safeLimit = clampLimit(limit, DEFAULT_PREVIEW_LIMIT);
+    const safeOffset = clampOffset(offset);
+    let cursor = coll.find(filter, { maxTimeMS: PG_STATEMENT_TIMEOUT_MS });
+    if (Object.keys(proj).length) cursor = cursor.project(proj);
+    if (Object.keys(sortSpec).length) cursor = cursor.sort(sortSpec);
+    const rows = await cursor.skip(safeOffset).limit(safeLimit).toArray();
+    const { docs, truncatedReason } = serializeDocs(EJSON, rows);
+
+    let totalCount = null;
+    let countExact = true;
+    try {
+      if (Object.keys(filter).length) {
+        totalCount = await coll.countDocuments(filter, { maxTimeMS: 5000 });
+      } else {
+        totalCount = await coll.estimatedDocumentCount({ maxTimeMS: 3000 });
+        countExact = false;
+      }
+    } catch {
+      totalCount = null;
+    }
+    return {
+      connId: conn.id,
+      driver: 'mongodb',
+      schema: dbName,
+      table,
+      docs,
+      columns: topLevelColumns(docs),
+      rowCount: docs.length,
+      totalCount,
+      countExact,
+      limit: safeLimit,
+      offset: safeOffset,
+      query: String(query || ''),
+      projection: String(projection || ''),
+      sort: String(sort || ''),
+      truncatedReason,
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  /** Document / collection / index operations behind the MongoDB views. */
+  async mongoAction(connId, args = {}, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver !== 'mongodb') throw new Error('This action is only available for MongoDB connections.');
+    const { op } = args;
+    const READ_OPS = new Set(['aggregate', 'explain', 'export', 'distinct', 'list_indexes', 'stats']);
+    if (!READ_OPS.has(op)) this._assertWritable(conn, 'modify this database');
+    const t0 = Date.now();
+    const { client, mongo } = await this._getMongoClient(conn);
+    const { EJSON } = mongo.BSON;
+    const dbName = this._mongoDbName(conn, args.schema);
+    const db = client.db(dbName);
+    const collName = String(args.table || '').trim();
+    const needColl = () => {
+      if (!collName) throw new Error('Collection name is required.');
+      return db.collection(collName);
+    };
+    const value = (text, fallback) => EJSON.deserialize(parseShellValue(text, fallback), { relaxed: true });
+    const idOf = (raw) => EJSON.deserialize({ v: raw }, { relaxed: true }).v;
+    const base = { connId: conn.id, driver: 'mongodb', schema: dbName, table: collName, op };
+    const done = (extra) => ({ ...base, ...extra, durationMs: Date.now() - t0 });
+
+    switch (op) {
+      case 'insert': {
+        const parsed = value(args.doc);
+        const docs = Array.isArray(parsed) ? parsed : [parsed];
+        if (!docs.length || docs.some((d) => !d || typeof d !== 'object' || Array.isArray(d))) throw new Error('Insert expects a document or an array of documents.');
+        if (docs.length > 1000) throw new Error('Insert at most 1000 documents at a time (use Import for more).');
+        const r = docs.length === 1 ? await needColl().insertOne(docs[0]) : await needColl().insertMany(docs, { ordered: true });
+        const ids = r.insertedId !== undefined ? [r.insertedId] : Object.values(r.insertedIds || {});
+        return done({ affected: ids.length, insertedIds: JSON.parse(EJSON.stringify(ids, { relaxed: true })) });
+      }
+      case 'replace': {
+        if (args.docId === undefined) throw new Error('Document _id is required.');
+        const id = idOf(args.docId);
+        const doc = value(args.doc);
+        if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error('Expected one document.');
+        if ('_id' in doc && EJSON.stringify({ v: doc._id }) !== EJSON.stringify({ v: id })) {
+          throw new Error('Changing _id is not allowed. Duplicate the document with a new _id and delete the original instead.');
+        }
+        delete doc._id;
+        const r = await needColl().replaceOne({ _id: id }, doc);
+        if (!r.matchedCount) throw new Error('Document not found (it may have been deleted). Refresh and try again.');
+        return done({ affected: r.modifiedCount, matched: r.matchedCount });
+      }
+      case 'set_field':
+      case 'unset_field': {
+        if (args.docId === undefined) throw new Error('Document _id is required.');
+        const path = String(args.field || '').trim();
+        if (!path || path === '_id' || path.startsWith('$')) throw new Error('A valid field path is required (and _id cannot be changed).');
+        const update = op === 'unset_field' ? { $unset: { [path]: '' } } : { $set: { [path]: value(args.value) } };
+        const r = await needColl().updateOne({ _id: idOf(args.docId) }, update);
+        if (!r.matchedCount) throw new Error('Document not found (it may have been deleted). Refresh and try again.');
+        return done({ affected: r.modifiedCount });
+      }
+      case 'delete': {
+        const ids = Array.isArray(args.ids) ? args.ids.map(idOf) : [];
+        if (!ids.length) throw new Error('Select at least one document to delete.');
+        if (ids.length > MAX_MUTATION_ROWS) throw new Error(`Delete at most ${MAX_MUTATION_ROWS} documents at a time.`);
+        const r = await needColl().deleteMany({ _id: { $in: ids } });
+        return done({ affected: r.deletedCount });
+      }
+      case 'delete_by_filter': {
+        const filter = value(args.query, {});
+        if (!filter || typeof filter !== 'object' || !Object.keys(filter).length) throw new Error('Refusing to delete with an empty filter. Use Drop Collection to remove everything.');
+        const r = await needColl().deleteMany(filter);
+        return done({ affected: r.deletedCount });
+      }
+      case 'aggregate': {
+        const pipeline = value(args.pipeline, []);
+        if (!Array.isArray(pipeline)) throw new Error('Pipeline must be an array of stages, e.g. [ { $match: {} } ].');
+        if (pipelineWrites(pipeline)) this._assertWritable(conn, 'run $out/$merge');
+        const plan = { kind: 'db', db: dbName, collection: collName, method: 'aggregate', args: [JSON.parse(EJSON.stringify(pipeline))], cursor: [] };
+        const res = await executeMongoPlan({ mongo, client, defaultDb: dbName, plan, limit: args.limit || DEFAULT_PREVIEW_LIMIT, readOnly: false });
+        return done({ ...res, stageCount: pipeline.length });
+      }
+      case 'explain': {
+        const filter = value(args.query, {});
+        const sortSpec = value(args.sort, {});
+        let cursor = needColl().find(filter);
+        if (sortSpec && Object.keys(sortSpec).length) cursor = cursor.sort(sortSpec);
+        const ex = await cursor.explain('executionStats');
+        const plan = ex?.queryPlanner?.winningPlan;
+        const stages = [];
+        const walk = (p) => {
+          if (!p) return;
+          stages.push(p.stage + (p.indexName ? ` (${p.indexName})` : ''));
+          walk(p.inputStage);
+          (p.inputStages || []).forEach(walk);
+        };
+        walk(plan?.queryPlan || plan);
+        const es = ex?.executionStats || {};
+        return done({
+          summary: {
+            stages,
+            usesIndex: stages.some((s) => /IXSCAN|IDHACK|EXPRESS/.test(s)),
+            nReturned: es.nReturned ?? null,
+            totalKeysExamined: es.totalKeysExamined ?? null,
+            totalDocsExamined: es.totalDocsExamined ?? null,
+            executionTimeMillis: es.executionTimeMillis ?? null,
+          },
+          explain: JSON.parse(EJSON.stringify(ex, { relaxed: true })),
+        });
+      }
+      case 'distinct': {
+        const vals = await needColl().distinct(String(args.field || ''), value(args.query, {}), { maxTimeMS: 8000 });
+        return done({ values: JSON.parse(EJSON.stringify(vals.slice(0, 500), { relaxed: true })), total: vals.length });
+      }
+      case 'list_indexes':
+        return done({ indexes: JSON.parse(EJSON.stringify(await needColl().indexes(), { relaxed: true })) });
+      case 'create_index': {
+        const keys = value(args.keys);
+        if (!keys || typeof keys !== 'object' || Array.isArray(keys) || !Object.keys(keys).length) throw new Error('Index keys must be a document, e.g. { email: 1 }.');
+        const o = args.options || {};
+        const opts = {};
+        if (o.name) opts.name = String(o.name);
+        if (o.unique) opts.unique = true;
+        if (o.sparse) opts.sparse = true;
+        if (o.hidden) opts.hidden = true;
+        if (o.expireAfterSeconds !== undefined && o.expireAfterSeconds !== null && o.expireAfterSeconds !== '') {
+          const n = Number(o.expireAfterSeconds);
+          if (!Number.isInteger(n) || n < 0) throw new Error('TTL must be a whole number of seconds.');
+          opts.expireAfterSeconds = n;
+        }
+        if (o.partialFilterExpression) opts.partialFilterExpression = value(o.partialFilterExpression);
+        const name = await needColl().createIndex(keys, opts);
+        return done({ name });
+      }
+      case 'drop_index': {
+        const name = String(args.name || '');
+        if (!name || name === '_id_') throw new Error('The _id index cannot be dropped.');
+        await needColl().dropIndex(name);
+        return done({ dropped: name });
+      }
+      case 'create_collection': {
+        const name = String(args.newName || collName || '').trim();
+        if (!name) throw new Error('Collection name is required.');
+        const o = args.options || {};
+        const opts = {};
+        if (o.capped) {
+          opts.capped = true;
+          opts.size = Math.max(4096, Number(o.size) || 1024 * 1024);
+          if (o.max) opts.max = Number(o.max);
+        }
+        await db.createCollection(name, opts);
+        return done({ created: name, table: name });
+      }
+      case 'drop_collection':
+        await needColl().drop();
+        return done({ dropped: collName });
+      case 'rename_collection': {
+        const to = String(args.newName || '').trim();
+        if (!to) throw new Error('New collection name is required.');
+        await needColl().rename(to);
+        return done({ renamed: to });
+      }
+      case 'drop_database':
+        if (String(args.confirm || '') !== dbName) throw new Error(`Type the database name "${dbName}" to confirm.`);
+        await db.dropDatabase();
+        return done({ dropped: dbName });
+      case 'export': {
+        const max = Math.max(1, Math.min(10_000, Number(args.limit) || 1000));
+        let cursor = needColl().find(value(args.query, {}), { maxTimeMS: 30_000 });
+        const sortSpec = value(args.sort, {});
+        if (sortSpec && Object.keys(sortSpec).length) cursor = cursor.sort(sortSpec);
+        const rows = await cursor.limit(max).toArray();
+        const lines = [];
+        let bytes = 0;
+        for (const d of rows) {
+          const line = EJSON.stringify(d, { relaxed: args.format !== 'canonical' });
+          if (bytes + line.length > MAX_PAYLOAD_BYTES - 4096) break;
+          bytes += line.length + 4;
+          lines.push(line);
+        }
+        const content = args.format === 'ndjson' ? lines.join('\n') : `[\n  ${lines.join(',\n  ')}\n]`;
+        return done({ content, count: lines.length, truncated: lines.length < rows.length });
+      }
+      case 'import': {
+        const raw = parseImportDocuments(args.text);
+        const docs = raw.map((d) => EJSON.deserialize(d, { relaxed: true }));
+        if (!docs.length) throw new Error('Nothing to import.');
+        if (docs.length > 20_000) throw new Error('Import at most 20,000 documents at a time.');
+        let inserted = 0;
+        const errors = [];
+        try {
+          const r = await needColl().insertMany(docs, { ordered: false });
+          inserted = r.insertedCount;
+        } catch (err) {
+          inserted = err?.result?.insertedCount ?? err?.insertedCount ?? 0;
+          errors.push(friendlyMongoError(err));
+        }
+        return done({ affected: inserted, total: docs.length, errors });
+      }
+      case 'stats':
+        return done({ stats: JSON.parse(EJSON.stringify((await collStats(needColl())) || {}, { relaxed: true })) });
+      default:
+        throw new Error(`Unsupported MongoDB action: ${op}`);
+    }
+  }
+
+  async _runMongoQuery(conn, { sql, limit, readOnly, mongoDb }) {
+    const t0 = Date.now();
+    const plan = parseMongoCommand(sql);
+    const forcedRo = readOnly || conn.readOnly;
+    if (forcedRo && !isReadOnlyMongoPlan(plan)) {
+      throw new Error(
+        conn.readOnly && !readOnly
+          ? `"${conn.label || conn.id}" is locked as read-only. Only find/aggregate/count/distinct/index listing are allowed.`
+          : 'Read-only mode only allows find, findOne, aggregate (without $out/$merge), count, distinct, indexes and stats.',
+      );
+    }
+    const { client, mongo } = await this._getMongoClient(conn);
+    const res = await executeMongoPlan({
+      mongo,
+      client,
+      defaultDb: mongoDb || conn.database || 'test',
+      plan,
+      limit: clampLimit(limit, DEFAULT_PREVIEW_LIMIT),
+      readOnly: forcedRo,
+    });
+    return {
+      connId: conn.id,
+      driver: 'mongodb',
+      db: res.useDb || plan.db || mongoDb || conn.database || 'test',
+      ...res,
+      rowCount: res.docs?.length ?? 0,
+      columns: res.columns || [],
+      rows: [],
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // SQL structure (indexes, foreign keys, DDL), table actions, scripts, staged edits
+  // ---------------------------------------------------------------------------------------------------------------
+
+  async getTableStructure(connId, { schema = 'public', table }, workspaces = []) {
+    if (!table) throw new Error('Table name is required.');
+    const conn = this._resolveConnection(connId, workspaces);
+    const t0 = Date.now();
+    if (conn.driver === 'mongodb') {
+      const res = await this._mongoSchema(conn, { schema, table });
+      return { ...res, durationMs: Date.now() - t0 };
+    }
+    if (conn.driver === 'redis') throw new Error('Structure is not available for Redis keys.');
+    const out =
+      conn.driver === 'postgres'
+        ? await this._pgStructure(conn, schema || 'public', table)
+        : conn.driver === 'mysql'
+          ? await this._mysqlStructure(conn, schema && schema !== 'public' ? schema : conn.database || '', table)
+          : await this._sqliteStructure(conn, table);
+    return { connId: conn.id, driver: conn.driver, table, ...out, durationMs: Date.now() - t0 };
+  }
+
+  async _pgStructure(conn, schema, table) {
+    const client = await this._getPgClient(conn);
+    const rel = await client.query(
+      `SELECT c.oid, c.relkind, obj_description(c.oid, 'pg_class') AS comment,
+              CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid, true) END AS viewdef,
+              CASE WHEN c.relkind IN ('r','p','m') THEN pg_total_relation_size(c.oid) END AS total_bytes,
+              c.reltuples::bigint AS approx_rows
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = $1 AND c.relname = $2`,
+      [schema, table],
+    );
+    const r = rel.rows[0];
+    if (!r) throw new Error(`Table "${schema}.${table}" was not found.`);
+    const cols = await client.query(
+      `SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull AS notnull,
+              pg_get_expr(d.adbin, d.adrelid) AS def, a.attidentity AS identity, a.attgenerated AS generated,
+              col_description(a.attrelid, a.attnum) AS comment
+       FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+       WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`,
+      [r.oid],
+    );
+    const idx = await client.query(
+      `SELECT i.relname AS name, ix.indisunique AS is_unique, ix.indisprimary AS is_primary, am.amname AS method,
+              pg_get_indexdef(ix.indexrelid) AS def, pg_relation_size(ix.indexrelid) AS bytes,
+              ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k + 1, true) FROM generate_subscripts(ix.indkey, 1) AS k ORDER BY k)::text[] AS columns,
+              EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = ix.indexrelid AND con.contype IN ('p','u','x')) AS is_constraint
+       FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam
+       WHERE ix.indrelid = $1 ORDER BY ix.indisprimary DESC, i.relname`,
+      [r.oid],
+    );
+    const cons = await client.query(
+      `SELECT con.conname AS name, con.contype AS type, pg_get_constraintdef(con.oid, true) AS def,
+              ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord)
+                    JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum ORDER BY k.ord)::text[] AS columns,
+              fn.nspname AS ref_schema, ft.relname AS ref_table,
+              ARRAY(SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord)
+                    JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum ORDER BY k.ord)::text[] AS ref_columns,
+              con.confupdtype AS on_update, con.confdeltype AS on_delete
+       FROM pg_constraint con
+       LEFT JOIN pg_class ft ON ft.oid = con.confrelid LEFT JOIN pg_namespace fn ON fn.oid = ft.relnamespace
+       WHERE con.conrelid = $1 ORDER BY con.contype, con.conname`,
+      [r.oid],
+    );
+    const incoming = await client.query(
+      `SELECT con.conname AS name, n.nspname AS schema, t.relname AS table,
+              ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord)
+                    JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum ORDER BY k.ord)::text[] AS columns,
+              ARRAY(SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord)
+                    JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum ORDER BY k.ord)::text[] AS ref_columns
+       FROM pg_constraint con JOIN pg_class t ON t.oid = con.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+       WHERE con.confrelid = $1 AND con.contype = 'f' ORDER BY n.nspname, t.relname`,
+      [r.oid],
+    );
+    const fkAction = { a: 'NO ACTION', r: 'RESTRICT', c: 'CASCADE', n: 'SET NULL', d: 'SET DEFAULT' };
+    const qualified = `${quoteIdent(schema)}.${quoteIdent(table)}`;
+    let ddl;
+    if (r.relkind === 'v' || r.relkind === 'm') {
+      ddl = `${r.relkind === 'm' ? 'CREATE MATERIALIZED VIEW' : 'CREATE OR REPLACE VIEW'} ${qualified} AS\n${String(r.viewdef || '').trim()}`;
+      if (!ddl.endsWith(';')) ddl += ';';
+    } else {
+      const lines = cols.rows.map((c) => {
+        let line = `    ${quoteIdent(c.name)} ${c.type}`;
+        if (c.identity === 'a') line += ' GENERATED ALWAYS AS IDENTITY';
+        else if (c.identity === 'd') line += ' GENERATED BY DEFAULT AS IDENTITY';
+        else if (c.generated === 's') line += ` GENERATED ALWAYS AS (${c.def}) STORED`;
+        else if (c.def != null) line += ` DEFAULT ${c.def}`;
+        if (c.notnull) line += ' NOT NULL';
+        return line;
+      });
+      for (const c of cons.rows) {
+        if (c.type === 'n') continue; // NOT NULL constraints (PG 18) are already on the column line
+        lines.push(`    CONSTRAINT ${quoteIdent(c.name)} ${c.def}`);
+      }
+      ddl = `CREATE TABLE ${qualified} (\n${lines.join(',\n')}\n);`;
+      const extraIdx = idx.rows.filter((i) => !i.is_constraint).map((i) => `${i.def};`);
+      if (extraIdx.length) ddl += `\n\n${extraIdx.join('\n')}`;
+    }
+    if (r.comment) ddl += `\n\nCOMMENT ON ${r.relkind === 'v' ? 'VIEW' : r.relkind === 'm' ? 'MATERIALIZED VIEW' : 'TABLE'} ${qualified} IS ${pgLiteral(r.comment)};`;
+    for (const c of cols.rows) {
+      if (c.comment) ddl += `\nCOMMENT ON COLUMN ${qualified}.${quoteIdent(c.name)} IS ${pgLiteral(c.comment)};`;
+    }
+    return {
+      schema,
+      kind: r.relkind === 'v' ? 'view' : r.relkind === 'm' ? 'materialized view' : 'table',
+      comment: r.comment || null,
+      sizeBytes: r.total_bytes != null ? Number(r.total_bytes) : null,
+      approxRows: Number(r.approx_rows) >= 0 ? Number(r.approx_rows) : null,
+      indexes: idx.rows.map((i) => ({
+        name: i.name,
+        columns: i.columns || [],
+        unique: Boolean(i.is_unique),
+        primary: Boolean(i.is_primary),
+        method: i.method,
+        sizeBytes: i.bytes != null ? Number(i.bytes) : null,
+        definition: i.def,
+      })),
+      foreignKeys: cons.rows
+        .filter((c) => c.type === 'f')
+        .map((c) => ({
+          name: c.name,
+          columns: c.columns || [],
+          refSchema: c.ref_schema,
+          refTable: c.ref_table,
+          refColumns: c.ref_columns || [],
+          onUpdate: fkAction[c.on_update] || null,
+          onDelete: fkAction[c.on_delete] || null,
+        })),
+      constraints: cons.rows
+        .filter((c) => c.type === 'c' || c.type === 'u' || c.type === 'x')
+        .map((c) => ({ name: c.name, type: { c: 'CHECK', u: 'UNIQUE', x: 'EXCLUDE' }[c.type], definition: c.def })),
+      referencedBy: incoming.rows.map((x) => ({ name: x.name, schema: x.schema, table: x.table, columns: x.columns || [], refColumns: x.ref_columns || [] })),
+      ddl,
+    };
+  }
+
+  async _mysqlStructure(conn, schema, table) {
+    const client = await this._getMysqlClient(conn);
+    const qualified = schema ? `${quoteMysqlIdent(schema)}.${quoteMysqlIdent(table)}` : quoteMysqlIdent(table);
+    const [createRows] = await client.query(`SHOW CREATE TABLE ${qualified}`);
+    const cr = createRows?.[0] || {};
+    const isView = 'Create View' in cr;
+    const ddl = `${String(cr['Create Table'] || cr['Create View'] || '').trim()};`;
+    const [idxRows] = await client.query(
+      `SELECT INDEX_NAME AS name, NON_UNIQUE AS non_unique, INDEX_TYPE AS method, COLUMN_NAME AS col, SUB_PART AS sub, EXPRESSION AS expr
+       FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX`,
+      [schema, table],
+    ).catch(async () =>
+      client.query(
+        `SELECT INDEX_NAME AS name, NON_UNIQUE AS non_unique, INDEX_TYPE AS method, COLUMN_NAME AS col, SUB_PART AS sub
+         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX`,
+        [schema, table],
+      ),
+    );
+    const idxMap = new Map();
+    for (const row of idxRows || []) {
+      const name = String(row.name);
+      if (!idxMap.has(name)) {
+        idxMap.set(name, { name, columns: [], unique: Number(row.non_unique) === 0, primary: name === 'PRIMARY', method: String(row.method || '') });
+      }
+      idxMap.get(name).columns.push(row.col ? `${row.col}${row.sub ? `(${row.sub})` : ''}` : `(${row.expr || 'expr'})`);
+    }
+    const [fkRows] = await client.query(
+      `SELECT k.CONSTRAINT_NAME AS name, k.COLUMN_NAME AS col, k.REFERENCED_TABLE_SCHEMA AS ref_schema,
+              k.REFERENCED_TABLE_NAME AS ref_table, k.REFERENCED_COLUMN_NAME AS ref_col, r.UPDATE_RULE AS on_update, r.DELETE_RULE AS on_delete
+       FROM information_schema.KEY_COLUMN_USAGE k
+       JOIN information_schema.REFERENTIAL_CONSTRAINTS r ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+       WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL
+       ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION`,
+      [schema, table],
+    );
+    const fkMap = new Map();
+    for (const row of fkRows || []) {
+      if (!fkMap.has(row.name)) {
+        fkMap.set(row.name, { name: row.name, columns: [], refSchema: row.ref_schema, refTable: row.ref_table, refColumns: [], onUpdate: row.on_update, onDelete: row.on_delete });
+      }
+      const fk = fkMap.get(row.name);
+      fk.columns.push(row.col);
+      fk.refColumns.push(row.ref_col);
+    }
+    const [inRows] = await client.query(
+      `SELECT CONSTRAINT_NAME AS name, TABLE_SCHEMA AS \`schema\`, TABLE_NAME AS \`table\`, COLUMN_NAME AS col, REFERENCED_COLUMN_NAME AS ref_col
+       FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?
+       ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`,
+      [schema, table],
+    );
+    const inMap = new Map();
+    for (const row of inRows || []) {
+      const key = `${row.schema}.${row.table}.${row.name}`;
+      if (!inMap.has(key)) inMap.set(key, { name: row.name, schema: row.schema, table: row.table, columns: [], refColumns: [] });
+      inMap.get(key).columns.push(row.col);
+      inMap.get(key).refColumns.push(row.ref_col);
+    }
+    let meta = {};
+    try {
+      const [t] = await client.query(
+        'SELECT TABLE_COMMENT AS comment, TABLE_ROWS AS approx_rows, DATA_LENGTH + INDEX_LENGTH AS bytes, ENGINE AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+        [schema, table],
+      );
+      meta = t?.[0] || {};
+    } catch {
+      // optional
+    }
+    return {
+      schema,
+      kind: isView ? 'view' : 'table',
+      engine: meta.engine || null,
+      comment: meta.comment || null,
+      sizeBytes: meta.bytes != null ? Number(meta.bytes) : null,
+      approxRows: meta.approx_rows != null ? Number(meta.approx_rows) : null,
+      indexes: [...idxMap.values()],
+      foreignKeys: [...fkMap.values()],
+      constraints: [],
+      referencedBy: [...inMap.values()],
+      ddl,
+    };
+  }
+
+  async _sqliteStructure(conn, table) {
+    const db = await this._getSqliteDb(conn);
+    const master = await db.prepare(`SELECT type, name, sql FROM sqlite_master WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY type = 'table' DESC, type = 'view' DESC, name`).all(table);
+    const self = master.find((m) => m.name === table);
+    if (!self) throw new Error(`Table "${table}" was not found.`);
+    const idxList = await db.prepare(`PRAGMA index_list(${quoteIdent(table)})`).all();
+    const indexes = [];
+    for (const ix of idxList) {
+      const info = await db.prepare(`PRAGMA index_info(${quoteIdent(ix.name)})`).all();
+      const def = master.find((m) => m.type === 'index' && m.name === ix.name);
+      indexes.push({
+        name: String(ix.name),
+        columns: info.map((c) => String(c.name ?? '(expr)')),
+        unique: Number(ix.unique) === 1,
+        primary: ix.origin === 'pk',
+        method: ix.origin === 'pk' ? 'primary key' : ix.origin === 'u' ? 'unique constraint' : 'btree',
+        definition: def?.sql || null,
+      });
+    }
+    const pkCols = (await db.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all()).filter((c) => Number(c.pk) > 0).sort((a, b) => a.pk - b.pk);
+    if (pkCols.length && !indexes.some((i) => i.primary)) {
+      indexes.unshift({ name: 'PRIMARY KEY', columns: pkCols.map((c) => String(c.name)), unique: true, primary: true, method: 'rowid', definition: null });
+    }
+    const fkRows = await db.prepare(`PRAGMA foreign_key_list(${quoteIdent(table)})`).all();
+    const fkMap = new Map();
+    for (const f of fkRows) {
+      if (!fkMap.has(f.id)) fkMap.set(f.id, { name: `fk_${f.id}`, columns: [], refSchema: 'main', refTable: f.table, refColumns: [], onUpdate: f.on_update, onDelete: f.on_delete });
+      fkMap.get(f.id).columns.push(f.from);
+      fkMap.get(f.id).refColumns.push(f.to);
+    }
+    const referencedBy = [];
+    const others = await db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> ? LIMIT 300`).all(table);
+    for (const o of others) {
+      try {
+        const list = await db.prepare(`PRAGMA foreign_key_list(${quoteIdent(o.name)})`).all();
+        const grouped = new Map();
+        for (const f of list.filter((x) => x.table === table)) {
+          if (!grouped.has(f.id)) grouped.set(f.id, { name: `fk_${f.id}`, schema: 'main', table: o.name, columns: [], refColumns: [] });
+          grouped.get(f.id).columns.push(f.from);
+          grouped.get(f.id).refColumns.push(f.to);
+        }
+        referencedBy.push(...grouped.values());
+      } catch {
+        // virtual tables
+      }
+    }
+    const ddl = master.map((m) => `${String(m.sql).trim()};`).join('\n\n');
+    return {
+      schema: 'main',
+      kind: self.type,
+      comment: null,
+      sizeBytes: null,
+      approxRows: null,
+      indexes,
+      foreignKeys: [...fkMap.values()],
+      constraints: [],
+      referencedBy,
+      ddl,
+    };
+  }
+
+  _qualifiedFor(conn, schema, table) {
+    if (conn.driver === 'postgres') return `${quoteIdent(schema || 'public')}.${quoteIdent(table)}`;
+    if (conn.driver === 'mysql') {
+      const s = schema && schema !== 'public' ? schema : conn.database || '';
+      return s ? `${quoteMysqlIdent(s)}.${quoteMysqlIdent(table)}` : quoteMysqlIdent(table);
+    }
+    return quoteIdent(table);
+  }
+
+  /** count | truncate | drop for one table or view (SQL), keyed by identifiers so nothing is user-concatenated. */
+  async tableAction(connId, { op, schema = 'public', table, kind = 'table', cascade = false }, workspaces = []) {
+    if (!table) throw new Error('Table name is required.');
+    const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver === 'redis' || conn.driver === 'mongodb') throw new Error('Use the key/collection actions for this connection.');
+    const qualified = this._qualifiedFor(conn, schema, table);
+    const t0 = Date.now();
+    if (op === 'count') {
+      const res = await this.runQuery(conn.id, { sql: `SELECT COUNT(*) AS count FROM ${qualified}`, limit: 1, readOnly: true }, workspaces);
+      return { connId: conn.id, op, table, count: Number(res.rows?.[0]?.[0] ?? 0), durationMs: Date.now() - t0 };
+    }
+    this._assertWritable(conn, `${op} ${table}`);
+    let sql;
+    if (op === 'truncate') {
+      if (kind !== 'table') throw new Error('Only tables can be truncated.');
+      sql = conn.driver === 'sqlite' ? `DELETE FROM ${qualified}` : `TRUNCATE TABLE ${qualified}${conn.driver === 'postgres' && cascade ? ' CASCADE' : ''}`;
+    } else if (op === 'drop') {
+      const what = kind === 'view' ? 'VIEW' : kind === 'materialized view' && conn.driver === 'postgres' ? 'MATERIALIZED VIEW' : 'TABLE';
+      sql = `DROP ${what} ${qualified}${conn.driver === 'postgres' && cascade ? ' CASCADE' : ''}`;
+    } else {
+      throw new Error(`Unsupported table action: ${op}`);
+    }
+    const res = await this.runQuery(conn.id, { sql, limit: 1 }, workspaces);
+    return { connId: conn.id, op, table, sql, affected: res.rowCount ?? 0, durationMs: Date.now() - t0 };
+  }
+
+  async _inTxn(conn, fn) {
+    if (conn.driver === 'postgres' || conn.driver === 'mysql') {
+      const client = conn.driver === 'postgres' ? await this._getPgClient(conn) : await this._getMysqlClient(conn);
+      await client.query(conn.driver === 'mysql' ? 'START TRANSACTION' : 'BEGIN');
+      try {
+        const out = await fn();
+        await client.query('COMMIT');
+        return out;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      }
+    }
+    const db = await this._getSqliteDb(conn);
+    if (db instanceof CliSqliteDatabaseSync) return fn(); // each CLI call is its own process: no shared transaction
+    await db.exec('BEGIN');
+    try {
+      const out = await fn();
+      await db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      try {
+        await db.exec('ROLLBACK');
+      } catch {
+        // already rolled back
+      }
+      throw err;
+    }
+  }
+
+  /** Apply staged grid edits (many cells across rows) in one transaction: all of them or none. */
+  async applyChanges(connId, { schema = 'public', table, changes = [] }, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver === 'redis' || conn.driver === 'mongodb') throw new Error('Staged edits are only available for SQL tables.');
+    this._assertWritable(conn, 'save changes');
+    if (!Array.isArray(changes) || !changes.length) throw new Error('No changes to save.');
+    if (changes.length > MAX_MUTATION_ROWS) throw new Error(`At most ${MAX_MUTATION_ROWS} rows can be saved at once.`);
+    const t0 = Date.now();
+    const rows = await this._inTxn(conn, async () => {
+      const out = [];
+      for (const ch of changes) {
+        const r = await this.updateRow(conn.id, { schema, table, values: ch.values || {}, pkFilter: ch.pkFilter || {} }, workspaces);
+        out.push(r.row);
+      }
+      return out;
+    });
+    return { connId: conn.id, driver: conn.driver, table, affected: rows.length, rows, durationMs: Date.now() - t0 };
+  }
+
+  /** Run several statements in order and return one result per statement (stops at the first error). */
+  async runScript(connId, { sql, limit = DEFAULT_PREVIEW_LIMIT, readOnly = false, mongoDb = '' }, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    const text = String(sql || '').trim();
+    if (!text) throw new Error('Query is empty.');
+    const stmts =
+      conn.driver === 'mongodb'
+        ? splitMongoScript(text)
+        : conn.driver === 'redis'
+          ? text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#') && !l.startsWith('//'))
+          : splitSqlStatements(text, { backslashEscape: conn.driver === 'mysql' });
+    if (!stmts.length) throw new Error('Query is empty.');
+    if (stmts.length > MAX_SCRIPT_STATEMENTS) throw new Error(`Run at most ${MAX_SCRIPT_STATEMENTS} statements at a time.`);
+    const t0 = Date.now();
+    const results = [];
+    let db = mongoDb;
+    for (const stmt of stmts) {
+      try {
+        const res = await this.runQuery(conn.id, { sql: stmt, limit, readOnly, mongoDb: db }, workspaces);
+        if (res.useDb) db = res.useDb;
+        results.push({ ...res, statement: stmt });
+      } catch (err) {
+        results.push({ statement: stmt, error: conn.driver === 'mongodb' ? friendlyMongoError(err) : err.message });
+        break;
+      }
+    }
+    return { connId: conn.id, driver: conn.driver, results, ...(conn.driver === 'mongodb' ? { db } : {}), statements: stmts.length, durationMs: Date.now() - t0 };
+  }
+
+  setConnectionPrefs(connId, prefs = {}, workspaces = []) {
+    const conn = this._resolveConnectionBase(connId, workspaces);
+    return { connId: conn.id, ...this.store.setPrefs(conn.id, prefs) };
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Redis: switch logical database, server info
+  // ---------------------------------------------------------------------------------------------------------------
+
+  async redisSelectDb(connId, { db }, workspaces = []) {
+    const conn = this._resolveConnectionBase(connId, workspaces);
+    if (conn.driver !== 'redis') throw new Error('Database switching is only available for Redis.');
+    const idx = String(db ?? '').trim();
+    if (!/^\d{1,3}$/.test(idx)) throw new Error('Redis database index must be a number (0-15 on a default server).');
+    if (idx === String(conn.database || '0')) this._redisDbOverride.delete(conn.id);
+    else this._redisDbOverride.set(conn.id, idx);
+    await this.disconnect(conn.id);
+    const resolved = this._resolveConnection(conn.id, workspaces);
+    try {
+      await this._getRedisClient(resolved);
+    } catch (err) {
+      this._redisDbOverride.delete(conn.id);
+      await this.disconnect(conn.id);
+      throw err;
+    }
+    return { connId: conn.id, database: idx };
+  }
+
+  async redisInfo(connId, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver !== 'redis') throw new Error('Server info is only available for Redis.');
+    const client = await this._getRedisClient(conn);
+    const t0 = Date.now();
+    const raw = String((await client.command('INFO')) || '');
+    const keyspace = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const m = /^db(\d+):keys=(\d+),expires=(\d+)(?:,avg_ttl=(\d+))?/.exec(line);
+      if (m) keyspace.push({ db: m[1], keys: Number(m[2]), expires: Number(m[3]), avgTtl: m[4] != null ? Number(m[4]) : null });
+    }
+    let databases = null;
+    try {
+      const cfg = await client.command('CONFIG', 'GET', 'databases');
+      if (Array.isArray(cfg) && cfg[1] != null) databases = Number(cfg[1]) || null;
+    } catch {
+      // CONFIG is often disabled on managed Redis
+    }
+    let slowlog = [];
+    try {
+      const sl = await client.command('SLOWLOG', 'GET', '10');
+      slowlog = (Array.isArray(sl) ? sl : []).map((e) => ({
+        id: e?.[0],
+        at: Number(e?.[1]) * 1000,
+        micros: Number(e?.[2]),
+        command: Array.isArray(e?.[3]) ? e[3].map(String).join(' ').slice(0, 200) : '',
+      }));
+    } catch {
+      // SLOWLOG may be restricted
+    }
+    let clients = null;
+    try {
+      const cl = String((await client.command('CLIENT', 'LIST')) || '');
+      clients = cl.split(/\r?\n/).filter(Boolean).length;
+    } catch {
+      // restricted
+    }
+    return { connId: conn.id, currentDb: String(conn.database || '0'), info: raw, keyspace, databases, slowlog, clients, durationMs: Date.now() - t0 };
   }
 
   async _runSqliteQuery(db, conn, trimmed, safeLimit, t0) {
