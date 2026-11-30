@@ -17,20 +17,21 @@ const skipDom = !JSDOM && 'jsdom not installed';
 
 function setupDom() {
   const html = `<!doctype html><html><body>
-    <div id="termSash" hidden></div>
-    <section id="terminalDrawer" hidden>
-      <div id="termCompactTabs"></div>
-      <span id="termTransportBadge"></span>
-      <button id="btnTermNew"></button>
-      <button id="btnTermSplit"></button>
-      <button id="btnTermCopy"></button>
-      <button id="btnTermKill"></button>
-      <button id="btnTermListToggle"></button>
-      <button id="btnTermMax"></button>
-      <button id="btnTermClose"></button>
-      <div id="termViewport"></div>
-      <aside id="termSidebar"></aside>
-    </section>
+    <div id="workbenchContent">
+      <main id="editorPane">
+        <div id="termSash" hidden></div>
+        <section id="terminalDrawer" hidden>
+          <div id="termCompactTabs"></div>
+          <button id="btnTermNew"></button>
+          <button id="btnTermProfiles"></button>
+          <button id="btnTermMore"></button>
+          <button id="btnTermMax"></button>
+          <button id="btnTermClose"></button>
+          <div id="termViewport"></div>
+          <aside id="termSidebar"></aside>
+        </section>
+      </main>
+    </div>
   </body></html>`;
   const dom = new JSDOM(html, { pretendToBeVisual: true, url: 'http://localhost/' });
   const { window } = dom;
@@ -253,9 +254,12 @@ test('terminal drawer does not restore all old panes when closed, ignores double
 
     // Double-clicking Split while first split is in flight spawns only 1 new pane
     blockNextOpen = true;
-    const btnSplit = document.getElementById('btnTermSplit');
-    btnSplit.onclick();
-    btnSplit.onclick();
+    // (VS Code keeps Split on the terminal's row in the tabs list, not in the panel toolbar)
+    const sidebar = document.getElementById('termSidebar');
+    const splitBtn = sidebar.querySelector('[data-term-split-id]');
+    const clickSplit = () => sidebar.onclick({ target: splitBtn, stopPropagation() {} });
+    clickSplit();
+    clickSplit();
     await new Promise((r) => setTimeout(r, 10));
     blockNextOpen = false;
     releaseOpen?.();
@@ -275,6 +279,20 @@ test('terminal drawer does not restore all old panes when closed, ignores double
     assert.equal(ctrl.isOpen(), false);
     assert.equal(ctrl.getCounts().total, 0);
     assert.equal(openCalls, 2);
+
+    // Sash resize falls back to parent container height when #editorPane uses display: contents (0 rect)
+    await ctrl.toggleDrawer();
+    const sash = document.getElementById('termSash');
+    const editorPane = document.getElementById('editorPane');
+    const wbContent = document.getElementById('workbenchContent');
+    editorPane.getBoundingClientRect = () => ({ top: 0, bottom: 0, height: 0, width: 0 });
+    wbContent.getBoundingClientRect = () => ({ top: 0, bottom: 800, height: 800, width: 420 });
+    sash.setPointerCapture = () => {};
+    sash.releasePointerCapture = () => {};
+    sash.onpointerdown({ pointerId: 1 });
+    sash.onpointermove({ clientY: 480 });
+    sash.onpointerup({ pointerId: 1 });
+    assert.equal(ctrl.getHeight(), 320);
   } finally {
     env.restore();
   }

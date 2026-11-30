@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { chmodSync, createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs';
+import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { isIP } from 'node:net';
-import { homedir } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findOnPath, isKeychainAvailable, realPath as realpathSync } from './shared.mjs';
@@ -163,6 +163,142 @@ export function resolveDefaultShell(platform = process.platform, env = process.e
     if (candidate && existsFn(candidate)) return { command: candidate, args: ['-l'] };
   }
   return { command: '/bin/sh', args: ['-l'] };
+}
+
+// ---- VS Code shell integration -------------------------------------------------------------------
+// The same scripts VS Code / Antigravity IDE inject into their terminals (vendor/vscode/shell-integration):
+// they mark prompt / command / output / exit code with OSC 633 so the UI can draw command decorations
+// and sticky scroll. The user's own rc files still load first, exactly as in VS Code.
+const SHELL_INTEGRATION_DIR = join(PROJECT_ROOT, 'vendor', 'vscode', 'shell-integration');
+const ZSH_INTEGRATION_FILES = {
+  '.zshrc': 'shellIntegration-rc.zsh',
+  '.zprofile': 'shellIntegration-profile.zsh',
+  '.zshenv': 'shellIntegration-env.zsh',
+  '.zlogin': 'shellIntegration-login.zsh',
+};
+// Inherited from an IDE terminal these would make the scripts skip themselves
+const STALE_INTEGRATION_ENV = [
+  'VSCODE_SHELL_INTEGRATION',
+  'VSCODE_INJECTION',
+  'VSCODE_PROFILE_INITIALIZED',
+  'VSCODE_LOGIN_INITIALIZED',
+  'VSCODE_ZDOTDIR',
+  'USER_ZDOTDIR',
+  'VSCODE_NONCE',
+  'ANTIGRAVITY_AGENT',
+];
+
+/**
+ * How VS Code injects shell integration (terminalEnvironment.getShellIntegrationInjection), for the
+ * shells Sidekick launches: zsh gets a private ZDOTDIR whose dotfiles source the user's own ones,
+ * bash gets --init-file. Returns null when the shell or its arguments are not supported.
+ */
+export function shellIntegrationInjection(command, args = [], {
+  env = process.env,
+  platform = process.platform,
+  scriptsDir = SHELL_INTEGRATION_DIR,
+  tmpRoot = tmpdir(),
+  user = safeUserName(),
+  existsFn = existsSync,
+} = {}) {
+  if (platform === 'win32') return null;
+  const shell = basename(String(command || '')).replace(/^-/, '');
+  const flags = (Array.isArray(args) ? args : []).map(String);
+  const known = flags.every((a) => ['-l', '--login', '-i', '-il', '-li'].includes(a));
+  if (!known) return null;
+  const login = flags.some((a) => a === '-l' || a === '--login' || a === '-il' || a === '-li');
+  const nonce = randomUUID();
+  if (shell === 'zsh') {
+    const files = {};
+    for (const [dot, script] of Object.entries(ZSH_INTEGRATION_FILES)) {
+      const src = join(scriptsDir, script);
+      if (!existsFn(src)) return null;
+      files[dot] = src;
+    }
+    const zdotdir = join(tmpRoot, `${user}-sidekick-zsh`);
+    return {
+      args: [login ? '-il' : '-i'],
+      env: {
+        ZDOTDIR: zdotdir,
+        USER_ZDOTDIR: env.ZDOTDIR || env.HOME || homedir(),
+        VSCODE_INJECTION: '1',
+        VSCODE_NONCE: nonce,
+      },
+      zdotdir,
+      files,
+    };
+  }
+  if (shell === 'bash') {
+    const src = join(scriptsDir, 'shellIntegration-bash.sh');
+    if (!existsFn(src)) return null;
+    return {
+      args: ['--init-file', src],
+      env: { VSCODE_INJECTION: '1', VSCODE_NONCE: nonce, ...(login ? { VSCODE_SHELL_LOGIN: '1' } : {}) },
+      zdotdir: null,
+      files: {},
+    };
+  }
+  return null;
+}
+
+function safeUserName() {
+  try {
+    return (userInfo().username || 'user').replace(/[^\w.-]/g, '_');
+  } catch {
+    return 'user';
+  }
+}
+
+/** Writes the zsh dotfiles of an injection into its private ZDOTDIR (only when they changed). */
+function materializeInjection(injection) {
+  if (!injection?.zdotdir) return true;
+  try {
+    mkdirSync(injection.zdotdir, { recursive: true, mode: 0o700 });
+    for (const [dot, src] of Object.entries(injection.files)) {
+      const want = readFileSync(src, 'utf-8');
+      const dest = join(injection.zdotdir, dot);
+      let have = null;
+      try {
+        have = readFileSync(dest, 'utf-8');
+      } catch {
+        // not written yet
+      }
+      if (have !== want) writeFileSync(dest, want, { mode: 0o600 });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Foreground process name as VS Code shows it in the terminal tab ("zsh", "node", "vim" …). */
+export function normalizeProcessTitle(name) {
+  const raw = String(name || '').trim();
+  if (!raw) return '';
+  return basename(raw).replace(/^-/, '').slice(0, 64);
+}
+
+/** Login shells and other shells Sidekick can launch as terminal profiles (like VS Code's profile list). */
+export function detectShellProfiles(platform = process.platform, existsFn = existsSync, readFn = (p) => readFileSync(p, 'utf-8')) {
+  if (platform === 'win32') return [];
+  const seen = new Map();
+  const add = (path) => {
+    if (!path || !existsFn(path)) return;
+    const name = basename(path);
+    if (!['zsh', 'bash', 'sh', 'fish', 'nu', 'pwsh'].includes(name) || seen.has(name)) return;
+    seen.set(name, path);
+  };
+  let listed = [];
+  try {
+    listed = readFn('/etc/shells')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('/'));
+  } catch {
+    // no /etc/shells
+  }
+  for (const p of ['/bin/zsh', '/bin/bash', '/bin/sh', ...listed, '/opt/homebrew/bin/fish', '/usr/local/bin/fish']) add(p);
+  return [...seen.entries()].map(([name, path]) => ({ name, path }));
 }
 
 const MAX_SESSIONS = 12;
@@ -507,15 +643,20 @@ export class TerminalManager {
         }),
       );
     }
+    if (session.processTitle) {
+      ws.send(JSON.stringify({ type: 'title', title: session.processTitle }));
+    }
     if (!session.alive) {
       ws.send(JSON.stringify({ type: 'exit', exitCode: session.exitCode ?? 0 }));
     }
+    this._startTitleWatch(session);
 
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(raw.toString('utf-8'));
         if (msg.type === 'input' && typeof msg.data === 'string' && session.alive) {
           session.pty.write(msg.data);
+          this._scheduleTitleCheck(session);
         } else if (msg.type === 'resize' && session.alive) {
           const { cols, rows } = sanitizeColsRows(msg.cols, msg.rows);
           session.pty.resize(cols, rows);
@@ -575,6 +716,7 @@ export class TerminalManager {
     this._maybeSendStartupCommand(session);
 
     this._broadcast(session, { type: 'data', data, seq });
+    this._scheduleTitleCheck(session);
   }
 
   _maybeSendStartupCommand(session) {
@@ -590,6 +732,49 @@ export class TerminalManager {
         // Session went away
       }
     }, 400);
+  }
+
+  // ---- Tab title = foreground process (VS Code's "${process}") ----
+  _checkTitle(session) {
+    if (!session.alive || session.kind !== 'local') return;
+    let name = '';
+    try {
+      name = normalizeProcessTitle(session.pty?.process);
+    } catch {
+      return;
+    }
+    if (!name || name === session.processTitle) return;
+    session.processTitle = name;
+    this._broadcast(session, { type: 'title', title: name });
+  }
+
+  _scheduleTitleCheck(session) {
+    if (session.kind !== 'local' || session.titleTimer || !session.alive) return;
+    session.titleTimer = setTimeout(() => {
+      session.titleTimer = null;
+      this._checkTitle(session);
+    }, 150);
+    session.titleTimer.unref?.();
+  }
+
+  /** A command that prints nothing (sleep, a quiet server) still renames the tab: poll while someone watches. */
+  _startTitleWatch(session) {
+    if (session.kind !== 'local' || session.titlePoll || !session.alive) return;
+    session.titlePoll = setInterval(() => {
+      if (!session.alive || session.clients.size === 0) {
+        this._stopTitleWatch(session);
+        return;
+      }
+      this._checkTitle(session);
+    }, 1000);
+    session.titlePoll.unref?.();
+  }
+
+  _stopTitleWatch(session) {
+    if (session.titlePoll) clearInterval(session.titlePoll);
+    if (session.titleTimer) clearTimeout(session.titleTimer);
+    session.titlePoll = null;
+    session.titleTimer = null;
   }
 
   _closeLog(session) {
@@ -625,6 +810,8 @@ export class TerminalManager {
     rows = 24,
     host = null,
     title = '',
+    shell = '',
+    shellIntegration = true,
   } = {}) {
     if (kind === 'local' && !forceNew) {
       let lookupRoot = projectRoot || '';
@@ -660,6 +847,9 @@ export class TerminalManager {
         return {
           sessionId: existing.id,
           title: existing.title,
+          processTitle: existing.processTitle || '',
+          shellIntegration: Boolean(existing.shellIntegration),
+          profiles: detectShellProfiles(),
           kind: existing.kind,
           cwd: existing.cwd,
           projectRoot: existing.projectKey,
@@ -705,6 +895,7 @@ export class TerminalManager {
     let sshTargetPort = 22;
     let protocol = 'ssh';
     let hostSessionOpts = null;
+    let integrated = false;
 
     if (kind === 'ssh') {
       if (!host) throw new Error('Host details are required for SSH terminal.');
@@ -810,6 +1001,21 @@ export class TerminalManager {
       const shellCfg = resolveDefaultShell();
       command = shellCfg.command;
       args = shellCfg.args;
+      if (shell) {
+        const profile = detectShellProfiles().find((p) => p.name === shell || p.path === shell);
+        if (!profile) throw new Error(`Shell "${shell}" was not found on this machine.`);
+        command = profile.path;
+        args = ['-l'];
+      }
+      if (shellIntegration) {
+        const injection = shellIntegrationInjection(command, args, { env: baseEnv });
+        if (injection && materializeInjection(injection)) {
+          for (const k of STALE_INTEGRATION_ENV) delete baseEnv[k];
+          args = injection.args;
+          Object.assign(baseEnv, injection.env);
+          integrated = true;
+        }
+      }
       if (cwd && existsSync(cwd)) {
         try {
           if (statSync(cwd).isDirectory()) spawnCwd = cwd;
@@ -875,6 +1081,10 @@ export class TerminalManager {
       startupSent: false,
       logStream: null,
       logPath: null,
+      shellIntegration: integrated,
+      processTitle: kind === 'local' ? basename(command) : '',
+      titleTimer: null,
+      titlePoll: null,
     };
     if (hostSessionOpts?.sessionLog) {
       try {
@@ -894,6 +1104,7 @@ export class TerminalManager {
     ptyProc.onData((data) => this._appendOutput(session, data));
     ptyProc.onExit(({ exitCode }) => {
       session.alive = false;
+      this._stopTitleWatch(session);
       session.exitCode = exitCode ?? 0;
       markExited();
       this._closeLog(session);
@@ -919,6 +1130,9 @@ export class TerminalManager {
     return {
       sessionId: id,
       title: session.title,
+      processTitle: session.processTitle,
+      shellIntegration: session.shellIntegration,
+      profiles: detectShellProfiles(),
       kind: session.kind,
       cwd: session.cwd,
       projectRoot: session.projectKey,
@@ -942,6 +1156,7 @@ export class TerminalManager {
     if (!session) throw new Error('Terminal session not found.');
     if (!session.alive) throw new Error('Terminal session has exited.');
     session.pty.write(String(data));
+    this._scheduleTitleCheck(session);
     return { ok: true };
   }
 
@@ -983,6 +1198,7 @@ export class TerminalManager {
       cursor: nextCursor,
       alive: session.alive,
       exitCode: session.exitCode,
+      processTitle: session.processTitle || '',
       sshState: session.sshState,
       connLogs: session.connLogs,
       sshError: session.sshError,
@@ -993,6 +1209,7 @@ export class TerminalManager {
     const session = this.sessions.get(sessionId);
     if (!session) return { closed: false };
     session.alive = false;
+    this._stopTitleWatch(session);
     if (session.startupTimer) {
       clearTimeout(session.startupTimer);
       session.startupTimer = null;
@@ -1031,6 +1248,7 @@ export class TerminalManager {
     return [...this.sessions.values()].map((s) => ({
       sessionId: s.id,
       title: s.title,
+      processTitle: s.processTitle || '',
       kind: s.kind,
       cwd: s.cwd,
       projectRoot: s.projectKey || null,

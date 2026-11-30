@@ -10,12 +10,77 @@ import {
   isTerminalFindShortcut,
 } from './terminal_copy.mjs';
 import { ci } from './codicons.mjs';
+import { VSCODE_EDITOR_FONT } from './monaco_host.mjs';
+import { attachShellIntegration } from './terminal_shell_integration.mjs';
 
 const TERM_ICONS = {
   prompt: ci('terminal'),
   split: ci('split-horizontal'),
   trash: ci('trash'),
 };
+
+const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || '');
+
+/** xterm options VS Code / Antigravity IDE use for the integrated terminal (terminal.integrated.* defaults). */
+export function vscodeXtermOptions(settings = {}, { mac = IS_MAC } = {}) {
+  return {
+    allowProposedApi: true,
+    fontFamily: VSCODE_EDITOR_FONT, // terminal.integrated.fontFamily falls back to editor.fontFamily
+    fontSize: Number(settings.terminalFontSize) || (mac ? 12 : 14),
+    fontWeight: 'normal',
+    fontWeightBold: 'bold',
+    lineHeight: 1,
+    letterSpacing: 0,
+    cursorBlink: Boolean(settings.terminalCursorBlink),
+    cursorStyle: 'block',
+    cursorInactiveStyle: 'outline',
+    cursorWidth: 1,
+    drawBoldTextInBrightColors: true,
+    minimumContrastRatio: 4.5,
+    tabStopWidth: 8,
+    scrollback: 3000,
+    scrollSensitivity: 1,
+    fastScrollSensitivity: 5,
+    macOptionIsMeta: false,
+    macOptionClickForcesSelection: false,
+    rightClickSelectsWord: mac,
+    wordSeparator: " ()[]{}',\"`\u2500\u2018\u2019\u201C\u201D|",
+  };
+}
+
+/** VS Code's tab label for a terminal in a split group: "┌", "├", "└" before the icon. */
+export function splitPrefix(index, length) {
+  if (length < 2) return '';
+  if (index === 0) return '┌';
+  return index === length - 1 ? '└' : '├';
+}
+
+/** The tab title VS Code shows: the foreground process ("node", "vim"), else the shell name. */
+export function terminalLabel(session) {
+  return session?.processTitle || session?.title || 'zsh';
+}
+
+/**
+ * VS Code's terminal keybindings on top of xterm's own: clear (⌘K, mac only), scroll to previous / next
+ * command (⌘↑ / ⌘↓, Ctrl+↑ / Ctrl+↓ elsewhere) and split (⌘\\, Ctrl+Shift+5 elsewhere).
+ */
+export function terminalKeybindingFor(ev, mac = IS_MAC) {
+  if (!ev || ev.altKey) return null;
+  const key = String(ev.key || '').toLowerCase();
+  if (mac) {
+    if (!ev.metaKey || ev.ctrlKey || ev.shiftKey) return null;
+    if (key === 'k') return 'clear';
+    if (key === 'arrowup') return 'prevCommand';
+    if (key === 'arrowdown') return 'nextCommand';
+    if (key === '\\') return 'split';
+    return null;
+  }
+  if (!ev.ctrlKey || ev.metaKey) return null;
+  if (!ev.shiftKey && key === 'arrowup') return 'prevCommand';
+  if (!ev.shiftKey && key === 'arrowdown') return 'nextCommand';
+  if (ev.shiftKey && (key === '%' || ev.code === 'Digit5')) return 'split';
+  return null;
+}
 
 function currentXtermTheme(themeId) {
   return resolveXtermTheme(themeId, document.documentElement.dataset.theme);
@@ -76,6 +141,8 @@ export function createTerminalController({
   showToast,
   onStateChange,
   openContextMenu,
+  openExternalUrl,
+  openTerminalSettings,
 }) {
   const $ = (id) => document.getElementById(id);
   const activeWsList = () => {
@@ -104,6 +171,7 @@ export function createTerminalController({
   let pendingRestoreLayout = null;
   let restoringLayout = false;
   let queuedRemoteSync = null;
+  let shellProfiles = [];
 
   const findCtrl = createTerminalFindController({
     getContainer: () => $('termViewport'),
@@ -203,8 +271,8 @@ export function createTerminalController({
       maxBtn.classList.toggle('active', termState.maximized);
       const maxIcon = maxBtn.querySelector('.codicon');
       if (maxIcon) {
-        maxIcon.classList.toggle('codicon-chevron-up', !termState.maximized);
-        maxIcon.classList.toggle('codicon-chevron-down', termState.maximized);
+        maxIcon.classList.toggle('codicon-screen-full', !termState.maximized);
+        maxIcon.classList.toggle('codicon-screen-normal', termState.maximized);
       }
     }
     const listToggleBtn = $('btnTermListToggle');
@@ -265,27 +333,21 @@ export function createTerminalController({
         for (let i = 0; i < splitLen; i++) {
           const s = g.panes[i];
           const isActive = s.id === termState.activeSessionId;
-          const branchCls =
-            splitLen > 1
-              ? i === 0
-                ? 'first'
-                : i === splitLen - 1
-                  ? 'last'
-                  : 'mid'
-              : '';
-          const statusTitle = s.alive ? 'Running' : `Exited (${s.exitCode ?? 0})`;
+          const prefix = splitPrefix(i, splitLen);
+          const label = terminalLabel(s);
+          const statusTitle = s.alive ? '' : ` (Exited ${s.exitCode ?? 0})`;
           rows.push(`
             <div class="term-tree-row ${isActive ? 'active' : ''} ${s.alive ? '' : 'exited'}"
               role="button" tabindex="0"
               data-term-select="${esc(s.id)}"
-              title="${esc(s.title)}${s.subLabel ? ` · ${esc(s.subLabel)}` : ''} (${statusTitle})">
-              ${branchCls ? `<span class="term-tree-branch ${branchCls}" aria-hidden="true"></span>` : ''}
+              title="${esc(label)}${s.cwd ? `\n${esc(s.cwd)}` : ''}${statusTitle}">
+              ${prefix ? `<span class="term-tree-prefix" aria-hidden="true">${prefix}</span>` : ''}
               <span class="term-tree-icon">${TERM_ICONS.prompt}</span>
-              <span class="term-tree-title">${esc(s.title)}</span>
+              <span class="term-tree-title">${esc(label)}</span>
               ${s.subLabel ? `<span class="term-tree-sub">${esc(s.subLabel)}</span>` : ''}
               <span class="row-actions">
-                <button type="button" class="row-action-btn" data-term-split-id="${esc(s.id)}" title="Split Terminal" aria-label="Split ${esc(s.title)}">${TERM_ICONS.split}</button>
-                <button type="button" class="row-action-btn" data-term-close="${esc(s.id)}" title="Kill Terminal" aria-label="Kill ${esc(s.title)}">${TERM_ICONS.trash}</button>
+                <button type="button" class="row-action-btn" data-term-split-id="${esc(s.id)}" title="Split Terminal (${IS_MAC ? '⌘\\' : 'Ctrl+Shift+5'})" aria-label="Split ${esc(label)}">${TERM_ICONS.split}</button>
+                <button type="button" class="row-action-btn" data-term-close="${esc(s.id)}" title="Kill Terminal" aria-label="Kill ${esc(label)}">${TERM_ICONS.trash}</button>
               </span>
             </div>
           `);
@@ -294,25 +356,19 @@ export function createTerminalController({
       sidebarEl.innerHTML = rows.join('');
     }
 
-    // Render compact header tabs for narrow viewports / collapsed terminal sidebar
+    // Narrow viewports / collapsed sidebar: one dropdown button for the active terminal
     if (compactEl) {
-      compactEl.innerHTML = termState.groups
-        .map((g, gi) => {
-          const isGroupActive = g.id === termState.activeGroupId;
-          const head = g.panes[0];
-          const label =
-            g.panes.length > 1
-              ? `${head.title} (${g.panes.length})`
-              : head.subLabel
-                ? `${head.title} · ${head.subLabel}`
-                : head.title;
-          return `
-            <button type="button" class="term-compact-tab ${isGroupActive ? 'active' : ''}" role="tab" aria-selected="${isGroupActive}" data-term-group-select="${esc(g.id)}" title="Terminal group ${gi + 1}">
-              <span>${esc(label)}</span>
-            </button>
-          `;
-        })
-        .join('');
+      const activeSession = findSessionAndGroup(termState.activeSessionId)?.session || null;
+      const total = allSessions().length;
+      const label = activeSession ? terminalLabel(activeSession) : 'Terminal';
+      compactEl.innerHTML = total
+        ? `
+          <button type="button" class="term-compact-tab term-list-dropdown active" data-term-list-toggle aria-haspopup="menu" title="Show all terminals (${total})">
+            <span class="term-list-label">${esc(label)}</span>
+            <span class="codicon codicon-chevron-down" aria-hidden="true"></span>
+          </button>
+        `
+        : '';
     }
 
     // Manage honest empty state when drawer has no sessions
@@ -420,6 +476,42 @@ export function createTerminalController({
     return true;
   }
 
+  function setProcessTitle(session, title) {
+    if (session.kind !== 'local' || !title || title === session.processTitle) return;
+    session.processTitle = String(title);
+    renderDrawerChrome();
+  }
+
+  async function copyPlainText(text) {
+    try {
+      await navigator.clipboard.writeText(String(text ?? ''));
+      showToast('Copied to clipboard', 'success');
+    } catch {
+      showToast('Copy failed', 'error');
+    }
+  }
+
+  /** VS Code's terminal keybindings on top of xterm's own (mac: ⌘K clear, ⌘↑/⌘↓ commands, ⌘\\ split). */
+  function terminalKeybinding(ev) {
+    return terminalKeybindingFor(ev, IS_MAC);
+  }
+
+  function runTerminalAction(action, session = findSessionAndGroup(termState.activeSessionId)?.session) {
+    if (!session) return;
+    if (action === 'clear') {
+      session.xterm.clear();
+      session.si?.refresh();
+    } else if (action === 'prevCommand') {
+      if (!session.si?.scrollToCommand(-1)) session.xterm.scrollLines(-1);
+    } else if (action === 'nextCommand') {
+      if (!session.si?.scrollToCommand(1)) session.xterm.scrollLines(1);
+    } else if (action === 'split') {
+      if (termState.opening) return;
+      const pair = findSessionAndGroup(session.id);
+      openTerminal({ kind: 'local', split: true, targetGroupId: pair?.group.id || termState.activeGroupId });
+    }
+  }
+
   function startIpcPolling(session) {
     if (session.disposed || session.pollTimer || session.recovering) return;
     session.transport = 'ipc';
@@ -440,6 +532,7 @@ export function createTerminalController({
         });
         if (session.disposed) return;
         if (typeof res.cursor === 'number') session.cursor = res.cursor;
+        if (res.processTitle) setProcessTitle(session, res.processTitle);
         if (res.data) {
           session.xterm.write(res.data);
           idleTicks = 0;
@@ -549,6 +642,8 @@ export function createTerminalController({
           if (typeof msg.seq === 'number') session.cursor = msg.seq;
           if ((msg.type === 'data' || msg.type === 'replay') && msg.data) {
             session.xterm.write(msg.data);
+          } else if (msg.type === 'title') {
+            setProcessTitle(session, msg.title);
           } else if (msg.type === 'exit') {
             markSessionExited(session, msg.exitCode ?? 0);
           }
@@ -578,13 +673,6 @@ export function createTerminalController({
     }
   }
 
-  function flushQueuedRemoteSync() {
-    if (!queuedRemoteSync || syncingServer || termState.opening) return;
-    const next = queuedRemoteSync;
-    queuedRemoteSync = null;
-    void syncWithServer(next);
-  }
-
   async function openTerminal({
     kind = 'local',
     existingSessionId = null,
@@ -599,6 +687,7 @@ export function createTerminalController({
     title,
     split = false,
     targetGroupId = null,
+    shell,
   } = {}) {
     if (open) termState.open = true;
     termState.opening = true;
@@ -668,13 +757,17 @@ export function createTerminalController({
         host: host || undefined,
         quickInput: quickInput || undefined,
         title: title || undefined,
+        shell: shell || undefined,
+        shellIntegration: getSettings?.()?.terminalShellIntegration !== false,
       });
+      if (Array.isArray(res.profiles)) shellProfiles = res.profiles;
 
       const alreadyMounted = findSessionAndGroup(res.sessionId);
       if (alreadyMounted) {
         const existing = alreadyMounted.session;
         if (Array.isArray(res.projectRoots)) existing.projectRoots = res.projectRoots;
         if (res.containerKey !== undefined) existing.containerKey = res.containerKey;
+        if (res.processTitle) existing.processTitle = res.processTitle;
         termState.activeGroupId = alreadyMounted.group.id;
         termState.activeSessionId = existing.id;
         if (open) termState.open = true;
@@ -695,14 +788,10 @@ export function createTerminalController({
 
       const termSettings = getSettings?.() || {};
       const xterm = new Terminal({
-        allowProposedApi: true,
-        cursorBlink: Boolean(termSettings.terminalCursorBlink),
-        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-        fontSize: termSettings.terminalFontSize || 12.5,
-        lineHeight: 1.32,
-        scrollback: 3000,
+        ...vscodeXtermOptions(termSettings),
         theme: currentXtermTheme(termSettings.terminalTheme),
       });
+      applyTermBackground(xterm.options.theme);
       const fit = new FitAddon();
       xterm.loadAddon(fit);
       xterm.open(paneEl);
@@ -716,6 +805,7 @@ export function createTerminalController({
       const session = {
         id: res.sessionId,
         title: displayTitle,
+        processTitle: isSsh ? '' : res.processTitle || '',
         subLabel,
         kind: res.kind || kind,
         cwd: res.cwd || inheritedCwd || '',
@@ -761,6 +851,23 @@ export function createTerminalController({
         });
       }
 
+      session.si = attachShellIntegration(xterm, paneEl, {
+        isMac: IS_MAC,
+        getTheme: () => xterm.options.theme || {},
+        getCellSize: () => xterm._core?._renderService?.dimensions?.css?.cell || null,
+        onCwd: (nextCwd) => {
+          const clean = normPath(nextCwd);
+          if (session.kind !== 'local' || !clean || clean === session.cwd) return;
+          session.cwd = clean;
+          session.subLabel = shortPathName(clean);
+          renderDrawerChrome();
+        },
+        openMenu: openContextMenu ? (e, items) => openContextMenu(e, items) : null,
+        writeInput: (txt) => writeToSession(session, txt),
+        copyText: (txt) => copyPlainText(txt),
+        openUrl: openExternalUrl ? (url) => openExternalUrl(url) : null,
+      });
+
       if (openContextMenu) {
         paneEl.oncontextmenu = (e) => {
           e.preventDefault();
@@ -781,6 +888,13 @@ export function createTerminalController({
       }
 
       xterm.attachCustomKeyEventHandler((ev) => {
+        const vsAction = ev.type === 'keydown' ? terminalKeybinding(ev) : null;
+        if (vsAction) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          runTerminalAction(vsAction, session);
+          return false;
+        }
         if (isTerminalFindShortcut(ev)) {
           ev.preventDefault();
           ev.stopPropagation();
@@ -843,6 +957,9 @@ export function createTerminalController({
     clearTimeout(session.flushTimer);
     try {
       session.ws?.close();
+    } catch {}
+    try {
+      session.si?.dispose();
     } catch {}
     try {
       session.xterm.dispose();
@@ -1316,23 +1433,119 @@ export function createTerminalController({
     return true;
   }
 
+  /** The panel area around xterm (gutter, splits, empty state) takes the terminal background. */
+  function applyTermBackground(theme) {
+    const drawer = $('terminalDrawer');
+    if (drawer && theme?.background) drawer.style.setProperty('--sk-term-bg', theme.background);
+  }
+
   function syncTheme() {
     const theme = currentXtermTheme(getSettings?.().terminalTheme);
+    applyTermBackground(theme);
     for (const s of allSessions()) {
       s.xterm.options.theme = theme;
+      s.si?.refresh();
     }
   }
 
   function applySettings(settings) {
-    const fontSize = settings?.terminalFontSize || 12.5;
-    const cursorBlink = Boolean(settings?.terminalCursorBlink);
+    const opts = vscodeXtermOptions(settings || {});
     const theme = currentXtermTheme(settings?.terminalTheme);
+    applyTermBackground(theme);
     for (const s of allSessions()) {
-      s.xterm.options.fontSize = fontSize;
-      s.xterm.options.cursorBlink = cursorBlink;
+      s.xterm.options.fontSize = opts.fontSize;
+      s.xterm.options.cursorBlink = opts.cursorBlink;
       s.xterm.options.theme = theme;
+      s.si?.refresh();
     }
     if (termState.open) scheduleFitActive();
+  }
+
+  function profileMenuItems() {
+    const items = [];
+    const profiles = shellProfiles.length ? shellProfiles : [{ name: 'zsh' }];
+    for (const p of profiles) {
+      items.push({
+        label: p.name,
+        hint: p.path || '',
+        onClick: () => {
+          if (!termState.opening) openTerminal({ kind: 'local', forceNew: true, shell: p.path || p.name });
+        },
+      });
+    }
+    items.push({ sep: true });
+    items.push({
+      label: 'Split Terminal',
+      hint: IS_MAC ? '⌘\\' : 'Ctrl+Shift+5',
+      disabled: termState.groups.length === 0,
+      onClick: () => runTerminalAction('split'),
+    });
+    if (openTerminalSettings) {
+      items.push({ sep: true });
+      items.push({ label: 'Configure Terminal Settings', onClick: () => openTerminalSettings() });
+    }
+    return items;
+  }
+
+  function moreMenuItems() {
+    const active = findSessionAndGroup(termState.activeSessionId)?.session || null;
+    const transport = active?.transport === 'ws' ? 'Local WebSocket' : active?.transport === 'ipc' ? 'MCP IPC fallback' : 'Connecting';
+    return [
+      { label: 'Clear Terminal', hint: IS_MAC ? '⌘K' : '', disabled: !active, onClick: () => runTerminalAction('clear', active) },
+      { label: 'Find', hint: IS_MAC ? '⌘F' : 'Ctrl+F', disabled: !active, onClick: () => findCtrl.open() },
+      { label: 'Select All', disabled: !active, onClick: () => active?.xterm.selectAll() },
+      { label: 'Copy All Output', disabled: !active, onClick: () => copyFromTerminal(active?.xterm, showToast) },
+      { sep: true },
+      { label: 'Scroll to Previous Command', hint: IS_MAC ? '⌘↑' : 'Ctrl+↑', disabled: !active, onClick: () => runTerminalAction('prevCommand', active) },
+      { label: 'Scroll to Next Command', hint: IS_MAC ? '⌘↓' : 'Ctrl+↓', disabled: !active, onClick: () => runTerminalAction('nextCommand', active) },
+      { sep: true },
+      {
+        label: termState.sidebarVisible ? 'Hide Terminal Tabs' : 'Show Terminal Tabs',
+        onClick: () => {
+          termState.sidebarVisible = !termState.sidebarVisible;
+          renderDrawerChrome();
+          scheduleFitActive({ focus: true });
+          notifyChange();
+        },
+      },
+      { sep: true },
+      { label: 'Kill Terminal', disabled: !active, onClick: () => active && closeSession(active.id) },
+      {
+        label: 'Kill All Terminals',
+        danger: true,
+        disabled: allSessions().length === 0,
+        onClick: () => {
+          for (const s2 of allSessions()) closeSession(s2.id);
+        },
+      },
+      { sep: true },
+      { label: `Connection: ${active ? transport : 'none'}`, disabled: true },
+    ];
+  }
+
+  // Daftar semua terminal untuk menu dropdown (dipakai saat sidebar sempit)
+  function termListMenuItems() {
+    const items = [];
+    for (const g of termState.groups) {
+      g.panes.forEach((s, i) => {
+        const prefix = splitPrefix(i, g.panes.length);
+        const active = s.id === termState.activeSessionId;
+        items.push({
+          label: `${active ? '● ' : ''}${prefix ? `${prefix} ` : ''}${terminalLabel(s)}`,
+          hint: s.alive ? s.cwd || '' : `Exited ${s.exitCode ?? 0}`,
+          onClick: () => selectSession(s.id),
+        });
+      });
+    }
+    if (!items.length) items.push({ label: 'No terminals', disabled: true });
+    items.push({ sep: true });
+    items.push({
+      label: 'New Terminal',
+      onClick: () => {
+        if (!termState.opening) openTerminal({ kind: 'local', split: false, forceNew: true });
+      },
+    });
+    return items;
   }
 
   function mount() {
@@ -1371,8 +1584,11 @@ export function createTerminalController({
     const compactEl = $('termCompactTabs');
     if (compactEl) {
       compactEl.onclick = (e) => {
-        const btn = e.target.closest('[data-term-group-select]');
-        if (btn) selectGroup(btn.dataset.termGroupSelect);
+        const btn = e.target.closest('[data-term-list-toggle]');
+        if (!btn || !openContextMenu) return;
+        // Stop here so the document-level click handler doesn't close the menu right away
+        e.stopPropagation();
+        openContextMenu(btn, termListMenuItems());
       };
     }
 
@@ -1384,40 +1600,21 @@ export function createTerminalController({
       };
     }
 
-    const btnSplit = $('btnTermSplit');
-    if (btnSplit) {
-      btnSplit.onclick = () => {
-        if (termState.opening) return;
-        openTerminal({
-          kind: 'local',
-          split: termState.groups.length > 0,
-          forceNew: termState.groups.length > 0,
-        });
+    // VS Code's "Launch Profile..." dropdown next to + : shells, split, terminal settings
+    const btnProfiles = $('btnTermProfiles');
+    if (btnProfiles && openContextMenu) {
+      btnProfiles.onclick = (e) => {
+        e.stopPropagation();
+        openContextMenu(btnProfiles, profileMenuItems());
       };
     }
 
-    const btnCopy = $('btnTermCopy');
-    if (btnCopy) {
-      btnCopy.onclick = () => {
-        const s = findSessionAndGroup(termState.activeSessionId)?.session;
-        copyFromTerminal(s?.xterm, showToast);
-      };
-    }
-
-    const btnKill = $('btnTermKill');
-    if (btnKill) {
-      btnKill.onclick = () => {
-        if (termState.activeSessionId) closeSession(termState.activeSessionId);
-      };
-    }
-
-    const btnListToggle = $('btnTermListToggle');
-    if (btnListToggle) {
-      btnListToggle.onclick = () => {
-        termState.sidebarVisible = !termState.sidebarVisible;
-        renderDrawerChrome();
-        scheduleFitActive({ focus: true });
-        notifyChange();
+    // "Views and More Actions..." (…)
+    const btnMore = $('btnTermMore');
+    if (btnMore && openContextMenu) {
+      btnMore.onclick = (e) => {
+        e.stopPropagation();
+        openContextMenu(btnMore, moreMenuItems());
       };
     }
 
@@ -1453,7 +1650,11 @@ export function createTerminalController({
         if (!dragging) return;
         const pane = $('editorPane');
         if (!pane) return;
-        const rect = pane.getBoundingClientRect();
+        let rect = pane.getBoundingClientRect();
+        // When narrow-sidebar uses display: contents on #editorPane, measure #workbenchContent instead
+        if (rect.height === 0 && pane.parentElement) {
+          rect = pane.parentElement.getBoundingClientRect();
+        }
         const maxH = Math.max(160, Math.floor(rect.height * 0.8));
         const nextH = Math.max(120, Math.min(maxH, Math.floor(rect.bottom - e.clientY)));
         termState.height = nextH;
@@ -1479,6 +1680,9 @@ export function createTerminalController({
       resizeObserver.observe(viewport);
     }
 
+    try {
+      applyTermBackground(currentXtermTheme(getSettings?.()?.terminalTheme));
+    } catch {}
     renderDrawerChrome();
   }
 
