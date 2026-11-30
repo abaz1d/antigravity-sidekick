@@ -34,8 +34,9 @@
   </div>
   <div id="app" class="app-shell">
     <div class="workbench">
-      <!-- Left: File / Diff / SFTP Viewer + Bottom Terminal Drawer -->
-      <main id="editorPane" class="editor-pane" aria-label="Workbench Main Area">
+      <div id="workbenchContent" class="workbench-content">
+        <!-- Left: File / Diff / SFTP Viewer + Bottom Terminal Drawer -->
+        <main id="editorPane" class="editor-pane" aria-label="Workbench Main Area">
         <div id="editorMain" class="editor-main">
           <div class="editor-title">
             <div id="tabsBar" class="tabs-bar" role="tablist" hidden></div>
@@ -113,26 +114,20 @@
               <div id="termCompactTabs" class="term-compact-tabs" role="tablist" aria-label="Terminal Sessions"></div>
             </div>
             <div class="term-actions">
-              <span id="termTransportBadge" class="term-transport" title="Terminal transport"></span>
-              <button type="button" id="btnTermNew" class="icon-btn" title="New Terminal Tab" aria-label="New Terminal Tab">
+              <button type="button" id="btnTermNew" class="icon-btn" title="New Terminal (⌃⇧`)" aria-label="New Terminal">
                 <span class="codicon codicon-add" aria-hidden="true"></span>
               </button>
-              <button type="button" id="btnTermSplit" class="icon-btn" title="Split Terminal Side-by-Side" aria-label="Split Terminal">
-                <span class="codicon codicon-split-horizontal" aria-hidden="true"></span>
+              <button type="button" id="btnTermProfiles" class="icon-btn term-dropdown-btn" title="Launch Profile..." aria-label="Launch Profile" aria-haspopup="menu">
+                <span class="codicon codicon-chevron-down" aria-hidden="true"></span>
               </button>
-              <button type="button" id="btnTermCopy" class="icon-btn" title="Copy Selection or Output (⌘C)" aria-label="Copy Terminal Output">
-                <span class="codicon codicon-copy" aria-hidden="true"></span>
+              <button type="button" id="btnTermMore" class="icon-btn" title="Views and More Actions..." aria-label="Views and More Actions" aria-haspopup="menu">
+                <span class="codicon codicon-ellipsis" aria-hidden="true"></span>
               </button>
-              <button type="button" id="btnTermKill" class="icon-btn" title="Kill Active Terminal" aria-label="Kill Active Terminal">
-                <span class="codicon codicon-trash" aria-hidden="true"></span>
+              <span class="term-actions-sep" aria-hidden="true"></span>
+              <button type="button" id="btnTermMax" class="icon-btn" title="Maximize Panel Size" aria-label="Maximize Panel Size">
+                <span class="codicon codicon-screen-full" aria-hidden="true"></span>
               </button>
-              <button type="button" id="btnTermListToggle" class="icon-btn" title="Toggle Terminal List" aria-label="Toggle Terminal List">
-                <span class="codicon codicon-list-flat" aria-hidden="true"></span>
-              </button>
-              <button type="button" id="btnTermMax" class="icon-btn" title="Maximize Panel Size" aria-label="Toggle Terminal Height">
-                <span class="codicon codicon-chevron-up" aria-hidden="true"></span>
-              </button>
-              <button type="button" id="btnTermClose" class="icon-btn" title="Close Panel (⌃`)" aria-label="Close Panel">
+              <button type="button" id="btnTermClose" class="icon-btn" title="Hide Panel (⌃`)" aria-label="Hide Panel">
                 <span class="codicon codicon-close" aria-hidden="true"></span>
               </button>
             </div>
@@ -154,7 +149,8 @@
           <div id="sidebarActions" class="sidebar-actions"></div>
         </div>
         <div id="sidebarBody" class="sidebar-body"></div>
-      </aside>
+        </aside>
+      </div>
 
       <!-- Far Right: Activity Bar -->
       <nav class="activity-bar" aria-label="Activity Bar">

@@ -10,6 +10,7 @@ import {
   isTerminalCopyShortcut,
   isTerminalFindShortcut,
 } from './terminal_copy.mjs';
+import { vscodeXtermOptions } from './terminal_drawer.mjs';
 import { ci } from './codicons.mjs';
 
 const ANSI_STRIP_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
@@ -955,11 +956,7 @@ export function createSshTabController({
 
     const termSettings = getSettings?.() || {};
     const term = new Terminal({
-      allowProposedApi: true,
-      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-      fontSize: termSettings.terminalFontSize || 12.5,
-      lineHeight: 1.35,
-      cursorBlink: Boolean(termSettings.terminalCursorBlink),
+      ...vscodeXtermOptions(termSettings),
       scrollback: 5000,
       theme: currentXtermTheme(termSettings.terminalTheme),
     });
@@ -1309,7 +1306,7 @@ export function createSshTabController({
   }
 
   function applySettings(settings) {
-    const fontSize = settings?.terminalFontSize || 12.5;
+    const fontSize = settings?.terminalFontSize || 12;
     const cursorBlink = Boolean(settings?.terminalCursorBlink);
     const theme = currentXtermTheme(settings?.terminalTheme);
     for (const t of getAllSshTabs?.() || []) {
