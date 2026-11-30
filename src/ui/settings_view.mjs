@@ -11,8 +11,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   tabSize: 4,
   wordWrap: false,
   terminalTheme: 'auto',
-  terminalFontSize: 12.5,
+  // terminal.integrated.fontSize default on macOS (Menlo, line height 1)
+  terminalFontSize: 12,
   terminalCursorBlink: false,
+  terminalShellIntegration: true,
   dbQueryLimit: 100,
   autoCheckUpdates: true,
   showReloadPlugin: false,
@@ -32,7 +34,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   gitQuickDiff: true,
   gitBlameHover: true,
   // 2: editor matches Antigravity IDE (Monaco); the old 13.5px default moves to 12px once
-  settingsVersion: 2,
+  // 3: terminal matches the IDE's integrated terminal; the old 12.5px default moves to 12px once
+  settingsVersion: 3,
 });
 const COMMIT_LANGUAGES = new Set(['auto', 'en', 'id']);
 
@@ -48,56 +51,60 @@ const EXPLORER_BOOL_KEYS = [
 const INDENT_GUIDE_OPTIONS = new Set(['onHover', 'always', 'none']);
 
 export const TERMINAL_THEMES = Object.freeze({
+  // VS Code Dark Modern: terminal.background unset → panel.background; ANSI from terminalColorRegistry
   dark: {
-    label: 'Sidekick Dark',
+    label: 'Dark Modern (VS Code)',
     theme: {
-      background: '#1f1f1f',
+      background: '#181818',
       foreground: '#cccccc',
       cursor: '#cccccc',
-      cursorAccent: '#1f1f1f',
-      selectionBackground: 'rgba(0, 127, 212, 0.38)',
-      black: '#181818',
-      red: '#f14c4c',
-      green: '#73c991',
-      yellow: '#e2c08d',
-      blue: '#569cd6',
-      magenta: '#c586c0',
-      cyan: '#4ec9b0',
-      white: '#cccccc',
-      brightBlack: '#8c8c8c',
-      brightRed: '#f48771',
-      brightGreen: '#89d185',
-      brightYellow: '#dcdcaa',
-      brightBlue: '#79c0ff',
-      brightMagenta: '#d6a4d6',
-      brightCyan: '#6ad9c4',
-      brightWhite: '#ffffff',
+      cursorAccent: '#181818',
+      selectionBackground: '#264f78',
+      selectionInactiveBackground: '#264f7880',
+      black: '#000000',
+      red: '#cd3131',
+      green: '#0dbc79',
+      yellow: '#e5e510',
+      blue: '#2472c8',
+      magenta: '#bc3fbc',
+      cyan: '#11a8cd',
+      white: '#e5e5e5',
+      brightBlack: '#666666',
+      brightRed: '#f14c4c',
+      brightGreen: '#23d18b',
+      brightYellow: '#f5f543',
+      brightBlue: '#3b8eea',
+      brightMagenta: '#d670d6',
+      brightCyan: '#29b8db',
+      brightWhite: '#e5e5e5',
     },
   },
+  // VS Code Light Modern
   light: {
-    label: 'Sidekick Light',
+    label: 'Light Modern (VS Code)',
     theme: {
-      background: '#ffffff',
+      background: '#f8f8f8',
       foreground: '#3b3b3b',
-      cursor: '#111111',
-      cursorAccent: '#ffffff',
-      selectionBackground: 'rgba(0, 95, 184, 0.24)',
-      black: '#111111',
-      red: '#b31d28',
-      green: '#1b7f37',
-      yellow: '#895503',
-      blue: '#005fb8',
-      magenta: '#8250df',
-      cyan: '#0e7490',
-      white: '#616161',
-      brightBlack: '#616161',
-      brightRed: '#cf222e',
-      brightGreen: '#2da44e',
-      brightYellow: '#9a6700',
-      brightBlue: '#0969da',
-      brightMagenta: '#a475f9',
-      brightCyan: '#0891b2',
-      brightWhite: '#111111',
+      cursor: '#3b3b3b',
+      cursorAccent: '#f8f8f8',
+      selectionBackground: '#add6ff',
+      selectionInactiveBackground: '#add6ff80',
+      black: '#000000',
+      red: '#cd3131',
+      green: '#107c10',
+      yellow: '#949800',
+      blue: '#0451a5',
+      magenta: '#bc05bc',
+      cyan: '#0598bc',
+      white: '#555555',
+      brightBlack: '#666666',
+      brightRed: '#cd3131',
+      brightGreen: '#14ce14',
+      brightYellow: '#b5ba00',
+      brightBlue: '#0451a5',
+      brightMagenta: '#bc05bc',
+      brightCyan: '#0598bc',
+      brightWhite: '#a5a5a5',
     },
   },
   black: {
@@ -390,6 +397,10 @@ export function sanitizeSettings(raw) {
       typeof src.terminalCursorBlink === 'boolean'
         ? src.terminalCursorBlink
         : DEFAULT_SETTINGS.terminalCursorBlink,
+    terminalShellIntegration:
+      typeof src.terminalShellIntegration === 'boolean'
+        ? src.terminalShellIntegration
+        : DEFAULT_SETTINGS.terminalShellIntegration,
     dbQueryLimit: DB_LIMITS.has(dbQueryLimit) ? dbQueryLimit : DEFAULT_SETTINGS.dbQueryLimit,
     autoCheckUpdates:
       typeof src.autoCheckUpdates === 'boolean'
@@ -447,6 +458,9 @@ export function loadSettings(storage = safeLocalStorage()) {
   if (parsed && !(Number(parsed.settingsVersion) >= 2)) {
     if (Number(parsed.editorFontSize) === 13.5) next.editorFontSize = DEFAULT_SETTINGS.editorFontSize;
     if (Number(parsed.tabSize) === 2) next.tabSize = DEFAULT_SETTINGS.tabSize;
+  }
+  if (parsed && !(Number(parsed.settingsVersion) >= 3)) {
+    if (Number(parsed.terminalFontSize) === 12.5) next.terminalFontSize = DEFAULT_SETTINGS.terminalFontSize;
   }
   // Keep legacy sidekick:wordWrap in sync when settings JSON has not saved it yet
   if (parsed?.wordWrap === undefined && legacyWordWrap !== undefined) {
@@ -652,6 +666,13 @@ const SETTINGS_SCHEMA = [
         description: 'Enable blinking cursor in local terminal and SSH sessions.',
         type: 'toggle',
       },
+      {
+        key: 'terminalShellIntegration',
+        label: 'Shell Integration',
+        description:
+          "Load VS Code's shell integration in new zsh and bash terminals: command decorations, sticky scroll and ⌘↑ / ⌘↓ command navigation. Your own ~/.zshrc and ~/.bashrc still run first.",
+        type: 'toggle',
+      },
     ],
   },
   {
@@ -709,7 +730,7 @@ function renderTerminalPreviewHtml(settings) {
   const t = resolveXtermTheme(settings.terminalTheme, docTheme);
   const blinkCls = settings.terminalCursorBlink ? 'blink' : '';
   return `
-    <div id="settingsTermPreview" class="settings-term-preview" style="background:${esc(t.background)};color:${esc(t.foreground)};font-size:${Number(settings.terminalFontSize) || 12.5}px">
+    <div id="settingsTermPreview" class="settings-term-preview" style="background:${esc(t.background)};color:${esc(t.foreground)};font-size:${Number(settings.terminalFontSize) || 12}px">
       <div class="settings-term-line"><span style="color:${esc(t.green)}">➜</span> <span style="color:${esc(t.cyan)}">sidekick</span> <span style="color:${esc(t.blue)}">git:(</span><span style="color:${esc(t.red)}">main</span><span style="color:${esc(t.blue)}">)</span> npm test</div>
       <div class="settings-term-line"><span style="color:${esc(t.green)}">✔</span> <span style="color:${esc(t.foreground)}">68 passed</span> <span style="color:${esc(t.brightBlack)}">(1.6s)</span> · <span style="color:${esc(t.yellow)}">ssh prod</span> · <span style="color:${esc(t.magenta)}">zsh</span></div>
       <div class="settings-term-line"><span style="color:${esc(t.green)}">➜</span> <span style="color:${esc(t.cyan)}">sidekick</span> <span class="settings-term-cursor ${blinkCls}" style="background:${esc(t.cursor)}"></span></div>
