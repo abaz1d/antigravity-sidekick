@@ -7,6 +7,11 @@ editor colors and indents code exactly like the IDE:
   the installed extensions that contribute grammars (Svelte, Vue, Dart, Go …)
 - the Default Dark Modern / Light Modern color themes (resolved through their `include` chain)
 
+`shell-integration/` holds VS Code's terminal shell integration scripts (MIT, Microsoft) for zsh and
+bash. Sidekick's local terminal loads them the way VS Code does (a temporary `ZDOTDIR` for zsh,
+`--init-file` for bash) so the terminal can mark each command, show its exit status in the gutter and
+pin the running command at the top (sticky scroll). Your own `~/.zshrc` / `~/.bashrc` still load first.
+
 Regenerate after an IDE or extension update:
 
 ```sh
