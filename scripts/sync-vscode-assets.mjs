@@ -1,6 +1,7 @@
 // Copies the editor assets Antigravity IDE (a VS Code fork) ships — TextMate grammars, language
 // configurations and the Default Dark/Light Modern themes — into vendor/vscode/assets.json.gz, so the
-// Monaco editor in Sidekick tokenizes and colors code exactly like the IDE.
+// Monaco editor in Sidekick tokenizes and colors code exactly like the IDE. It also copies VS Code's
+// terminal shell integration scripts into vendor/vscode/shell-integration/.
 //
 //   node scripts/sync-vscode-assets.mjs ["/Applications/Antigravity IDE.app"] [~/.antigravity-ide/extensions]
 //
@@ -8,7 +9,7 @@
 // built-in ones, as they do in the IDE.
 //
 // The build only reads the vendored file; the IDE does not need to be installed to build Sidekick.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
@@ -160,3 +161,13 @@ console.log(
   `vendor/vscode/assets.json.gz: ${assets.languages.length} languages, ${Object.keys(grammars).length} grammars, ` +
     `${(json.length / 1024).toFixed(0)} KB raw from ${assets.source.product} ${assets.source.version}`,
 );
+
+// VS Code's shell integration scripts (prompt / command / exit code markers for the terminal)
+const siSrc = join(appDir, 'out/vs/workbench/contrib/terminal/common/scripts');
+const siOut = join(outDir, 'shell-integration');
+const siFiles = ['shellIntegration-rc.zsh', 'shellIntegration-env.zsh', 'shellIntegration-profile.zsh', 'shellIntegration-login.zsh', 'shellIntegration-bash.sh'];
+if (siFiles.every((f) => existsSync(join(siSrc, f)))) {
+  mkdirSync(siOut, { recursive: true });
+  for (const f of siFiles) copyFileSync(join(siSrc, f), join(siOut, f));
+  console.log(`vendor/vscode/shell-integration: ${siFiles.length} scripts`);
+}

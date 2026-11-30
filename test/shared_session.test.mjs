@@ -49,6 +49,25 @@ test('UI session revisions: bump only on change, remember the writer, hide bookk
 
     // Projects are independent
     assert.equal(store.getUiSessionState('/Users/me/other').rev, 0);
+
+    // Stale expectedRev from another panel returns conflict instead of overwriting newer tab closures
+    const revBefore = store.getUiSessionState(WS).rev;
+    store.saveUiSession(WS, { activeView: 'explorer', openTabs: [{ kind: 'file', workspace: WS, relPath: 'a.ts' }] }, { writer: 'panel-A' });
+    const conflict = store.saveUiSession(
+      WS,
+      {
+        activeView: 'explorer',
+        openTabs: [
+          { kind: 'file', workspace: WS, relPath: 'a.ts' },
+          { kind: 'file', workspace: WS, relPath: 'b.ts' },
+        ],
+      },
+      { writer: 'panel-B', expectedRev: revBefore },
+    );
+    assert.equal(conflict.conflict, true);
+    assert.equal(conflict.changed, false);
+    assert.equal(conflict.rev, revBefore + 1);
+    assert.equal(store.getUiSession(WS).openTabs.length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

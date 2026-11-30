@@ -149,7 +149,7 @@ import {
   renameWorkspaceEntry,
   writeWorkspaceFile,
 } from './file_editor.mjs';
-import { DbConnectionStore, DbManager } from './db.mjs';
+import { DbConnectionStore, DbHistoryStore, DbManager } from './db.mjs';
 import {
   dockerContainerAction,
   getDockerLogs,
@@ -756,6 +756,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
   const tunnelStore = new TunnelStore(dataDir);
   const dbStore = new DbConnectionStore(dataDir);
   const dbManager = new DbManager(dbStore);
+  const dbHistory = new DbHistoryStore(dataDir);
   const termManager = extTermManager || new TerminalManager();
   const wsApiManager = new WsClientManager();
   termManager.registerUpgradeHandler('/ws-api', (url, wss, req, socket, head) => {
@@ -1983,11 +1984,15 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
       },
       _meta: APP_ONLY_META,
     },
-    async ({ action, workspace, instanceId = null, knownRev = 0, session } = {}) => {
+    async ({ action, workspace, instanceId = null, knownRev, session } = {}) => {
       try {
         if (action === 'save') {
-          const res = stateStore.saveUiSession(workspace, session, { writer: instanceId });
-          return okResult(res.changed ? 'Session saved' : 'Session unchanged', res);
+          const expectedRev = typeof knownRev === 'number' && Number.isFinite(knownRev) ? knownRev : null;
+          const res = stateStore.saveUiSession(workspace, session, { writer: instanceId, expectedRev });
+          return okResult(
+            res.conflict ? 'Session conflict' : res.changed ? 'Session saved' : 'Session unchanged',
+            res,
+          );
         }
         const cur = stateStore.getUiSessionState(workspace);
         const newer = cur.rev > (Number(knownRev) || 0) && cur.writer !== instanceId;
@@ -2736,6 +2741,8 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         quickInput: z.string().optional(),
         host: sshHostInputSchema.optional(),
         title: z.string().optional(),
+        shell: z.string().max(200).optional(),
+        shellIntegration: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -2752,6 +2759,8 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
       quickInput,
       host,
       title,
+      shell,
+      shellIntegration = true,
     }) => {
       try {
         let resolvedHost = host || null;
@@ -2774,6 +2783,8 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           rows,
           host: resolvedHost,
           title,
+          shell,
+          shellIntegration,
         });
         if (resolvedHost && resolvedHost.id) hostStore.markUsed(resolvedHost.id);
         return okResult(`Opened terminal ${data.title}`, data);
@@ -3367,7 +3378,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
     {
       title: 'Database Monitor',
       description:
-        'Auto-detect .env / SQLite databases, manage saved connections, list tables & schemas, preview/filter rows, edit table data (insert/update/delete by primary key), and run SQL queries (UI internal helper).',
+        'Auto-detect .env / SQLite databases, manage saved connections, list tables/collections & schemas, preview/filter rows or documents, edit data (SQL rows by primary key, MongoDB documents by _id, Redis keys), and run SQL / mongosh / Redis commands (UI internal helper).',
       inputSchema: {
         action: z.enum([
           'list_connections',
@@ -3387,13 +3398,49 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           'redis_monitor_start',
           'redis_monitor_poll',
           'redis_monitor_stop',
+          'redis_select_db',
+          'redis_info',
+          'table_structure',
+          'table_action',
+          'apply_changes',
+          'run_script',
+          'mongo_action',
+          'set_conn_prefs',
+          'history_list',
+          'history_clear',
+          'saved_query_save',
+          'saved_query_delete',
           'disconnect',
         ]),
         workspaces: z.array(z.string()).optional(),
         connId: z.string().optional(),
         id: z.string().optional(),
         label: z.string().optional(),
-        driver: z.enum(['postgres', 'sqlite', 'mysql', 'redis']).optional(),
+        driver: z.enum(['postgres', 'sqlite', 'mysql', 'redis', 'mongodb']).optional(),
+        srv: z.boolean().optional(),
+        options: z.union([z.string(), z.record(z.string(), z.any())]).optional(),
+        readOnly: z.boolean().optional(),
+        envTag: z.enum(['', 'local', 'dev', 'staging', 'production']).optional(),
+        name: z.string().optional(),
+        kind: z.string().optional(),
+        cascade: z.boolean().optional(),
+        changes: z
+          .array(z.object({ pkFilter: z.record(z.string(), z.any()), values: z.record(z.string(), z.any()) }))
+          .max(500)
+          .optional(),
+        mongoDb: z.string().optional(),
+        query: z.string().optional(),
+        projection: z.string().optional(),
+        sort: z.string().optional(),
+        doc: z.string().optional(),
+        docId: z.any().optional(),
+        ids: z.array(z.any()).max(500).optional(),
+        keys: z.string().optional(),
+        pipeline: z.string().optional(),
+        text: z.string().optional(),
+        confirm: z.string().optional(),
+        db: z.union([z.string(), z.number()]).optional(),
+        mongoOp: z.string().optional(),
         uri: z.string().optional(),
         host: z.string().optional(),
         port: z.number().int().optional(),
@@ -3404,11 +3451,11 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         ssl: z.boolean().optional(),
         sslRejectUnauthorized: z.boolean().optional(),
         filePath: z.string().optional(),
-        format: z.enum(['uri', 'pgadmin', 'dbeaver']).optional(),
+        format: z.enum(['uri', 'pgadmin', 'dbeaver', 'json', 'ndjson', 'canonical']).optional(),
         rawText: z.string().optional(),
         schema: z.string().optional(),
         table: z.string().optional(),
-        op: z.enum(['set_ttl', 'rename_key', 'delete_key', 'create_key']).optional(),
+        op: z.string().optional(),
         newKey: z.string().optional(),
         ttl: z.number().int().nullable().optional(),
         keyType: z.enum(['string', 'hash', 'list', 'set', 'zset']).optional(),
@@ -3452,7 +3499,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           return okResult(`Found ${data.connections.length} database connection(s)`, data);
         }
         if (args.action === 'save_connection') {
-          const saved = dbStore.saveConnection(args);
+          const saved = dbStore.saveConnection({ ...args, options: typeof args.options === 'string' ? args.options : '' });
           await dbManager.disconnect(saved.id);
           const data = dbManager.listConnections(ws);
           return okResult(`Saved connection ${saved.label}`, { saved, ...data });
@@ -3479,6 +3526,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           const res = await dbManager.listTables(args.connId || '', ws, {
             pattern: args.pattern,
             maxKeys: args.maxKeys,
+            database: args.mongoDb || '',
           });
           return okResult(`Loaded ${res.tables.length} table(s)`, res);
         }
@@ -3501,18 +3549,115 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
               orderBy: args.orderBy || '',
               orderDir: args.orderDir || 'ASC',
               filters: args.filters || [],
+              query: args.query || '',
+              projection: args.projection || '',
+              sort: args.sort || '',
             },
             ws,
           );
           return okResult(`Previewed ${res.rowCount} row(s) from ${res.table}`, res);
         }
-        if (args.action === 'run_query') {
-          const res = await dbManager.runQuery(
+        if (args.action === 'run_query' || args.action === 'run_script') {
+          const t0 = Date.now();
+          const params = { sql: args.sql || '', limit: args.limit, readOnly: Boolean(args.readOnly), mongoDb: args.mongoDb || '' };
+          try {
+            const res =
+              args.action === 'run_script'
+                ? await dbManager.runScript(args.connId || '', params, ws)
+                : await dbManager.runQuery(args.connId || '', params, ws);
+            const failed = res.results?.find((r) => r.error);
+            dbHistory.add(args.connId || '', {
+              sql: args.sql,
+              ok: !failed,
+              durationMs: res.durationMs,
+              rows: res.results ? res.results.length : (res.rowCount ?? null),
+              error: failed?.error,
+              db: args.mongoDb || res.db || null,
+            });
+            return okResult(
+              args.action === 'run_script' ? `Ran ${res.results.length} of ${res.statements} statement(s) (${res.durationMs} ms)` : `Query ${res.command} (${res.durationMs} ms)`,
+              res,
+            );
+          } catch (err) {
+            dbHistory.add(args.connId || '', { sql: args.sql, ok: false, durationMs: Date.now() - t0, error: err.message, db: args.mongoDb || null });
+            throw err;
+          }
+        }
+        if (args.action === 'table_structure') {
+          const res = await dbManager.getTableStructure(args.connId || '', { schema: args.schema || 'public', table: args.table || '' }, ws);
+          return okResult(`Loaded structure of ${res.table}`, res);
+        }
+        if (args.action === 'table_action') {
+          const res = await dbManager.tableAction(
             args.connId || '',
-            { sql: args.sql || '', limit: args.limit },
+            { op: args.op || '', schema: args.schema || 'public', table: args.table || '', kind: args.kind || 'table', cascade: Boolean(args.cascade) },
             ws,
           );
-          return okResult(`Query ${res.command} (${res.durationMs} ms)`, res);
+          return okResult(`${res.op} ${res.table} completed`, res);
+        }
+        if (args.action === 'apply_changes') {
+          const res = await dbManager.applyChanges(
+            args.connId || '',
+            { schema: args.schema || 'public', table: args.table || '', changes: args.changes || [] },
+            ws,
+          );
+          return okResult(`Saved ${res.affected} row(s) in ${res.table}`, res);
+        }
+        if (args.action === 'mongo_action') {
+          const res = await dbManager.mongoAction(
+            args.connId || '',
+            {
+              op: args.mongoOp || args.op || '',
+              schema: args.schema || args.mongoDb || '',
+              table: args.table || '',
+              doc: args.doc,
+              docId: args.docId,
+              ids: args.ids,
+              field: args.field,
+              value: args.value,
+              query: args.query,
+              sort: args.sort,
+              keys: args.keys,
+              options: typeof args.options === 'object' ? args.options : {},
+              name: args.name,
+              newName: args.newKey || args.name,
+              pipeline: args.pipeline,
+              limit: args.limit,
+              format: args.format,
+              text: args.text,
+              confirm: args.confirm,
+            },
+            ws,
+          );
+          return okResult(`MongoDB ${res.op} completed`, res);
+        }
+        if (args.action === 'set_conn_prefs') {
+          const res = dbManager.setConnectionPrefs(args.connId || '', { readOnly: args.readOnly, envTag: args.envTag }, ws);
+          const data = dbManager.listConnections(ws);
+          return okResult('Updated connection settings', { ...res, ...data });
+        }
+        if (args.action === 'redis_select_db') {
+          const res = await dbManager.redisSelectDb(args.connId || '', { db: args.db }, ws);
+          return okResult(`Switched to db${res.database}`, res);
+        }
+        if (args.action === 'redis_info') {
+          const res = await dbManager.redisInfo(args.connId || '', ws);
+          return okResult('Loaded Redis server info', res);
+        }
+        if (args.action === 'history_list') {
+          return okResult('Loaded query history', dbHistory.list(args.connId || ''));
+        }
+        if (args.action === 'history_clear') {
+          return okResult('Cleared query history', dbHistory.clear(args.connId || ''));
+        }
+        if (args.action === 'saved_query_save') {
+          return okResult(
+            'Saved query',
+            dbHistory.saveQuery({ id: args.id, name: args.name, sql: args.sql, connId: args.connId || null, driver: args.driver || '' }),
+          );
+        }
+        if (args.action === 'saved_query_delete') {
+          return okResult('Deleted saved query', dbHistory.deleteQuery(args.id || '', args.connId || ''));
         }
         if (args.action === 'update_cell') {
           const res = await dbManager.updateCell(
@@ -3713,7 +3858,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
     {
       title: 'Inspect Databases (Read-Only)',
       description:
-        'Read-only inspection of PostgreSQL, MySQL/MariaDB, Redis, and SQLite databases auto-detected from workspace .env/files or saved in Sidekick. Supports listing connections (without secrets), listing tables/keys, reading schemas, previewing rows, and running read-only SQL/Redis queries.',
+        'Read-only inspection of PostgreSQL, MySQL/MariaDB, MongoDB, Redis, and SQLite databases auto-detected from workspace .env/files or saved in Sidekick. Supports listing connections (without secrets), listing tables/collections/keys, reading schemas (MongoDB: sampled fields + indexes), previewing rows/documents, and running read-only SQL, mongosh (find/aggregate/count/distinct) or Redis queries.',
       inputSchema: {
         action: z.enum([
           'list_connections',
@@ -3726,12 +3871,13 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         workspaces: z.array(z.string()).optional().describe('Optional list of workspace paths.'),
         connId: z.string().optional().describe('Connection ID returned by list_connections.'),
         schema: z.string().optional(),
-        table: z.string().optional().describe('Table name (SQL) or key name (Redis).'),
+        table: z.string().optional().describe('Table name (SQL), collection name (MongoDB, with schema = database) or key name (Redis).'),
         limit: z.number().int().optional(),
         offset: z.number().int().optional(),
         orderBy: z.string().optional(),
         orderDir: z.enum(['ASC', 'DESC']).optional(),
-        sql: z.string().optional().describe('Read-only SQL query (SELECT/WITH/SHOW/EXPLAIN/DESCRIBE) or read-only Redis command.'),
+        sql: z.string().optional().describe('Read-only SQL query (SELECT/WITH/SHOW/EXPLAIN/DESCRIBE), read-only mongosh command (e.g. db.users.find({ active: true }).limit(20)) or read-only Redis command.'),
+        mongoDb: z.string().optional().describe('MongoDB database for run_query (defaults to the connection database).'),
       },
     },
     async (args) => {
@@ -3775,7 +3921,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         if (args.action === 'run_query') {
           const res = await dbManager.runQuery(
             args.connId || '',
-            { sql: args.sql || '', limit: args.limit ?? 100, readOnly: true },
+            { sql: args.sql || '', limit: args.limit ?? 100, readOnly: true, mongoDb: args.mongoDb || '' },
             ws,
           );
           return modelResult(`Read-only ${res.command} returned ${res.rowCount} row(s) (${res.durationMs} ms)`, res);

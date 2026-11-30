@@ -88,7 +88,10 @@ test('SSH, Terminal, and Snippets templates expose Copy buttons', () => {
   const html = readFileSync(new URL('../src/ui/template.html', import.meta.url), 'utf-8');
   const appJs = readFileSync(new URL('../src/ui/app.mjs', import.meta.url), 'utf-8');
   const hostsJs = readFileSync(new URL('../src/ui/hosts_sftp.mjs', import.meta.url), 'utf-8');
-  assert.ok(html.includes('id="btnTermCopy"'));
+  const drawerJs = readFileSync(new URL('../src/ui/terminal_drawer.mjs', import.meta.url), 'utf-8');
+  // Terminal copy lives in the panel's "Views and More Actions..." menu, as in VS Code
+  assert.ok(html.includes('id="btnTermMore"'));
+  assert.ok(drawerJs.includes("label: 'Copy All Output'"));
   assert.ok(appJs.includes('id="btnSshCopy"'));
   assert.ok(hostsJs.includes('data-snip-copy='));
   assert.ok(hostsJs.includes('data-host-copy='));

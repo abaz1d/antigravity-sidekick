@@ -3124,15 +3124,30 @@ export class WorkspaceStateStore {
     return { session, rev: Number(_rev) || 0, writer: typeof _writer === 'string' ? _writer : null };
   }
 
-  saveUiSession(workspace, session, { writer = null } = {}) {
+  saveUiSession(workspace, session, { writer = null, expectedRev = null } = {}) {
     if (!workspace) return { rev: 0, changed: false };
     const clean = sanitizeUiSession(session);
     const current = this.getUiSessionState(workspace);
     if (!clean) return { rev: current.rev, changed: false };
+    const writerNorm = typeof writer === 'string' ? writer.slice(0, 64) : null;
+    if (
+      typeof expectedRev === 'number' &&
+      Number.isFinite(expectedRev) &&
+      current.rev > expectedRev &&
+      current.writer !== writerNorm
+    ) {
+      return {
+        conflict: true,
+        changed: false,
+        rev: current.rev,
+        writer: current.writer,
+        session: current.session,
+      };
+    }
     if (JSON.stringify(current.session) === JSON.stringify(clean)) return { rev: current.rev, changed: false };
     const all = this._loadUiSessions();
     const rev = current.rev + 1;
-    all[workspace] = { ...clean, _rev: rev, _writer: typeof writer === 'string' ? writer.slice(0, 64) : null, _at: Date.now() };
+    all[workspace] = { ...clean, _rev: rev, _writer: writerNorm, _at: Date.now() };
     try {
       mkdirSync(this.dataDir, { recursive: true });
       const tmp = `${this.uiSessionFile}.${process.pid}.tmp`;

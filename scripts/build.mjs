@@ -40,7 +40,7 @@ const jsBuild = await esbuild.build({
 
 const bundledJs = jsBuild.outputFiles[0].text;
 const xtermCss = readFileSync(join(root, 'node_modules/@xterm/xterm/css/xterm.css'), 'utf-8');
-const cssParts = ['src/ui/icon_fonts.css', 'src/ui/file_icons.css', 'src/ui/styles.css', 'src/ui/vscode_parity.css', 'src/ui/explorer.css', 'src/ui/search.css', 'src/ui/git.css', 'src/ui/editor.css'].map((f) =>
+const cssParts = ['src/ui/icon_fonts.css', 'src/ui/file_icons.css', 'src/ui/styles.css', 'src/ui/vscode_parity.css', 'src/ui/explorer.css', 'src/ui/search.css', 'src/ui/git.css', 'src/ui/editor.css', 'src/ui/terminal.css'].map((f) =>
   readFileSync(join(root, f), 'utf-8'),
 );
 const css = [xtermCss, ...cssParts].join('\n');
