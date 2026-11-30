@@ -1,0 +1,489 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { JSDOM } from 'jsdom';
+import {
+  DbConnectionStore,
+  DbHistoryStore,
+  DbManager,
+  discoverWorkspaceConnections,
+  loadSqliteModule,
+  parseConnectionUri,
+  splitMongoScript,
+} from '../src/db.mjs';
+import {
+  buildMongoUri,
+  inferSchema,
+  isDestructiveMongoPlan,
+  isReadOnlyMongoPlan,
+  parseImportDocuments,
+  parseMongoCommand,
+  parseShellValue,
+} from '../src/mongo.mjs';
+import {
+  analyzeSqlStatements,
+  buildInsertStatements,
+  buildSqlTemplate,
+  formatSql,
+  referencedTables,
+  splitSqlWithRanges,
+  statementAtOffset,
+} from '../src/ui/db_sql_tools.mjs';
+import { inlineShell, toShell } from '../src/ui/mongo_view.mjs';
+import { createDbController } from '../src/ui/db_view.mjs';
+
+const { DatabaseSync } = await loadSqliteModule();
+
+test('mongosh parser: literals, BSON helpers, command chains, read-only and destructive detection', () => {
+  const v = parseShellValue(
+    `{ _id: ObjectId("64b7f0c2a1b2c3d4e5f60718"), name: /^ab/i, age: { $gte: -18, $lt: 6.5e1 }, 'a.b': "x\\"y", tags: ['a', "b",], at: ISODate("2024-01-02T03:04:05Z"), n: NumberLong("9007199254740993"), ok: true, nil: null }`,
+  );
+  assert.deepEqual(v._id, { $oid: '64b7f0c2a1b2c3d4e5f60718' });
+  assert.deepEqual(v.name, { $regularExpression: { pattern: '^ab', options: 'i' } });
+  assert.deepEqual(v.age, { $gte: -18, $lt: 65 });
+  assert.equal(v['a.b'], 'x"y');
+  assert.deepEqual(v.tags, ['a', 'b']);
+  assert.deepEqual(v.at, { $date: '2024-01-02T03:04:05.000Z' });
+  assert.deepEqual(v.n, { $numberLong: '9007199254740993' });
+  assert.throws(() => parseShellValue('{ a: foo }'), /Unknown identifier/);
+  assert.throws(() => parseShellValue('{ a: process.exit(1) }'), /not allowed/);
+  assert.deepEqual(parseShellValue('', {}), {});
+
+  const find = parseMongoCommand('db.users.find({ active: true }, { name: 1 }).sort({ age: -1 }).limit(5);');
+  assert.equal(find.collection, 'users');
+  assert.equal(find.method, 'find');
+  assert.deepEqual(find.cursor.map((c) => c.name), ['sort', 'limit']);
+  assert.equal(parseMongoCommand('db.getCollection("my.coll").aggregate([{ $match: {} }])').collection, 'my.coll');
+  assert.equal(parseMongoCommand("db.getSiblingDB('shop').orders.countDocuments({})").db, 'shop');
+  assert.equal(parseMongoCommand('db.system.profile.find()').collection, 'system.profile');
+  assert.deepEqual(parseMongoCommand('show dbs'), { kind: 'show', what: 'dbs' });
+  assert.deepEqual(parseMongoCommand('use shop;'), { kind: 'use', db: 'shop' });
+  assert.throws(() => parseMongoCommand('users.find()'), /must start with "db\./);
+
+  const delAll = parseMongoCommand('db.users.deleteMany({})');
+  assert.equal(isReadOnlyMongoPlan(delAll), false);
+  assert.equal(isDestructiveMongoPlan(delAll), true);
+  assert.equal(isDestructiveMongoPlan(parseMongoCommand('db.users.deleteMany({ a: 1 })')), false);
+  assert.equal(isReadOnlyMongoPlan(parseMongoCommand('db.a.aggregate([{ $out: "x" }])')), false);
+  assert.equal(isReadOnlyMongoPlan(parseMongoCommand('db.a.find({}).limit(2)')), true);
+  assert.equal(isReadOnlyMongoPlan(parseMongoCommand('db.runCommand({ ping: 1 })')), true);
+  assert.equal(isReadOnlyMongoPlan(parseMongoCommand('db.runCommand({ drop: "x" })')), false);
+
+  assert.deepEqual(splitMongoScript('use shop\ndb.orders.find({\n  a: 1\n})\n  .limit(2)\n// note\ndb.orders.countDocuments({}); db.x.drop()'), [
+    'use shop',
+    'db.orders.find({\n  a: 1\n})\n  .limit(2)',
+    'db.orders.countDocuments({})',
+    'db.x.drop()',
+  ]);
+  assert.deepEqual(parseImportDocuments('{"a":1}\n{"a":2}'), [{ a: 1 }, { a: 2 }]);
+  assert.deepEqual(parseImportDocuments('[{ a: 1 }, { b: ObjectId("64b7f0c2a1b2c3d4e5f60718") }]')[1], { b: { $oid: '64b7f0c2a1b2c3d4e5f60718' } });
+
+  const fields = inferSchema([{ a: 1, b: { c: 'x' } }, { a: 's', d: null }]);
+  assert.deepEqual(fields.find((f) => f.path === 'a').types.sort(), ['int', 'string']);
+  assert.equal(fields.find((f) => f.path === 'b.c').presence, 50);
+
+  // Round trip: relaxed EJSON -> mongosh text -> EJSON
+  const doc = { _id: { $oid: '64b7f0c2a1b2c3d4e5f60718' }, at: { $date: '2024-01-02T03:04:05.000Z' }, n: { $numberLong: '12' }, tags: ['a'], nested: { 'odd key': 1 } };
+  assert.equal(inlineShell(doc._id), 'ObjectId("64b7f0c2a1b2c3d4e5f60718")');
+  assert.deepEqual(parseShellValue(toShell(doc)), doc);
+});
+
+test('MongoDB URIs, .env discovery and saved connections', () => {
+  const srv = parseConnectionUri('mongodb+srv://u:p%40ss@cluster0.abc.mongodb.net/app?retryWrites=true&w=majority');
+  assert.equal(srv.driver, 'mongodb');
+  assert.equal(srv.srv, true);
+  assert.equal(srv.ssl, true);
+  assert.equal(srv.password, 'p@ss');
+  assert.equal(buildMongoUri(srv), 'mongodb+srv://u:p%40ss@cluster0.abc.mongodb.net/app?retryWrites=true&w=majority');
+  const rs = parseConnectionUri('mongodb://h1:27017,h2:27018/x?replicaSet=rs0');
+  assert.equal(rs.host, 'h1:27017,h2:27018');
+  assert.equal(buildMongoUri(rs), 'mongodb://h1:27017,h2:27018/x?replicaSet=rs0');
+
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-mongo-env-'));
+  try {
+    writeFileSync(join(ws, '.env'), 'MONGODB_URI=mongodb://app:secret@localhost:27017/shop?authSource=admin\nMONGO_HOST=10.0.0.5\nMONGO_DB=analytics\nMONGO_USER=ro\nMONGO_PASSWORD=pw\n');
+    const found = discoverWorkspaceConnections([ws]).filter((c) => c.driver === 'mongodb');
+    assert.equal(found.length, 2);
+    assert.equal(found[0].database, 'shop');
+    assert.equal(found[0].options, 'authSource=admin');
+    assert.equal(found[1].host, '10.0.0.5');
+    assert.equal(found[1].options, 'authSource=admin');
+
+    const store = new DbConnectionStore(ws);
+    const saved = store.saveConnection({ driver: 'mongodb', host: 'h1:27017,h2:27017', database: 'app', options: '?replicaSet=rs0', readOnly: true, envTag: 'production' });
+    assert.equal(saved.port, 0);
+    assert.equal(saved.options, 'replicaSet=rs0');
+    assert.equal(saved.readOnly, true);
+    assert.equal(saved.envTag, 'production');
+    assert.equal(store.listSaved()[0].envTag, 'production');
+    assert.throws(() => store.saveConnection({ driver: 'couch', host: 'x' }), /Driver must be/);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('SQL helpers: statement at cursor, formatter, danger analysis, INSERT generation, templates', () => {
+  const sql = "select a from t where x = 'a;b'; -- c\nupdate t set a=1;\n delete from z where id = 3";
+  const parts = splitSqlWithRanges(sql);
+  assert.equal(parts.length, 3);
+  assert.equal(statementAtOffset(sql, sql.indexOf('update') + 2).text.endsWith('update t set a=1'), true);
+  assert.match(formatSql('select a, b from users u left join p on p.u = u.id where a = 1 and b = 2'), /^SELECT a,\n {2}b\nFROM users u\nLEFT JOIN p ON p.u = u.id\nWHERE a = 1\n {2}AND b = 2;$/);
+  assert.equal(formatSql('select a -- note\nfrom b'), 'SELECT a -- note\nFROM b;');
+  const a = analyzeSqlStatements(parts.map((p) => p.text));
+  assert.equal(a.writes, 2);
+  assert.equal(a.dangers.length, 1);
+  assert.match(a.dangers[0], /UPDATE without WHERE/);
+  assert.equal(analyzeSqlStatements(['with x as (select 1) select * from x']).writes, 0);
+  assert.equal(analyzeSqlStatements(['DROP TABLE a']).dangers.length, 1);
+  assert.deepEqual(referencedTables('select * from public.users u join "Posts" as p on 1=1'), [
+    { schema: 'public', table: 'users', alias: 'u' },
+    { schema: null, table: 'Posts', alias: 'p' },
+  ]);
+  assert.equal(buildInsertStatements('mysql', '`t`', ['a', 'b'], [[1, "it's \\ x"]]), "INSERT INTO `t` (`a`, `b`) VALUES (1, 'it''s \\\\ x');");
+  assert.equal(buildInsertStatements('postgres', '"t"', ['a'], [[null]]), 'INSERT INTO "t" ("a") VALUES (NULL);');
+  const cols = [
+    { name: 'id', isPk: true, autoIncrement: true },
+    { name: 'email' },
+  ];
+  assert.equal(buildSqlTemplate('update', 'postgres', 'public', 'users', cols), 'UPDATE "public"."users"\nSET\n  "email" = $1\nWHERE "id" = $2;');
+  assert.equal(buildSqlTemplate('insert', 'mysql', 'shop', 'users', cols), 'INSERT INTO `shop`.`users` (`email`)\nVALUES (?);');
+  assert.equal(buildSqlTemplate('delete', 'sqlite', 'main', 'users', cols), 'DELETE FROM "users"\nWHERE "id" = ?;');
+});
+
+test('DbManager SQL extras on SQLite: structure, table actions, staged edits, scripts, read-only lock, history', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sidekick-db-plus-'));
+  const file = join(dir, 'app.sqlite');
+  const raw = new DatabaseSync(file);
+  raw.exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT);
+    CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, title TEXT);
+    CREATE INDEX idx_posts_user ON posts(user_id);
+    CREATE VIEW v_users AS SELECT id, email FROM users;
+    INSERT INTO users (email, name) VALUES ('a@x', 'A'), ('b@x', 'B');
+    INSERT INTO posts (user_id, title) VALUES (1, 'hello');`);
+  raw.close();
+  const store = new DbConnectionStore(dir);
+  const mgr = new DbManager(store);
+  try {
+    const { id } = store.saveConnection({ driver: 'sqlite', filePath: file, label: 'app' });
+    const usersSt = await mgr.getTableStructure(id, { table: 'users' });
+    assert.ok(usersSt.indexes.some((i) => i.primary && i.columns.includes('id')));
+    assert.ok(usersSt.indexes.some((i) => i.unique && i.columns.includes('email')));
+    assert.equal(usersSt.referencedBy[0].table, 'posts');
+    assert.match(usersSt.ddl, /CREATE TABLE users/);
+    const postsSt = await mgr.getTableStructure(id, { table: 'posts' });
+    assert.equal(postsSt.foreignKeys[0].refTable, 'users');
+    assert.equal(postsSt.foreignKeys[0].onDelete, 'CASCADE');
+    assert.match(postsSt.ddl, /CREATE INDEX idx_posts_user/);
+
+    assert.equal((await mgr.tableAction(id, { op: 'count', table: 'users' })).count, 2);
+
+    const applied = await mgr.applyChanges(id, {
+      table: 'users',
+      changes: [
+        { pkFilter: { id: 1 }, values: { name: 'AA' } },
+        { pkFilter: { id: 2 }, values: { name: 'BB' } },
+      ],
+    });
+    assert.equal(applied.affected, 2);
+    // Second change violates UNIQUE: the whole batch must roll back
+    await assert.rejects(
+      mgr.applyChanges(id, { table: 'users', changes: [{ pkFilter: { id: 1 }, values: { name: 'ZZ' } }, { pkFilter: { id: 2 }, values: { email: 'a@x' } }] }),
+      /UNIQUE/,
+    );
+    assert.deepEqual((await mgr.runQuery(id, { sql: 'SELECT name FROM users ORDER BY id' })).rows, [['AA'], ['BB']]);
+
+    const script = await mgr.runScript(id, { sql: "SELECT 1 AS a; UPDATE users SET name = 'q' WHERE id = 99; SELECT * FROM nope; SELECT 2" });
+    assert.equal(script.statements, 4);
+    assert.equal(script.results.length, 3);
+    assert.equal(script.results[1].rowCount, 0);
+    assert.match(script.results[2].error, /no such table/);
+
+    store.setPrefs(id, { readOnly: true, envTag: 'production' });
+    const listed = mgr.listConnections([]).connections.find((c) => c.id === id);
+    assert.equal(listed.readOnly, true);
+    assert.equal(listed.envTag, 'production');
+    await assert.rejects(mgr.runQuery(id, { sql: 'DELETE FROM users' }), /read-only/);
+    await assert.rejects(mgr.tableAction(id, { op: 'drop', table: 'posts' }), /read-only/);
+    await assert.rejects(mgr.updateRow(id, { table: 'users', values: { name: 'x' }, pkFilter: { id: 1 } }), /read-only/);
+    assert.equal((await mgr.runQuery(id, { sql: 'SELECT COUNT(*) FROM users' })).rows[0][0], 2);
+    store.setPrefs(id, { readOnly: false, envTag: '' });
+
+    assert.equal((await mgr.tableAction(id, { op: 'truncate', table: 'posts' })).sql, 'DELETE FROM "posts"');
+    await mgr.tableAction(id, { op: 'drop', table: 'v_users', kind: 'view' });
+    assert.ok(!(await mgr.listTables(id)).tables.some((t) => t.name === 'v_users'));
+
+    const h = new DbHistoryStore(dir);
+    h.add(id, { sql: 'SELECT 1', ok: true, durationMs: 3 });
+    h.add(id, { sql: 'SELECT 2', ok: false, error: 'boom' });
+    h.add(id, { sql: 'SELECT 1', ok: true });
+    assert.deepEqual(h.list(id).history.map((x) => x.sql), ['SELECT 1', 'SELECT 2']);
+    const saved = h.saveQuery({ name: 'all users', sql: 'SELECT * FROM users', connId: id });
+    assert.equal(saved.saved[0].name, 'all users');
+    assert.equal(new DbHistoryStore(dir).list(id).saved.length, 1);
+    assert.equal(h.deleteQuery(saved.saved[0].id, id).saved.length, 0);
+  } finally {
+    await mgr.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function withDom(fn) {
+  const dom = new JSDOM('<!doctype html><html><body><div id="side"></div><div id="viewer"></div></body></html>');
+  const prev = { document: globalThis.document, CSS: globalThis.CSS };
+  globalThis.document = dom.window.document;
+  globalThis.CSS = { escape: (s) => String(s).replace(/([^\w-])/g, '\\$1') };
+  return Promise.resolve(fn(dom.window.document)).finally(() => {
+    globalThis.document = prev.document;
+    globalThis.CSS = prev.CSS;
+  });
+}
+
+function makeCtrl(callTool, extra = {}) {
+  const views = { viewer: null, side: null };
+  let ctrl;
+  const toasts = [];
+  ctrl = createDbController({
+    callTool,
+    ICONS: { chevronDown: 'v', chevronRight: '>', refresh: 'r' },
+    getWorkspaces: () => [],
+    showToast: (m, kind) => toasts.push([m, kind]),
+    openDbTableTabInWorkbench: extra.openTable || (() => null),
+    openDbQueryTabInWorkbench: extra.openQuery || (() => null),
+    closeDbTabsForConnection: () => {},
+    rerenderSidebar: () => views.side && ctrl.renderDbSidebarBody(views.side),
+    rerenderViewer: () => views.viewer && views.viewer(),
+  });
+  return { ctrl, views, toasts };
+}
+
+test('UI: SQL table staged edits, structure view and destructive-query confirmation', async () => {
+  await withDom(async (doc) => {
+    const viewerEl = doc.getElementById('viewer');
+    const calls = [];
+    const conn = { id: 'c1', label: 'app', driver: 'postgres', source: 'saved', host: 'localhost', port: 5432, database: 'app', envTag: 'production' };
+    const preview = {
+      driver: 'postgres',
+      columns: ['id', 'name'],
+      schemaColumns: [
+        { name: 'id', type: 'integer', isPk: true, nullable: false },
+        { name: 'name', type: 'text', nullable: true },
+      ],
+      rows: [
+        [1, 'Ada'],
+        [2, 'Linus'],
+      ],
+      rowCount: 2,
+      totalCount: 2,
+    };
+    const { ctrl, views } = makeCtrl(async (_n, args) => {
+      calls.push(args);
+      if (args.action === 'list_connections') return { connections: [conn] };
+      if (args.action === 'preview_table') return preview;
+      if (args.action === 'apply_changes') return { affected: 1, rows: [] };
+      if (args.action === 'table_structure') {
+        return { indexes: [{ name: 'users_pkey', columns: ['id'], unique: true, primary: true, method: 'btree' }], foreignKeys: [], referencedBy: [], constraints: [], ddl: 'CREATE TABLE "public"."users" (...);', kind: 'table' };
+      }
+      if (args.action === 'run_query') return { columns: [], rows: [], rowCount: 3, command: 'DELETE', durationMs: 1 };
+      return {};
+    });
+    await ctrl.refresh({ silent: true });
+    const tab = { key: 'db-table:c1:public:users', db: { connId: 'c1', driver: 'postgres', schema: 'public', table: 'users', limit: 100, offset: 0, viewMode: 'data', data: preview } };
+    views.viewer = () => ctrl.renderDbTableTabBody(tab, viewerEl);
+    views.viewer();
+
+    // Edit a cell -> staged, not saved
+    tab.db.selectedCell = { row: 0, col: 1 };
+    views.viewer();
+    viewerEl.querySelector('#btnDbEditCell').click();
+    const inp = viewerEl.querySelector('#dbInlineCellInput');
+    inp.value = 'Grace';
+    inp.oninput();
+    inp.onkeydown({ key: 'Enter', preventDefault() {} });
+    assert.ok(!calls.some((c) => c.action === 'update_cell'));
+    assert.equal(tab.db.pending.size, 1);
+    assert.ok(viewerEl.innerHTML.includes('1 pending change'));
+    assert.ok(viewerEl.querySelector('td.is-dirty').textContent.includes('Grace'));
+    assert.equal(preview.rows[0][1], 'Ada'); // original kept for the WHERE clause
+
+    // Paging is blocked while changes are pending
+    await ctrl.loadTableTabData(tab);
+    assert.ok(!calls.some((c) => c.action === 'preview_table'));
+
+    viewerEl.querySelector('#btnDbCommit').click();
+    await new Promise((r) => setTimeout(r, 10));
+    const applied = calls.find((c) => c.action === 'apply_changes');
+    assert.deepEqual(applied.changes, [{ pkFilter: { id: 1 }, values: { name: 'Grace' } }]);
+
+    // Structure view loads indexes + DDL
+    tab.db.viewMode = 'schema';
+    views.viewer();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(viewerEl.innerHTML.includes('Indexes'));
+    viewerEl.querySelector('[data-db-struct-tab="ddl"]').click();
+    assert.ok(viewerEl.innerHTML.includes('CREATE TABLE'));
+
+    // Query tab: DELETE without WHERE asks first (production connection too)
+    const qTab = { key: 'db-query:c1:1', dbQuery: { connId: 'c1', driver: 'postgres', sql: 'DELETE FROM users', limit: 100 } };
+    views.viewer = () => ctrl.renderDbQueryTabBody(qTab, viewerEl);
+    views.viewer();
+    assert.ok(viewerEl.querySelector('#dbSqlInput')); // textarea fallback without the Monaco payload
+    viewerEl.querySelector('#btnDbRunSql').click();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.ok(!calls.some((c) => c.action === 'run_query'));
+    assert.ok(viewerEl.innerHTML.includes('without WHERE'));
+    viewerEl.querySelector('#btnDbConfirmRun').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.filter((c) => c.action === 'run_query').length, 1);
+    assert.equal(calls.find((c) => c.action === 'run_query').sql, 'DELETE FROM users');
+  });
+});
+
+test('UI: MongoDB sidebar tree, collection documents (list/table/JSON), editor and shell', async () => {
+  await withDom(async (doc) => {
+    const sideEl = doc.getElementById('side');
+    const viewerEl = doc.getElementById('viewer');
+    const calls = [];
+    const conn = { id: 'm1', label: 'mongo', driver: 'mongodb', source: 'saved', host: 'localhost', port: 27017, database: 'shop' };
+    const docs = [
+      { _id: { $oid: '64b7f0c2a1b2c3d4e5f60718' }, item: 'pen', qty: 5, at: { $date: '2024-01-01T00:00:00.000Z' }, tags: ['a', 'b'], meta: { color: 'red' } },
+      { _id: { $oid: '64b7f0c2a1b2c3d4e5f60719' }, item: 'ink', qty: 2 },
+    ];
+    let tab;
+    const { ctrl, views } = makeCtrl(
+      async (_n, args) => {
+        calls.push(args);
+        if (args.action === 'list_connections') return { connections: [conn] };
+        if (args.action === 'list_tables') {
+          return {
+            driver: 'mongodb',
+            databases: [{ name: 'shop', sizeOnDisk: 8192, loaded: true, collections: 2 }],
+            tables: [
+              { schema: 'shop', name: 'orders', type: 'collection', approxRows: 2 },
+              { schema: 'shop', name: 'v_orders', type: 'view', approxRows: null },
+            ],
+          };
+        }
+        if (args.action === 'preview_table') return { driver: 'mongodb', docs, columns: ['_id', 'item', 'qty', 'at', 'tags', 'meta'], totalCount: 2, countExact: false, rowCount: 2 };
+        if (args.action === 'mongo_action') return { affected: 1, op: args.mongoOp };
+        if (args.action === 'run_query') return { driver: 'mongodb', command: 'orders.find', docs, columns: ['_id', 'item'], durationMs: 2 };
+        return {};
+      },
+      {
+        openTable: (c, t) => {
+          tab = { key: `db-table:${c.id}:${t.schema}:${t.name}`, db: { connId: c.id, driver: c.driver, schema: t.schema, table: t.name, limit: 100, offset: 0, viewMode: 'data', data: null } };
+          return tab;
+        },
+      },
+    );
+    views.side = sideEl;
+    await ctrl.refresh({ silent: true });
+    ctrl.renderDbSidebarBody(sideEl);
+    sideEl.querySelector('[data-db-toggle]').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(sideEl.querySelector('[data-mongo-db="shop"]'));
+    assert.ok(sideEl.innerHTML.includes('orders'));
+    assert.ok(sideEl.innerHTML.includes('VIEW'));
+
+    sideEl.querySelector('[data-db-open-table][data-db-table="orders"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+    const pv = calls.find((c) => c.action === 'preview_table');
+    assert.equal(pv.schema, 'shop');
+    assert.equal(pv.table, 'orders');
+    views.viewer = () => ctrl.renderDbTableTabBody(tab, viewerEl);
+    views.viewer();
+    assert.ok(viewerEl.textContent.includes('ObjectId("64b7f0c2a1b2c3d4e5f60718")'));
+    assert.ok(viewerEl.innerHTML.includes('Array'));
+    assert.ok(viewerEl.innerHTML.includes('Aggregations'));
+
+    // Filter + Find
+    const f = viewerEl.querySelector('#mgQFilter');
+    f.value = '{ qty: { $gt: 1 } }';
+    viewerEl.querySelector('#mgQueryForm').onsubmit({ preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.filter((c) => c.action === 'preview_table').pop().query, '{ qty: { $gt: 1 } }');
+
+    // Table and JSON views
+    viewerEl.querySelector('[data-mg-view="table"]').click();
+    assert.ok(viewerEl.querySelector('table.db-grid'));
+    viewerEl.querySelector('[data-mg-view="json"]').click();
+    assert.ok(viewerEl.querySelector('pre.mg-json').textContent.includes('ISODate("2024-01-01T00:00:00.000Z")'));
+
+    // Edit document -> replace by _id
+    viewerEl.querySelector('[data-mg-edit="0"]').click();
+    const ta = viewerEl.querySelector('#mgDocEditor');
+    assert.ok(ta.value.includes('item: "pen"'));
+    ta.value = ta.value.replace('"pen"', '"pencil"');
+    ta.oninput();
+    viewerEl.querySelector('#btnMgEdSave').click();
+    await new Promise((r) => setTimeout(r, 10));
+    const rep = calls.find((c) => c.mongoOp === 'replace');
+    assert.deepEqual(rep.docId, { $oid: '64b7f0c2a1b2c3d4e5f60718' });
+    assert.ok(rep.doc.includes('"pencil"'));
+
+    // Delete asks first
+    viewerEl.querySelector('[data-mg-view="list"]').click();
+    viewerEl.querySelector('[data-mg-del="1"]').click();
+    assert.ok(viewerEl.innerHTML.includes('Delete 1 document'));
+    viewerEl.querySelector('#btnMgConfirmDel').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(calls.find((c) => c.mongoOp === 'delete').ids, [{ $oid: '64b7f0c2a1b2c3d4e5f60719' }]);
+
+    // Shell tab: deleteMany({}) asks before running
+    const qTab = { key: 'db-query:m1:1', dbQuery: { connId: 'm1', driver: 'mongodb', sql: 'db.orders.deleteMany({})', limit: 50 } };
+    views.viewer = () => ctrl.renderDbQueryTabBody(qTab, viewerEl);
+    views.viewer();
+    assert.ok(viewerEl.querySelector('#selMgShellDb'));
+    viewerEl.querySelector('#btnDbRunSql').click();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.ok(!calls.some((c) => c.action === 'run_query'));
+    assert.ok(viewerEl.innerHTML.includes('every document'));
+    viewerEl.querySelector('#btnDbCancelRun').click();
+    qTab.dbQuery.sql = 'db.orders.find({})';
+    views.viewer();
+    viewerEl.querySelector('#btnDbRunSql').click();
+    await new Promise((r) => setTimeout(r, 10));
+    const rq = calls.find((c) => c.action === 'run_query');
+    assert.equal(rq.mongoDb, 'shop');
+    assert.ok(viewerEl.innerHTML.includes('2 document(s)'));
+  });
+});
+
+test('UI: Redis server info tab and DB switcher', async () => {
+  await withDom(async (doc) => {
+    const viewerEl = doc.getElementById('viewer');
+    const conn = { id: 'r1', label: 'cache', driver: 'redis', source: 'saved', host: 'localhost', port: 6379, database: '0' };
+    const info = {
+      currentDb: '0',
+      info: '# Server\r\nredis_version:7.2.4\r\nuptime_in_seconds:3700\r\n# Memory\r\nused_memory_human:1.2M\r\n# Stats\r\nkeyspace_hits:90\r\nkeyspace_misses:10\r\ninstantaneous_ops_per_sec:5\r\n',
+      keyspace: [
+        { db: '0', keys: 4, expires: 1, avgTtl: 0 },
+        { db: '3', keys: 10, expires: 0, avgTtl: 0 },
+      ],
+      databases: 16,
+      slowlog: [],
+      clients: 2,
+    };
+    const calls = [];
+    const { ctrl, views } = makeCtrl(async (_n, args) => {
+      calls.push(args);
+      if (args.action === 'list_connections') return { connections: [conn] };
+      if (args.action === 'redis_info') return info;
+      if (args.action === 'redis_select_db') return { database: args.db };
+      if (args.action === 'list_tables') return { tables: [], totalKeys: 10, dbIndex: '3' };
+      return {};
+    });
+    await ctrl.refresh({ silent: true });
+    const tab = { key: 'db-query:r1:9', dbQuery: { connId: 'r1', connLabel: 'cache', driver: 'redis', mode: 'info', limit: 100 } };
+    views.viewer = () => ctrl.renderDbQueryTabBody(tab, viewerEl);
+    views.viewer();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(viewerEl.innerHTML.includes('90.0%'));
+    assert.ok(viewerEl.innerHTML.includes('1.2M'));
+    assert.ok(viewerEl.innerHTML.includes('db3'));
+    viewerEl.querySelector('[data-redis-use-db="3"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(calls.find((c) => c.action === 'redis_select_db').db, '3');
+  });
+});
