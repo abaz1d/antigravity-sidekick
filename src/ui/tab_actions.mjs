@@ -44,3 +44,83 @@ export function toggleTabPinned(tabs, targetKey) {
   tabs.splice(0, tabs.length, ...pinned, ...regular);
   return tab.pinned;
 }
+
+/** Deterministic tab key matching buildRestoredTab() for serialized UI session entries. */
+export function sessionTabKey(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  if (entry.kind === 'settings') return 'settings';
+  if (
+    (entry.kind === 'untitled' ||
+      entry.kind === 'db-query' ||
+      entry.kind === 'search-editor' ||
+      entry.kind === 'compare') &&
+    entry.key
+  ) {
+    return entry.key;
+  }
+  if (entry.kind === 'db-table' && entry.connId && entry.table) {
+    const schema = entry.schema || (entry.driver === 'sqlite' ? 'main' : 'public');
+    return `db-table:${entry.connId}:${schema}:${entry.table}`;
+  }
+  if (entry.kind === 'commit' && entry.workspace && entry.commitHash) {
+    return `commit:${entry.workspace}::${entry.commitHash}`;
+  }
+  if (entry.kind === 'api' && entry.workspace && entry.relPath) {
+    return `api:${entry.workspace}::${entry.relPath}`;
+  }
+  if (entry.kind === 'diff' && entry.workspace && entry.relPath) {
+    return entry.commitHash
+      ? `commitdiff:${entry.workspace}::${entry.commitHash}::${entry.relPath}`
+      : `diff:${entry.workspace}::${entry.staged ? 'staged:' : ''}${entry.relPath}`;
+  }
+  if (entry.workspace && entry.relPath) {
+    return `file:${entry.workspace}::${entry.relPath}`;
+  }
+  return '';
+}
+
+/**
+ * 3-way tab merge when saving against a newer remote revision:
+ * keeps remote/local closures closed while preserving newly opened local tabs and local entry edits.
+ */
+export function mergeSessionTabsOnConflict(baseEntries = [], localEntries = [], remoteEntries = []) {
+  const indexByKey = (list) => {
+    const m = new Map();
+    for (const e of Array.isArray(list) ? list : []) {
+      const k = sessionTabKey(e);
+      if (k && !m.has(k)) m.set(k, e);
+    }
+    return m;
+  };
+  const baseMap = indexByKey(baseEntries);
+  const localMap = indexByKey(localEntries);
+  const remoteMap = indexByKey(remoteEntries);
+
+  const out = [];
+  const seen = new Set();
+
+  for (const r of Array.isArray(remoteEntries) ? remoteEntries : []) {
+    const k = sessionTabKey(r);
+    if (!k || seen.has(k)) continue;
+    const inBase = baseMap.has(k);
+    const local = localMap.get(k);
+    if (inBase && !local) continue; // closed locally
+    seen.add(k);
+    if (local && (!inBase || JSON.stringify(local) !== JSON.stringify(baseMap.get(k)))) {
+      out.push(local);
+    } else {
+      out.push(r);
+    }
+  }
+
+  for (const l of Array.isArray(localEntries) ? localEntries : []) {
+    const k = sessionTabKey(l);
+    if (!k || seen.has(k)) continue;
+    if (!baseMap.has(k) && !remoteMap.has(k)) {
+      seen.add(k);
+      out.push(l);
+    }
+  }
+
+  return out;
+}
