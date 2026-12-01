@@ -24,6 +24,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   explorerAutoReveal: true,
   explorerStickyScroll: true,
   explorerIndentGuides: 'onHover',
+  explorerDensity: 'comfortable',
   explorerConfirmDelete: true,
   explorerConfirmDragAndDrop: true,
   explorerProblems: true,
@@ -49,6 +50,7 @@ const EXPLORER_BOOL_KEYS = [
   'explorerProblems',
 ];
 const INDENT_GUIDE_OPTIONS = new Set(['onHover', 'always', 'none']);
+const DENSITY_OPTIONS = new Set(['comfortable', 'compact']);
 
 export const TERMINAL_THEMES = Object.freeze({
   // VS Code Dark Modern: terminal.background unset → panel.background; ANSI from terminalColorRegistry
@@ -416,6 +418,9 @@ export function sanitizeSettings(raw) {
     explorerIndentGuides: INDENT_GUIDE_OPTIONS.has(src.explorerIndentGuides)
       ? src.explorerIndentGuides
       : DEFAULT_SETTINGS.explorerIndentGuides,
+    explorerDensity: DENSITY_OPTIONS.has(src.explorerDensity)
+      ? src.explorerDensity
+      : DEFAULT_SETTINGS.explorerDensity,
     filesExclude:
       typeof src.filesExclude === 'string' ? src.filesExclude.slice(0, 2000) : DEFAULT_SETTINGS.filesExclude,
     commitLanguage: COMMIT_LANGUAGES.has(src.commitLanguage) ? src.commitLanguage : DEFAULT_SETTINGS.commitLanguage,
@@ -541,6 +546,16 @@ const SETTINGS_SCHEMA = [
           { value: 'onHover', label: 'On Hover' },
           { value: 'always', label: 'Always' },
           { value: 'none', label: 'None' },
+        ],
+      },
+      {
+        key: 'explorerDensity',
+        label: 'Row Density',
+        description: 'Comfortable is slightly roomier than VS Code; Compact matches its 22px rows.',
+        type: 'select',
+        options: [
+          { value: 'comfortable', label: 'Comfortable' },
+          { value: 'compact', label: 'Compact (VS Code)' },
         ],
       },
       {
