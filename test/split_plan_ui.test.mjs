@@ -107,3 +107,38 @@ test('renders file rows, hunk toggles, the left-out bucket and escapes names', (
   assert.ok(!html.includes('<b>.md'));
   assert.match(html, /Commit 2 Groups/);
 });
+
+test('createPlanState merges server-split hunks across groups and renders Regenerate Stale action', () => {
+  const plan = createPlanState('/ws', {
+    batchId: 'B2',
+    target: 'working-tree',
+    groups: [
+      {
+        scope: 'db',
+        message: 'feat(db): update db',
+        files: [
+          { relPath: 'src/db.mjs', code: 'M', add: 4, del: 1 },
+          { relPath: 'src/ui/styles.css', code: 'M', add: 3, del: 0, hunkIds: ['0:a'], hunks },
+        ],
+      },
+      {
+        scope: 'terminal',
+        message: 'feat(terminal): update term',
+        files: [
+          { relPath: 'src/ui/styles.css', code: 'M', add: 2, del: 1, hunkIds: ['1:b'], hunks },
+        ],
+      },
+    ],
+  });
+  const cssEntries = plan.files.filter((f) => f.relPath === 'src/ui/styles.css');
+  assert.equal(cssEntries.length, 1);
+  assert.deepEqual(cssEntries[0].hunkGroups, { '0:a': 'g1', '1:b': 'g2' });
+  const payload = buildCommitPayload(plan);
+  assert.deepEqual(payload[0].hunks, [{ relPath: 'src/ui/styles.css', ids: ['0:a'] }]);
+  assert.deepEqual(payload[1].hunks, [{ relPath: 'src/ui/styles.css', ids: ['1:b'] }]);
+
+  moveFile(plan, 'src/db.mjs', 'g2');
+  const html = renderPlanHtml(plan);
+  assert.match(html, /id="commitPlanRegenStale"/);
+  assert.match(html, /Regenerate Stale \(2\)/);
+});

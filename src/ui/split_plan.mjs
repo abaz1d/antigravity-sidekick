@@ -13,21 +13,39 @@ export function createPlanState(ws, res) {
   let seq = 0;
   const groups = [];
   const files = [];
+  const fileByPath = new Map();
   for (const g of res.groups || []) {
     const key = `g${++seq}`;
     groups.push({ key, scope: g.scope || '', message: g.message || '', included: true, stale: false });
     for (const f of g.files || []) {
-      files.push({
+      const fullHunks = Array.isArray(f.hunks) && f.hunks.length > 1 ? f.hunks : null;
+      const splitIds = Array.isArray(f.hunkIds) && f.hunkIds.length ? f.hunkIds : null;
+      const existing = fileByPath.get(f.relPath);
+      if (existing) {
+        if (existing.hunkGroups && splitIds) {
+          for (const id of splitIds) existing.hunkGroups[id] = key;
+          existing.add += f.add || 0;
+          existing.del += f.del || 0;
+          collapseIfWhole(existing);
+        }
+        continue;
+      }
+      const hunkGroups = fullHunks && splitIds
+        ? Object.fromEntries(splitIds.map((id) => [id, key]))
+        : null;
+      const entry = {
         relPath: f.relPath,
         name: f.name || f.relPath.split('/').pop(),
         code: f.code || 'M',
         origPath: f.origPath || null,
         add: f.add || 0,
         del: f.del || 0,
-        hunks: Array.isArray(f.hunks) && f.hunks.length > 1 ? f.hunks : null,
-        group: key,
-        hunkGroups: null,
-      });
+        hunks: fullHunks,
+        group: hunkGroups ? null : key,
+        hunkGroups,
+      };
+      fileByPath.set(f.relPath, entry);
+      files.push(entry);
     }
   }
   return { ws, batchId: res.batchId, target: res.target, source: res.source, groups, files, seq, expanded: new Set() };
@@ -267,6 +285,10 @@ export function renderPlanHtml(plan, { isBusy = false, regenerating = new Set() 
         <div class="scm-plan-filelist">${leftOut.map((f) => fileRowHtml(plan, f, null)).join('')}</div>
       </div>`
     : '';
+  const staleCount = plan.groups.filter((g) => g.stale && filesInGroup(plan, g.key).length).length;
+  const staleBtn = staleCount
+    ? `<button type="button" class="btn-sm secondary" id="commitPlanRegenStale" title="Regenerate commit messages for all changed groups" ${isBusy || regenerating.size ? 'disabled' : ''}>Regenerate Stale (${staleCount})</button>`
+    : '';
   return `
     <div class="inline-confirm scm-plan-card">
       <div class="scm-plan-title">
@@ -277,6 +299,7 @@ export function renderPlanHtml(plan, { isBusy = false, regenerating = new Set() 
       <div class="scm-plan-list">${cards}${outCard}</div>
       <div class="inline-confirm-actions">
         <button type="button" class="btn-sm primary" id="commitPlanRun" ${isBusy || payloadCount === 0 ? 'disabled' : ''}>Commit ${payloadCount} Group${payloadCount === 1 ? '' : 's'}</button>
+        ${staleBtn}
         <button type="button" class="btn-sm secondary" id="commitPlanAdd" title="Add an empty commit" aria-label="Add an empty commit">${ci('add')}</button>
         <button type="button" class="btn-sm secondary" id="commitPlanCancel">Cancel</button>
       </div>
@@ -379,6 +402,8 @@ export function bindPlan(container, plan, handlers) {
 
   const run = container.querySelector('#commitPlanRun');
   if (run) run.onclick = () => handlers.submit();
+  const regenStale = container.querySelector('#commitPlanRegenStale');
+  if (regenStale) regenStale.onclick = () => handlers.regenerateStale?.();
   const add = container.querySelector('#commitPlanAdd');
   if (add) {
     add.onclick = () => {
