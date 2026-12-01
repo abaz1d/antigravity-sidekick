@@ -413,7 +413,9 @@ function applySettingsToUi(s) {
   if (typeof sshTabCtrl !== 'undefined') sshTabCtrl.applySettings(s);
   if (typeof renderStatusBar === 'function' && $('statusPrivacy')) renderStatusBar();
   if (document.body) document.body.dataset.indentGuides = s.explorerIndentGuides || 'onHover';
-  const explorerSig = `${s.explorerCompactFolders}|${s.explorerFileNesting}|${s.explorerStickyScroll}|${s.explorerProblems}`;
+  if (document.body) document.body.dataset.explorerDensity = s.explorerDensity || 'comfortable';
+  setExplorerDensity(s.explorerDensity);
+  const explorerSig = `${s.explorerCompactFolders}|${s.explorerFileNesting}|${s.explorerStickyScroll}|${s.explorerProblems}|${s.explorerDensity}`;
   if (lastExplorerSettingsSig !== null && explorerSig !== lastExplorerSettingsSig && typeof renderSidebar === 'function') {
     renderSidebar();
   }

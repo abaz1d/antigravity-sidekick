@@ -2,7 +2,13 @@
 // navigation, range selection, find-in-tree matching, inline-name validation and a lightweight
 // regex outline. Kept DOM-free so it can be unit tested in Node.
 
-export const ROW_HEIGHT = 26; // keep in sync with .explorer-panes .tree-row in explorer.css
+// Live binding (importers see updates). Keep in sync with .explorer-panes .tree-row in explorer.css.
+export const ROW_HEIGHTS = Object.freeze({ comfortable: 26, compact: 22 });
+export let ROW_HEIGHT = ROW_HEIGHTS.comfortable;
+export function setExplorerDensity(density) {
+  ROW_HEIGHT = ROW_HEIGHTS[density] ?? ROW_HEIGHTS.comfortable;
+  return ROW_HEIGHT;
+}
 
 // VS Code's default `explorer.fileNesting.patterns`
 export const DEFAULT_NESTING_PATTERNS = Object.freeze({

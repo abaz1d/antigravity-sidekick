@@ -48,6 +48,17 @@ test('sanitizeSettings falls back to defaults for invalid or out-of-range values
   assert.equal(sanitizeSettings({ privacyMode: false }).privacyMode, false);
 });
 
+test('explorerDensity accepts only known values and drives the live row height', async () => {
+  assert.equal(DEFAULT_SETTINGS.explorerDensity, 'comfortable');
+  assert.equal(sanitizeSettings({ explorerDensity: 'compact' }).explorerDensity, 'compact');
+  assert.equal(sanitizeSettings({ explorerDensity: 'huge' }).explorerDensity, 'comfortable');
+  const model = await import('../src/ui/explorer_model.mjs');
+  assert.equal(model.setExplorerDensity('compact'), 22);
+  assert.equal(model.ROW_HEIGHT, 22);
+  assert.equal(model.setExplorerDensity('bogus'), 26);
+  assert.equal(model.ROW_HEIGHT, 26);
+});
+
 test('loadSettings and saveSettings persist values and sync legacy wordWrap key', () => {
   const storage = makeMemoryStorage({ [WORD_WRAP_STORAGE_KEY]: '1' });
   const loaded = loadSettings(storage);

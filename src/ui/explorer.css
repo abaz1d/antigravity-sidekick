@@ -138,6 +138,11 @@
   height: 26px;
   line-height: 26px;
 }
+/* Compact = VS Code's own 22px rows (Settings → Explorer → Density) */
+body[data-explorer-density='compact'] .explorer-panes .tree-row {
+  height: 22px;
+  line-height: 22px;
+}
 
 /* ---- Selection & focus (list widget semantics) ---------------------------- */
 .tree-list .tree-row {
