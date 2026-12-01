@@ -314,8 +314,10 @@ test('Permissions helpers, recursive chmod (skipping symlinks), duplicate copy, 
 
     // Recursive local chmod updates folder + file, but skips symlinks
     await sftp.chmod({ side: 'local', targetPath: sub, mode: '0755', recursive: true });
-    assert.equal(statSync(join(sub, 'hello.txt')).mode & 0o777, 0o755);
-    assert.equal(statSync(outside).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(join(sub, 'hello.txt')).mode & 0o777, 0o755);
+      assert.equal(statSync(outside).mode & 0o777, 0o600);
+    }
 
     // Duplicate local file
     const dup = await sftp.copy({

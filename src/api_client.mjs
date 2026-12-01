@@ -923,7 +923,7 @@ export function loadWorkspaceEnvironments(workspaceRoot) {
         const merged = { ...dotEnvVars, ...parsed.vars };
         const eName = basename(ent.name, '.bru');
         envs.push({
-          id: `bru:${relative(root, abs)}`,
+          id: `bru:${relative(root, abs).split(sep).join('/')}`,
           name: eName,
           source: 'bru',
           agentCreated,
