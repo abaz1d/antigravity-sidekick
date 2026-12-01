@@ -179,14 +179,25 @@ export function createGitUi(deps) {
         continue;
       }
       const msg = res?.pending?.message;
-      if (!msg) continue;
-      const current = (state.commitMessages.get(r.workspace) || '').trim();
-      const hints = state.commitHints.get(r.workspace) || { warnings: [], suggestSplit: false };
-      if (!current) {
-        state.commitMessages.set(r.workspace, msg);
-        showToast('Commit message from the agent filled in');
-      } else if (current !== msg.trim()) {
-        state.commitHints.set(r.workspace, { ...hints, agentReady: msg });
+      const plan = res?.pendingPlan?.plan;
+      if (!msg && !plan) continue;
+      if (msg) {
+        const current = (state.commitMessages.get(r.workspace) || '').trim();
+        const hints = state.commitHints.get(r.workspace) || { warnings: [], suggestSplit: false };
+        if (!current) {
+          state.commitMessages.set(r.workspace, msg);
+          showToast('Commit message from the agent filled in');
+        } else if (current !== msg.trim()) {
+          state.commitHints.set(r.workspace, { ...hints, agentReady: msg });
+        }
+      }
+      if (plan?.groups?.length) {
+        if (!state.commitPlan) {
+          deps.applyCommitPlan?.(r.workspace, plan);
+        } else {
+          const hints = state.commitHints.get(r.workspace) || { warnings: [], suggestSplit: false };
+          state.commitHints.set(r.workspace, { ...hints, agentPlanReady: plan });
+        }
       }
       rerender();
     }
@@ -197,6 +208,9 @@ export function createGitUi(deps) {
     const lines = [];
     if (hints?.agentReady) {
       lines.push(`<div class="scm-hint"><span>The agent wrote a message.</span><a href="#" data-scm-hint="use-agent" data-ws="${esc(ws)}">Use it</a><a href="#" data-scm-hint="dismiss-agent" data-ws="${esc(ws)}">Dismiss</a></div>`);
+    }
+    if (hints?.agentPlanReady) {
+      lines.push(`<div class="scm-hint"><span>The agent prepared a split commit plan (${hints.agentPlanReady.groups.length} groups).</span><a href="#" data-scm-hint="use-agent-plan" data-ws="${esc(ws)}">Load it</a><a href="#" data-scm-hint="dismiss-agent-plan" data-ws="${esc(ws)}">Dismiss</a></div>`);
     }
     for (const w of hints?.warnings || []) {
       lines.push(`<div class="scm-hint scm-hint-warn" title="${esc(w.files.join('\n'))}"><span class="codicon codicon-warning" aria-hidden="true"></span><span>${esc(w.text)}</span>${w.kind !== 'large' ? `<a href="#" data-scm-hint="unstage-warn" data-ws="${esc(ws)}" data-files="${esc(JSON.stringify(w.files))}">Exclude</a>` : ''}</div>`);
@@ -226,6 +240,16 @@ export function createGitUi(deps) {
     }
     if (kind === 'dismiss-agent') {
       state.commitHints.set(ws, { ...hints, agentReady: null });
+      return rerender();
+    }
+    if (kind === 'use-agent-plan') {
+      const plan = hints.agentPlanReady;
+      state.commitHints.set(ws, { ...hints, agentPlanReady: null });
+      if (plan) deps.applyCommitPlan?.(ws, plan);
+      return rerender();
+    }
+    if (kind === 'dismiss-agent-plan') {
+      state.commitHints.set(ws, { ...hints, agentPlanReady: null });
       return rerender();
     }
     if (kind === 'split') {
