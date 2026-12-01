@@ -14,7 +14,10 @@ When the user invokes `/sk` or `/sidekick`, or asks to open Sidekick for any sup
 3. **Keep Sidekick Open Across Conversations in a Project**: On the first turn of any conversation within an active project workspace (where `open_sidekick` has not yet been called in this conversation), call `open_sidekick` on `sidekick_sidekick` with ONLY `workspace_path` (or `workspace_paths`). Do NOT pass `file`, `view` or `query` for this automatic open — Sidekick restores the project's shared layout (open tabs, active view, expanded folders) from the other conversations, and an extra `file` would replace the user's active tab. Pass `file` / `view` / `query` only when the user explicitly asks to open that file, view or search.
 
 ## Commit Messages for Sidekick
-Only when the user asks you in chat to write a commit message for Sidekick: call `sidekick_commit_context` with the repository path, write the message following the rules it returns, then call `sidekick_set_commit_message`. Never run `git commit`, stage or edit files for this request; the user reviews and commits from Sidekick.
+Only when the user asks you in chat to write a commit message or split commit plan for Sidekick:
+- For a single commit message: call `sidekick_commit_context` with the repository path, write an elaborated message following the rules it returns, then call `sidekick_set_commit_message`.
+- For splitting/grouping changes into multiple commits: call `sidekick_commit_context` with `mode: "plan"`, refine the feature groups (and hunk splits if needed) with elaborated commit messages per group, then call `sidekick_set_commit_plan`.
+Never run `git commit`, stage or edit files for this request; the user reviews and commits from Sidekick.
 
 ## Safety Guardrails for Sidekick MCP Tools
 - Use `sidekick_db_inspect`, `sidekick_api_client`, `sidekick_vpn_status`, `sidekick_ssh_list`, and `sidekick_services_inspect` instead of asking the user to paste credentials or raw service diagnostics already available in Sidekick.
