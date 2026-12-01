@@ -3713,6 +3713,31 @@ async function regeneratePlanMessage(key) {
   }
 }
 
+async function regenerateStalePlanMessages() {
+  const plan = state.commitPlan;
+  if (!plan) return;
+  const staleKeys = plan.groups
+    .filter((g) => g.stale && plan.files.some((f) => (f.hunkGroups ? Object.values(f.hunkGroups).includes(g.key) : f.group === g.key)))
+    .map((g) => g.key);
+  for (const key of staleKeys) {
+    await regeneratePlanMessage(key);
+  }
+}
+
+function applyAgentCommitPlan(ws, res) {
+  const groups = Array.isArray(res?.groups) ? res.groups : [];
+  if (!groups.length) return;
+  if (groups.length === 1) {
+    state.commitMessages.set(ws, groups[0].message);
+    state.commitPlan = null;
+    showToast(`Single feature (${groups[0].scope || 'commit'}) — filled commit message`);
+    return;
+  }
+  state.gitConfirm = null;
+  state.commitPlan = createPlanState(ws, res);
+  showToast(`Loaded split plan (${groups.length} groups) from agent`);
+}
+
 async function openInNativeTab(fileUri) {
   if (!fileUri) return;
   try {
@@ -3912,6 +3937,7 @@ const gitUi = createGitUi({
   openExternalUrl: (url) => openExternalUrl(url),
   autoGrowTextarea: (ta) => autoGrowTextarea(ta),
   openCommitSplitPlan: (ws) => openCommitSplitPlan(ws),
+  applyCommitPlan: (ws, res) => applyAgentCommitPlan(ws, res),
   findGitRoot: (ws) => findGitRoot(ws),
   getRepoRoots: () => getGitRepoRoots(),
   runGitAction: (ws, payload, opts) => runGitAction(ws, payload, opts),
@@ -4813,6 +4839,7 @@ function renderGitBody(container) {
         renderGitBody(container);
       },
       regenerate: (key) => regeneratePlanMessage(key),
+      regenerateStale: () => regenerateStalePlanMessages(),
       openDiff: (relPath) => {
         const g = findGitRoot(plan.ws)?.git;
         const item = g?.unstaged.find((f) => f.relPath === relPath) || g?.staged.find((f) => f.relPath === relPath);

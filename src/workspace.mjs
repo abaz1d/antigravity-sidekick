@@ -34,6 +34,7 @@ import {
   learnRepoStyle,
   makeBatchId,
   parseNumstatZ,
+  routeHunksToGroups,
   sortFilesByImpact,
   splitDiffByFile,
   ticketFromBranch,
@@ -1584,8 +1585,8 @@ function commitPromptRules({ recentSubjects, language, scopeHint = '', trailer =
   return [
     formatRule,
     langRule,
-    '- Say what changed for the user or the behavior, not internal variable names or a list of files.',
-    '- If several areas changed, add a blank line and 2-5 short bullet points, one per area.',
+    '- Say what changed for the user or the behavior, and why if non-obvious (avoid bare file lists or internal variable names).',
+    '- For any non-trivial change (multiple files, multiple behaviors/guards, or >12 changed lines), add a blank line and 2-5 concise, informative bullet points explaining the specific updates.',
     ticket ? `- End with the trailer line: ${ticket.trailer}` : '',
     trailer ? `- End with the exact trailer line: ${trailer}` : '',
   ]
@@ -1644,22 +1645,138 @@ async function sampleCommitMessageViaMcp(mcpServer, { files, numstat, diffExcerp
   }
 }
 
+async function buildDynamicGroupsWithHunks(root, ctx) {
+  const baseGroups = groupFilesByFeature(ctx.targetFiles, ctx.numstat, {
+    diffByFile: ctx.diffByFile,
+    getNew: ctx.getNew,
+  });
+  let hunkMap = new Map();
+  try {
+    const rels = ctx.targetFiles.map((f) => f.relPath);
+    hunkMap = await collectFileHunks(root, ctx.useStaged ? { stagedPaths: rels } : { unstagedPaths: rels });
+  } catch {
+    // Plan still works at file level
+  }
+
+  // Clone groups with per-entry hunkIds tracking (null = whole file)
+  const byScope = new Map(
+    baseGroups.map((g) => [g.scope, { ...g, entries: g.files.map((file) => ({ file, hunkIds: null })) }]),
+  );
+  const ensureGroup = (scope) => {
+    if (!byScope.has(scope)) byScope.set(scope, { id: scope, scope, files: [], entries: [], add: 0, del: 0, churn: 0 });
+    return byScope.get(scope);
+  };
+
+  if (baseGroups.length >= 2 && hunkMap.size > 0) {
+    const snapshots = baseGroups.map((g) => [g.scope, [...byScope.get(g.scope).entries]]);
+    for (const [scope] of snapshots) byScope.get(scope).entries = [];
+    for (const [scope, origEntries] of snapshots) {
+      const grp = byScope.get(scope);
+      for (const entry of origEntries) {
+        const hInfo = hunkMap.get(entry.file.relPath);
+        const routed = hInfo && hInfo.hunks.length >= 1 && !isSecretFile(entry.file.relPath)
+          ? routeHunksToGroups(entry.file, hInfo.hunks, baseGroups, ctx.diffByFile)
+          : null;
+        if (!routed) {
+          grp.entries.push(entry);
+          continue;
+        }
+        if (routed.singleScope && routed.singleScope !== scope) {
+          ensureGroup(routed.singleScope).entries.push(entry);
+        } else if (routed.byScope) {
+          for (const [targetScope, ids] of routed.byScope.entries()) {
+            ensureGroup(targetScope).entries.push({ file: entry.file, hunkIds: ids });
+          }
+        } else {
+          grp.entries.push(entry);
+        }
+      }
+    }
+  }
+
+  const groups = [...byScope.values()]
+    .filter((g) => g.entries.length > 0)
+    .map((g) => {
+      let add = 0;
+      let del = 0;
+      const diffByFile = new Map(ctx.diffByFile);
+      const numstat = { ...ctx.numstat };
+      for (const e of g.entries) {
+        const rel = e.file.relPath;
+        if (e.hunkIds && hunkMap.has(rel)) {
+          const hInfo = hunkMap.get(rel);
+          const chosen = hInfo.hunks.filter((hk) => e.hunkIds.includes(hk.id));
+          diffByFile.set(rel, hInfo.header + chosen.map((hk) => hk.text).join(''));
+          const hAdd = chosen.reduce((n, hk) => n + hk.add, 0);
+          const hDel = chosen.reduce((n, hk) => n + hk.del, 0);
+          numstat[rel] = { add: hAdd, del: hDel };
+          add += hAdd;
+          del += hDel;
+        } else if (numstat[rel]) {
+          add += numstat[rel].add;
+          del += numstat[rel].del;
+        }
+      }
+      const files = sortFilesByImpact(g.entries.map((e) => e.file), numstat);
+      const entryByPath = new Map(g.entries.map((e) => [e.file.relPath, e]));
+      return {
+        id: g.id,
+        scope: g.scope,
+        files,
+        entries: files.map((f) => entryByPath.get(f.relPath)),
+        diffByFile,
+        numstat,
+        add,
+        del,
+        churn: add + del,
+      };
+    })
+    .sort((a, b) => b.churn - a.churn || b.files.length - a.files.length || a.scope.localeCompare(b.scope));
+
+  return { groups, hunkMap };
+}
+
 /**
  * Context for the Antigravity agent to write the message itself (sampling is not available there):
  * file list, a prioritized diff excerpt with secrets removed, and the repo's conventions.
  */
-export async function buildAgentCommitContext(workspaceRoot, { language = 'auto' } = {}) {
+export async function buildAgentCommitContext(workspaceRoot, { language = 'auto', mode = 'single' } = {}) {
   const root = realpathSync(workspaceRoot);
   const ctx = await collectGitCommitContext(root);
   const lang = detectCommitLanguage(ctx.recentSubjects, language);
-  const groups = groupFilesByFeature(ctx.targetFiles, ctx.numstat);
+  const groups = groupFilesByFeature(ctx.targetFiles, ctx.numstat, { diffByFile: ctx.diffByFile, getNew: ctx.getNew });
   const diffExcerpt = buildPrioritizedDiffExcerpt(ctx.targetFiles, ctx.numstat, ctx.diffByFile, 24000);
   const { warnings, suggestSplit } = commitWarnings(root, ctx.targetFiles, groups);
+
+  let planText = '';
+  if (mode === 'plan') {
+    const { groups: dynGroups, hunkMap } = await buildDynamicGroupsWithHunks(root, ctx);
+    const lines = ['\nSuggested split groups (you can adjust and send via sidekick_set_commit_plan):'];
+    dynGroups.forEach((g, idx) => {
+      const items = g.entries.map((e) =>
+        e.hunkIds ? `${e.file.relPath} [hunks: ${e.hunkIds.join(', ')}]` : e.file.relPath,
+      );
+      lines.push(`${idx + 1}. scope="${g.scope}": ${items.join(', ')}`);
+    });
+    const multiHunk = [...hunkMap.entries()].filter(([rel, h]) => h.hunks.length > 1 && !isSecretFile(rel));
+    if (multiHunk.length) {
+      lines.push('\nAvailable hunks for multi-hunk files:');
+      for (const [rel, h] of multiHunk.slice(0, 10)) {
+        lines.push(`- ${rel}:`);
+        for (const hk of h.hunks.slice(0, 12)) {
+          lines.push(`  * ${hk.id} (${hk.header.slice(0, 80)}) [+${hk.add}/-${hk.del}]`);
+        }
+      }
+    }
+    planText = `${lines.join('\n')}\n`;
+  }
+
   const text =
     `Repository: ${root}\nBranch: ${ctx.status.branch}\nChanges: ${ctx.useStaged ? 'staged (only these will be committed)' : 'working tree (nothing staged; all changes will be committed)'}\n` +
     `Feature areas: ${groups.map((g) => g.scope).join(', ')}\n` +
     (warnings.length ? `Warnings for the user: ${warnings.map((w) => w.text).join('; ')}\n` : '') +
-    (suggestSplit ? 'Note: the changes span many areas; mention in your chat reply that Split & Commit by Feature may be better.\n' : '') +
+    (suggestSplit ? 'Note: the changes span many areas; mention in your chat reply that Split & Commit by Feature may be better (or call sidekick_set_commit_plan).\n' : '') +
+    planText +
     `\nRules for the message:\n${commitPromptRules({ recentSubjects: ctx.recentSubjects, language: lang, scopeHint: groups.length === 1 ? groups[0].scope : '', ticket: ctx.ticket })}\n\n` +
     commitPromptMaterial({ files: ctx.targetFiles, numstat: ctx.numstat, diffExcerpt, recentSubjects: ctx.recentSubjects });
   return { workspace: root, text, language: lang, target: ctx.useStaged ? 'staged' : 'working-tree' };
@@ -1669,7 +1786,7 @@ export async function generateCommitMessage(workspaceRoot, { mcpServer = null, l
   const root = realpathSync(workspaceRoot);
   const ctx = await collectGitCommitContext(root);
   const lang = detectCommitLanguage(ctx.recentSubjects, language);
-  const groups = groupFilesByFeature(ctx.targetFiles, ctx.numstat);
+  const groups = groupFilesByFeature(ctx.targetFiles, ctx.numstat, { diffByFile: ctx.diffByFile, getNew: ctx.getNew });
   const diffExcerpt = buildPrioritizedDiffExcerpt(ctx.targetFiles, ctx.numstat, ctx.diffByFile, 14000);
   const { warnings, suggestSplit } = commitWarnings(root, ctx.targetFiles, groups);
   const base = {
@@ -1724,21 +1841,38 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
+function formatPlanFileEntry(f, numstat, hunkMap, hunkIds = null) {
+  const h = hunkMap.get(f.relPath);
+  const hunks = h && h.hunks.length > 1 && !isSecretFile(f.relPath)
+    ? h.hunks.map((hk) => ({ id: hk.id, header: hk.header, add: hk.add, del: hk.del, preview: hk.preview }))
+    : undefined;
+  return {
+    relPath: f.relPath,
+    name: f.name,
+    code: f.code,
+    ...(f.origPath ? { origPath: f.origPath } : {}),
+    add: numstat[f.relPath]?.add || 0,
+    del: numstat[f.relPath]?.del || 0,
+    ...(hunkIds ? { hunkIds } : {}),
+    ...(hunks ? { hunks } : {}),
+  };
+}
+
 export async function generateCommitPlan(workspaceRoot, { mcpServer = null, batchId = null, batchTrailer = false, language = 'auto' } = {}) {
   const root = realpathSync(workspaceRoot);
   const ctx = await collectGitCommitContext(root);
   const lang = detectCommitLanguage(ctx.recentSubjects, language);
-  const rawGroups = groupFilesByFeature(ctx.targetFiles, ctx.numstat);
+  const { groups: rawGroups, hunkMap } = await buildDynamicGroupsWithHunks(root, ctx);
   const resolvedBatchId = batchId || makeBatchId();
   const totalGroups = rawGroups.length;
   let usedAi = false;
 
   const plannedGroups = await mapLimit(rawGroups, 3, async (g, i) => {
     const trailer = batchTrailer && totalGroups > 1 ? `Batch: ${resolvedBatchId} (${i + 1}/${totalGroups})` : '';
-    const groupDiff = buildPrioritizedDiffExcerpt(g.files, ctx.numstat, ctx.diffByFile, 10000);
+    const groupDiff = buildPrioritizedDiffExcerpt(g.files, g.numstat, g.diffByFile, 10000);
     let message = await sampleCommitMessageViaMcp(mcpServer, {
       files: g.files,
-      numstat: ctx.numstat,
+      numstat: g.numstat,
       diffExcerpt: groupDiff,
       recentSubjects: ctx.recentSubjects,
       useStaged: ctx.useStaged,
@@ -1752,8 +1886,8 @@ export async function generateCommitPlan(workspaceRoot, { mcpServer = null, batc
       message = buildCommitSuggestions(
         {
           files: g.files,
-          numstat: ctx.numstat,
-          diffByFile: ctx.diffByFile,
+          numstat: g.numstat,
+          diffByFile: g.diffByFile,
           recentSubjects: ctx.recentSubjects,
           branch: ctx.status.branch,
           ticket: ctx.ticket,
@@ -1763,39 +1897,18 @@ export async function generateCommitPlan(workspaceRoot, { mcpServer = null, batc
         { language: lang, style: ctx.style, scopeHint: g.scope, groups: [g], trailer },
       ).message;
     }
+    const relPaths = g.entries.filter((e) => !e.hunkIds).map((e) => e.file.relPath);
+    const hunks = g.entries.filter((e) => e.hunkIds).map((e) => ({ relPath: e.file.relPath, ids: e.hunkIds }));
     return {
       id: g.id,
       scope: g.scope,
-      files: g.files.map((f) => ({
-        relPath: f.relPath,
-        name: f.name,
-        code: f.code,
-        ...(f.origPath ? { origPath: f.origPath } : {}),
-        add: ctx.numstat[f.relPath]?.add || 0,
-        del: ctx.numstat[f.relPath]?.del || 0,
-      })),
-      relPaths: g.files.map((f) => f.relPath),
+      files: g.entries.map((e) => formatPlanFileEntry(e.file, g.numstat, hunkMap, e.hunkIds)),
+      relPaths,
+      ...(hunks.length ? { hunks } : {}),
       message,
       subject: message.split(/\r?\n/)[0] || '',
     };
   });
-
-  // Hunks let the UI move parts of a file into another commit (modified text files only)
-  let hunkMap = new Map();
-  try {
-    const rels = ctx.targetFiles.map((f) => f.relPath);
-    hunkMap = await collectFileHunks(root, ctx.useStaged ? { stagedPaths: rels } : { unstagedPaths: rels });
-  } catch {
-    // Plan still works at file level
-  }
-  for (const g of plannedGroups) {
-    for (const f of g.files) {
-      const h = hunkMap.get(f.relPath);
-      if (h && h.hunks.length > 1 && !isSecretFile(f.relPath)) {
-        f.hunks = h.hunks.map((hk) => ({ id: hk.id, header: hk.header, add: hk.add, del: hk.del, preview: hk.preview }));
-      }
-    }
-  }
 
   return {
     workspace: root,
@@ -1804,6 +1917,90 @@ export async function generateCommitPlan(workspaceRoot, { mcpServer = null, batc
     source: usedAi ? 'ai' : 'diff-analysis',
     fileCount: ctx.targetFiles.length,
     groups: plannedGroups,
+  };
+}
+
+/** Validates and hydrates an AI-supplied split commit plan into the UI plan format. */
+export async function hydrateAgentCommitPlan(workspaceRoot, { groups = [], batchTrailer = false } = {}) {
+  const root = realpathSync(workspaceRoot);
+  const ctx = await collectGitCommitContext(root);
+  if (!Array.isArray(groups) || !groups.length) throw new Error('Provide at least one commit group.');
+  const targetByPath = new Map(ctx.targetFiles.map((f) => [f.relPath, f]));
+  const hunkMap = await collectFileHunks(
+    root,
+    ctx.useStaged ? { stagedPaths: ctx.targetFiles.map((f) => f.relPath) } : { unstagedPaths: ctx.targetFiles.map((f) => f.relPath) },
+  ).catch(() => new Map());
+
+  const resolvedBatchId = makeBatchId();
+  const wholeUsed = new Set();
+  const hunkUsed = new Set();
+  const hydrated = [];
+
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    const cleanMsg = String(g?.message || '')
+      .trim()
+      .replace(/^```[a-z]*\n?/i, '')
+      .replace(/\n?```$/i, '')
+      .trim();
+    if (!cleanMsg) throw new Error(`Commit group #${i + 1} is missing a commit message.`);
+    const relPaths = sanitizeRelPaths(root, g?.relPaths || []);
+    const hunks = (Array.isArray(g?.hunks) ? g.hunks : [])
+      .map((h) => ({ relPath: sanitizeRelPaths(root, [h?.relPath])[0], ids: [...new Set((h?.ids || []).map(String))] }))
+      .filter((h) => h.relPath && h.ids.length);
+    if (!relPaths.length && !hunks.length) throw new Error(`Commit group #${i + 1} has no files or hunks.`);
+
+    const files = [];
+    for (const rel of relPaths) {
+      const f = targetByPath.get(rel);
+      if (!f) throw new Error(`File "${rel}" has no changes to commit.`);
+      if (wholeUsed.has(rel)) throw new Error(`File "${rel}" appears in more than one commit group.`);
+      wholeUsed.add(rel);
+      files.push(formatPlanFileEntry(f, ctx.numstat, hunkMap));
+    }
+    for (const h of hunks) {
+      const f = targetByPath.get(h.relPath);
+      if (!f) throw new Error(`File "${h.relPath}" has no changes to commit.`);
+      if (wholeUsed.has(h.relPath)) throw new Error(`File "${h.relPath}" appears in more than one commit group.`);
+      const hInfo = hunkMap.get(h.relPath);
+      const known = new Set((hInfo?.hunks || []).map((hk) => hk.id));
+      for (const id of h.ids) {
+        if (!known.has(id)) throw new Error(`Unknown hunk "${id}" for "${h.relPath}".`);
+        const key = `${h.relPath}\u0000${id}`;
+        if (hunkUsed.has(key)) throw new Error(`Hunk "${id}" of "${h.relPath}" appears in more than one group.`);
+        hunkUsed.add(key);
+      }
+      const chosen = (hInfo?.hunks || []).filter((hk) => h.ids.includes(hk.id));
+      const hStat = {
+        [h.relPath]: {
+          add: chosen.reduce((n, hk) => n + hk.add, 0),
+          del: chosen.reduce((n, hk) => n + hk.del, 0),
+        },
+      };
+      files.push(formatPlanFileEntry(f, hStat, hunkMap, h.ids));
+    }
+
+    const trailer = batchTrailer && groups.length > 1 ? `Batch: ${resolvedBatchId} (${i + 1}/${groups.length})` : '';
+    const message = trailer ? appendTrailer(cleanMsg, trailer) : cleanMsg;
+    const scope = String(g?.scope || inferFeatureArea(files[0].relPath) || '').trim();
+    hydrated.push({
+      id: scope || `group-${i + 1}`,
+      scope,
+      files,
+      relPaths,
+      ...(hunks.length ? { hunks } : {}),
+      message,
+      subject: message.split(/\r?\n/)[0] || '',
+    });
+  }
+
+  return {
+    workspace: root,
+    target: ctx.useStaged ? 'staged' : 'working-tree',
+    batchId: resolvedBatchId,
+    source: 'ai',
+    fileCount: ctx.targetFiles.length,
+    groups: hydrated,
   };
 }
 

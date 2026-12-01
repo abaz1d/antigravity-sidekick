@@ -585,6 +585,29 @@ test('MCP stdio server exercises all 19 tools, search/replace, git commit & gene
       arguments: { url: '--upload-pack=evil', parentDir: projA },
     });
     assert.equal(badClone.result.isError, true);
+
+    // 16. sidekick_commit_context(mode='plan') + sidekick_set_commit_plan -> pendingPlan pickup
+    writeFileSync(join(projA, 'README.md'), '# Updated\nMore docs\n');
+    const planCtxRes = await rpc('tools/call', {
+      name: 'sidekick_commit_context',
+      arguments: { workspace_path: projA, mode: 'plan' },
+    });
+    assert.ok(!planCtxRes.result.isError);
+    assert.match(planCtxRes.result.content[0].text, /Suggested split groups/);
+    const setPlanRes = await rpc('tools/call', {
+      name: 'sidekick_set_commit_plan',
+      arguments: {
+        workspace_path: projA,
+        groups: [{ scope: 'docs', message: 'docs: update README overview', relPaths: ['README.md'] }],
+      },
+    });
+    assert.ok(!setPlanRes.result.isError);
+    assert.equal(setPlanRes.result.structuredContent.groupCount, 1);
+    const pendingPlanRes = await rpc('tools/call', {
+      name: 'sidekick_git_generate_commit_msg',
+      arguments: { workspace: projA, mode: 'pending' },
+    });
+    assert.equal(pendingPlanRes.result.structuredContent.pendingPlan.plan.groups[0].scope, 'docs');
   } finally {
     child.kill();
     rmSync(dataDir, { recursive: true, force: true });

@@ -215,8 +215,9 @@ const sshHostInputSchema = z.object({
   sshOptions: z.array(z.string()).optional(),
   ...hostOptionFields,
 });
-// Commit messages written by the agent (sidekick_set_commit_message), picked up by the UI
+// Commit messages and split plans written by the agent, picked up by the UI
 const pendingAgentCommitMessages = new Map();
+const pendingAgentCommitPlans = new Map();
 // Changes on every process start; the UI polls it to know a restarted server is ready.
 const SERVER_INSTANCE_ID = randomUUID();
 
@@ -1940,7 +1941,12 @@ export function createSidekickServer(
         if (mode === 'pending') {
           const pending = pendingAgentCommitMessages.get(root) || null;
           if (pending) pendingAgentCommitMessages.delete(root);
-          return okResult(pending ? 'Agent commit message ready' : 'No agent message yet', { workspace: root, pending });
+          const pendingPlan = pendingAgentCommitPlans.get(root) || null;
+          if (pendingPlan) pendingAgentCommitPlans.delete(root);
+          return okResult(
+            pending || pendingPlan ? 'Agent commit draft ready' : 'No agent message yet',
+            { workspace: root, pending, pendingPlan },
+          );
         }
         if (mode === 'group') {
           const data = await generateGroupMessage(root, { relPaths, hunks, mcpServer: server, language, trailer });
@@ -4097,17 +4103,18 @@ export function createSidekickServer(
     {
       title: 'Read Changes for a Commit Message',
       description:
-        'Returns what a git commit message should describe for a repository: branch, whether staged or working-tree changes will be committed, changed files with line counts, a diff excerpt (secrets files are hidden), and the repo commit conventions/language. Use only when the user asks you to write a commit message for Sidekick, then call sidekick_set_commit_message. Read-only: it never commits.',
+        'Returns what a git commit message should describe for a repository: branch, whether staged or working-tree changes will be committed, changed files with line counts, a diff excerpt (secrets files are hidden), and the repo commit conventions/language. Pass mode="plan" when preparing a feature-grouped split commit plan (also returns suggested groups and hunk IDs). Call sidekick_set_commit_message or sidekick_set_commit_plan afterward. Read-only: it never commits.',
       inputSchema: {
         workspace_path: z.string().describe('Absolute path of the git repository (from the Sidekick request).'),
+        mode: z.enum(['single', 'plan']).optional().describe('Use "plan" when preparing a multi-commit split plan; defaults to "single".'),
       },
     },
-    async ({ workspace_path }) => {
+    async ({ workspace_path, mode = 'single' }) => {
       try {
         const root = resolveWorkspaceRoot(workspace_path);
         const settings = stateStore.getSettings() || {};
-        const data = await buildAgentCommitContext(root, { language: settings.commitLanguage || 'auto' });
-        return okResult(data.text, { workspace: data.workspace, language: data.language, target: data.target });
+        const data = await buildAgentCommitContext(root, { language: settings.commitLanguage || 'auto', mode });
+        return okResult(data.text, { workspace: data.workspace, language: data.language, target: data.target, mode });
       } catch (err) {
         return errorResult(err);
       }
@@ -4135,6 +4142,54 @@ export function createSidekickServer(
           .trim();
         pendingAgentCommitMessages.set(root, { message: clean, at: Date.now() });
         return okResult('Commit message placed in the Sidekick commit box. The user reviews and commits it.', { ok: true });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_set_commit_plan',
+    {
+      title: 'Fill Sidekick Split Commit Plan',
+      description:
+        "Puts a feature-grouped split commit plan into Sidekick's Source Control Split Plan panel for the user to review and execute. It does NOT commit. Call after sidekick_commit_context(mode='plan').",
+      inputSchema: {
+        workspace_path: z.string().describe('Absolute path of the git repository.'),
+        groups: z
+          .array(
+            z.object({
+              scope: z.string().max(40).optional().describe('Short feature scope label (e.g. "db", "terminal", "ui").'),
+              message: z.string().min(1).max(8000).describe('Commit message for this group (subject + optional blank line and bullets).'),
+              relPaths: z.array(z.string()).optional().describe('Whole files belonging to this commit group.'),
+              hunks: z
+                .array(
+                  z.object({
+                    relPath: z.string(),
+                    ids: z.array(z.string()).min(1),
+                  }),
+                )
+                .optional()
+                .describe('Optional subset of hunks for a file split across multiple groups.'),
+            }),
+          )
+          .min(1)
+          .max(20),
+      },
+    },
+    async ({ workspace_path, groups }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace_path);
+        const settings = stateStore.getSettings() || {};
+        const plan = await hydrateAgentCommitPlan(root, {
+          groups,
+          batchTrailer: Boolean(settings.commitBatchTrailer),
+        });
+        pendingAgentCommitPlans.set(root, { plan, at: Date.now() });
+        return okResult(
+          `Split commit plan (${plan.groups.length} group${plan.groups.length === 1 ? '' : 's'}) placed in Sidekick. The user reviews and commits it.`,
+          { ok: true, groupCount: plan.groups.length, batchId: plan.batchId },
+        );
       } catch (err) {
         return errorResult(err);
       }
