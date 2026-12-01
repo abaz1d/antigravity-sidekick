@@ -22,8 +22,8 @@ import { isBinaryBuffer, realPath as realpathSync } from './shared.mjs';
 import { detectLanguage, resolveInsideWorkspace, resolveWorkspaceRoot } from './workspace.mjs';
 
 const execFileAsync = promisify(execFile);
-const MAX_IMAGE_PREVIEW_BYTES = 512 * 1024;
-const IMAGE_MIME_BY_EXT = {
+export const MAX_IMAGE_PREVIEW_BYTES = 512 * 1024;
+export const IMAGE_MIME_BY_EXT = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -45,6 +45,7 @@ export const MEDIA_MIME_BY_EXT = {
   '.webm': { kind: 'video', mime: 'video/webm' },
   '.mov': { kind: 'video', mime: 'video/quicktime' },
   '.m4v': { kind: 'video', mime: 'video/mp4' },
+  '.pdf': { kind: 'pdf', mime: 'application/pdf' },
 };
 
 function normalizeRel(root, absTarget) {

@@ -481,6 +481,12 @@ export function classifySshChunk(rawData) {
 export class TerminalManager {
   constructor() {
     this.sessions = new Map();
+    // slotKey -> sessionId: lets several Sidekick views of one project ask for "the terminal for this slot"
+    // (layout restore, recovery after a restart) and get the same session instead of one each.
+    this.slots = new Map();
+    this.slotChain = new Map();
+    // ids closed on purpose, so other views drop their panes instead of recovering them as "lost"
+    this.closedIds = new Map();
     this.upgradeHandlers = new Map();
     this.httpHandlers = new Map();
     this.httpServer = null;
@@ -490,6 +496,10 @@ export class TerminalManager {
     this.wsToken = randomBytes(32).toString('hex');
     this.wsStartPromise = null;
     this.sessionLogDir = join(homedir(), '.sidekick', 'session-logs');
+  }
+
+  get maxSessions() {
+    return MAX_SESSIONS;
   }
 
   registerUpgradeHandler(pathname, handler) {
@@ -799,9 +809,28 @@ export class TerminalManager {
     return null;
   }
 
-  async openSession({
+  /**
+   * Opens (or attaches to) a terminal session. With `slotKey`, concurrent and repeated requests for the same
+   * slot are serialized and resolve to one live session, even with forceNew; only an explicit user action
+   * (no slotKey) creates an additional session.
+   */
+  async openSession(opts = {}) {
+    const slotKey = opts.kind !== 'ssh' && typeof opts.slotKey === 'string' ? opts.slotKey.slice(0, 160) : '';
+    if (!slotKey) return this._openSessionImpl(opts);
+    const prev = this.slotChain.get(slotKey) || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => this._openSessionImpl({ ...opts, slotKey }));
+    this.slotChain.set(slotKey, run);
+    try {
+      return await run;
+    } finally {
+      if (this.slotChain.get(slotKey) === run) this.slotChain.delete(slotKey);
+    }
+  }
+
+  async _openSessionImpl({
     kind = 'local',
     sessionId = '',
+    slotKey = '',
     cwd,
     projectRoot = '',
     projectRoots = [],
@@ -813,7 +842,14 @@ export class TerminalManager {
     shell = '',
     shellIntegration = true,
   } = {}) {
-    if (kind === 'local' && !forceNew) {
+    const slottedId = kind === 'local' && slotKey ? this.slots.get(slotKey) : null;
+    const slotted = slottedId ? this.sessions.get(slottedId) : null;
+    const slottedLive = slotted && slotted.kind === 'local' && slotted.alive ? slotted : null;
+    // Asking for a live session by id is an attach, never a spawn, even with forceNew: a view that shows another
+    // view's split pane sends both, and spawning there made every view add a PTY for the other's split.
+    const idTarget = kind === 'local' && sessionId ? this.sessions.get(sessionId) : null;
+    const idLive = Boolean(idTarget && idTarget.kind === 'local' && idTarget.alive);
+    if (kind === 'local' && (slottedLive || idLive || !forceNew)) {
       let lookupRoot = projectRoot || '';
       if (!lookupRoot && cwd && existsSync(cwd)) {
         try {
@@ -825,11 +861,13 @@ export class TerminalManager {
       if (!lookupRoot && !projectRoots?.length) lookupRoot = homedir();
       const byId = sessionId ? this.sessions.get(sessionId) : null;
       const matchedById = Boolean(byId && byId.kind === 'local' && byId.alive);
-      const existing = matchedById
-        ? byId
-        : this.findLiveLocalSession(lookupRoot, projectRoots);
+      const existing = slottedLive
+        ? slottedLive
+        : matchedById
+          ? byId
+          : this.findLiveLocalSession(lookupRoot, projectRoots);
       if (existing) {
-        if (!matchedById) {
+        if (!matchedById && !slottedLive) {
           // Merge any new workspace roots from this conversation into the shared project session
           const mergedRoots = normalizeProjectRoots([...(existing.projectRoots || []), ...projectRoots], lookupRoot);
           if (mergedRoots.length > (existing.projectRoots?.length || 0)) {
@@ -1077,7 +1115,11 @@ export class TerminalManager {
       sshError: null,
       connLogs,
       protocol,
-      startupCommand: hostSessionOpts?.startupCommand || '',
+      startupCommand: (() => {
+        const cdCmd = kind === 'ssh' && cwd && !/[\r\n\0]/.test(cwd) ? `cd -- ${shellQuote(cwd)}` : '';
+        const base = hostSessionOpts?.startupCommand || '';
+        return cdCmd && base ? `${cdCmd} && ${base}` : cdCmd || base;
+      })(),
       startupSent: false,
       logStream: null,
       logPath: null,
@@ -1127,6 +1169,15 @@ export class TerminalManager {
     });
 
     this.sessions.set(id, session);
+    if (kind === 'local' && slotKey) {
+      this.slots.set(slotKey, id);
+      // slots only matter while their session lives: drop stale ones so the map cannot grow without bound
+      if (this.slots.size > 400) {
+        for (const [k, sid] of this.slots) {
+          if (!this.sessions.get(sid)?.alive) this.slots.delete(k);
+        }
+      }
+    }
     return {
       sessionId: id,
       title: session.title,
@@ -1153,7 +1204,7 @@ export class TerminalManager {
 
   writeSession(sessionId, data) {
     const session = this.sessions.get(sessionId);
-    if (!session) throw new Error('Terminal session not found.');
+    if (!session) throw new Error(this.closedIds.has(sessionId) ? 'Terminal session was closed.' : 'Terminal session not found.');
     if (!session.alive) throw new Error('Terminal session has exited.');
     session.pty.write(String(data));
     this._scheduleTitleCheck(session);
@@ -1162,7 +1213,7 @@ export class TerminalManager {
 
   injectPassword(sessionId, password) {
     const session = this.sessions.get(sessionId);
-    if (!session) throw new Error('Terminal session not found.');
+    if (!session) throw new Error(this.closedIds.has(sessionId) ? 'Terminal session was closed.' : 'Terminal session not found.');
     if (!session.alive) throw new Error('Terminal session has exited.');
     if (!password) throw new Error('No saved password found for this host.');
     session.pty.write(`${String(password)}\r`);
@@ -1171,7 +1222,7 @@ export class TerminalManager {
 
   resizeSession(sessionId, cols, rows) {
     const session = this.sessions.get(sessionId);
-    if (!session) throw new Error('Terminal session not found.');
+    if (!session) throw new Error(this.closedIds.has(sessionId) ? 'Terminal session was closed.' : 'Terminal session not found.');
     if (session.alive) {
       const size = sanitizeColsRows(cols, rows);
       session.pty.resize(size.cols, size.rows);
@@ -1181,7 +1232,7 @@ export class TerminalManager {
 
   pollSession(sessionId, cursor = 0) {
     const session = this.sessions.get(sessionId);
-    if (!session) throw new Error('Terminal session not found.');
+    if (!session) throw new Error(this.closedIds.has(sessionId) ? 'Terminal session was closed.' : 'Terminal session not found.');
     let out = '';
     let bytes = 0;
     let nextCursor = cursor;
@@ -1241,7 +1292,14 @@ export class TerminalManager {
     session.clients.clear();
     this._closeLog(session);
     this.sessions.delete(sessionId);
+    this.closedIds.set(sessionId, Date.now());
+    if (this.closedIds.size > 300) this.closedIds.delete(this.closedIds.keys().next().value);
     return { closed: true, sessionId };
+  }
+
+  /** Ids closed on purpose since this server started (a restart forgets them, so lost sessions still recover). */
+  recentlyClosed() {
+    return [...this.closedIds.keys()];
   }
 
   listSessions() {
@@ -1257,6 +1315,9 @@ export class TerminalManager {
       alive: s.alive,
       exitCode: s.exitCode,
       cursor: s.nextSeq,
+      pid: s.pty?.pid || null,
+      createdAt: s.createdAt || null,
+      ...(s.kind === 'ssh' ? { sshState: s.sshState } : {}),
     }));
   }
 

@@ -743,6 +743,7 @@ export function createSettingsController({
   onSettingsChange,
   persistSettings,
   onReloadPlugin,
+  isReloading,
   getUpdateState,
   onCheckUpdate,
   onUpdatePlugin,
@@ -752,6 +753,7 @@ export function createSettingsController({
   let settings = loadSettings();
   let draft = { ...settings };
   let filterQuery = '';
+  let confirmReload = false;
 
   function getSettings() {
     return settings;
@@ -937,10 +939,19 @@ export function createSettingsController({
                   <div class="settings-row">
                     <div class="settings-row-info">
                       <div class="settings-row-label">Reload & Rebuild Plugin</div>
-                      <div class="settings-row-desc">Rebuild UI bundle and restart the Sidekick MCP server (⌥⇧⌘R).</div>
+                      <div class="settings-row-desc">${
+                        confirmReload && !isReloading?.() && !u.updating
+                          ? 'Rebuild UI bundle and reload the Sidekick MCP server? Active DB, SFTP, and port-forward connections will reset.'
+                          : 'Rebuild UI bundle and reload the Sidekick MCP server (⌥⇧⌘R).'
+                      }</div>
                     </div>
-                    <div class="settings-row-control">
-                      <button type="button" id="btnSettingsReloadPlugin" class="btn-sm secondary">Reload Plugin</button>
+                    <div class="settings-row-control settings-row-actions">
+                      ${
+                        confirmReload && !isReloading?.() && !u.updating
+                          ? `<button type="button" id="btnSettingsReloadCancel" class="btn-sm secondary">Cancel</button>
+                      <button type="button" id="btnSettingsReloadConfirm" class="btn-sm primary">Confirm Reload</button>`
+                          : `<button type="button" id="btnSettingsReloadPlugin" class="btn-sm secondary" ${isReloading?.() || u.updating ? 'disabled' : ''}>${isReloading?.() ? 'Reloading…' : 'Reload Plugin'}</button>`
+                      }
                     </div>
                   </div>`;
                   })()
@@ -1030,7 +1041,27 @@ export function createSettingsController({
 
     const reloadBtn = document.getElementById('btnSettingsReloadPlugin');
     if (reloadBtn) {
-      reloadBtn.onclick = () => onReloadPlugin?.();
+      reloadBtn.onclick = () => {
+        confirmReload = true;
+        renderSettingsTabBody(_tab, body);
+      };
+    }
+
+    const reloadCancelBtn = document.getElementById('btnSettingsReloadCancel');
+    if (reloadCancelBtn) {
+      reloadCancelBtn.onclick = () => {
+        confirmReload = false;
+        renderSettingsTabBody(_tab, body);
+      };
+    }
+
+    const reloadConfirmBtn = document.getElementById('btnSettingsReloadConfirm');
+    if (reloadConfirmBtn) {
+      reloadConfirmBtn.onclick = () => {
+        confirmReload = false;
+        onReloadPlugin?.();
+        renderSettingsTabBody(_tab, body);
+      };
     }
 
     body.querySelectorAll('[data-setting-key]').forEach((el) => {

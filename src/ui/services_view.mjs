@@ -6,6 +6,7 @@ const SVC_ICONS = {
   stop: ci('debug-stop'),
   restart: ci('debug-restart'),
   logs: ci('output'),
+  shell: ci('terminal'),
   external: ci('link-external'),
   kill: ci('trash'),
 };
@@ -19,6 +20,7 @@ export function createServicesController({
   showToast,
   rerenderSidebar,
   onBadgeChange,
+  openTerminalMonitor,
 }) {
   const svcState = {
     loaded: false,
@@ -31,9 +33,11 @@ export function createServicesController({
     portFilter: '',
     confirmKillPid: null,
     confirmDockerStopId: null,
+    confirmComposeDownId: null,
     dockerAvailable: true,
     dockerError: null,
     containers: [],
+    composeFiles: [],
     busyDockerIds: new Set(),
     collapsed: new Set(), // 'tasks' | 'ports' | 'docker' (expanded by default)
   };
@@ -70,6 +74,7 @@ export function createServicesController({
       svcState.dockerAvailable = res.docker?.available !== false;
       svcState.dockerError = res.docker?.error || null;
       svcState.containers = Array.isArray(res.docker?.containers) ? res.docker.containers : [];
+      svcState.composeFiles = Array.isArray(res.compose?.files) ? res.compose.files : [];
       if (svcState.confirmKillPid !== null && !svcState.ports.some((p) => p.pid === svcState.confirmKillPid)) {
         svcState.confirmKillPid = null;
       }
@@ -78,6 +83,12 @@ export function createServicesController({
         !svcState.containers.some((c) => c.id === svcState.confirmDockerStopId)
       ) {
         svcState.confirmDockerStopId = null;
+      }
+      if (
+        svcState.confirmComposeDownId !== null &&
+        !svcState.composeFiles.some((f) => f.id === svcState.confirmComposeDownId)
+      ) {
+        svcState.confirmComposeDownId = null;
       }
       svcState.loaded = true;
       updateBadge();
@@ -142,10 +153,45 @@ export function createServicesController({
     });
   }
 
+  async function openDockerShell(container) {
+    const safeId = String(container?.id || '').replace(/[^a-zA-Z0-9_.-]/g, '');
+    if (!safeId) return;
+    await runCommandInTerminal({
+      title: `sh:${container.name || safeId.slice(0, 12)}`,
+      command: `docker exec -it ${safeId} sh -lc "command -v bash >/dev/null 2>&1 && exec bash || exec sh"`,
+    });
+  }
+
+  async function runComposeAction(item, action) {
+    const safeRel = String(item?.relPath || '').replace(/[^a-zA-Z0-9_.-]/g, '');
+    if (!safeRel || !item?.workspace) return;
+    const cmdMap = {
+      up: `docker compose -f ${safeRel} up -d`,
+      down: `docker compose -f ${safeRel} down`,
+      restart: `docker compose -f ${safeRel} restart`,
+      logs: `docker compose -f ${safeRel} logs -f --tail 100`,
+    };
+    const cmd = cmdMap[action];
+    if (!cmd) return;
+    await runCommandInTerminal({
+      cwd: item.workspace,
+      title: `compose:${action}`,
+      command: cmd,
+    });
+    showToast(`Running "${cmd}" in terminal`);
+  }
+
   function renderSidebarHeader(actionsEl) {
     actionsEl.innerHTML = `
+      ${
+        openTerminalMonitor
+          ? `<button type="button" class="icon-btn" id="btnSvcTermMonitor" title="Monitor Terminal Sessions" aria-label="Monitor Terminal Sessions">${SVC_ICONS.shell}</button>`
+          : ''
+      }
       <button type="button" class="icon-btn" id="btnSvcRefresh" title="Refresh Services, Ports & Tasks" aria-label="Refresh Services, Ports and Tasks">${ICONS.refresh}</button>
     `;
+    const termBtn = actionsEl.querySelector('#btnSvcTermMonitor');
+    if (termBtn && openTerminalMonitor) termBtn.onclick = () => openTerminalMonitor();
     const btn = actionsEl.querySelector('#btnSvcRefresh');
     if (btn) btn.onclick = () => refresh({ silent: false });
   }
@@ -167,7 +213,7 @@ export function createServicesController({
     let body = '';
     if (!collapsed) {
       if (allTasks === 0) {
-        body = '<div class="svc-empty">No scripts found in <code>package.json</code>, <code>Makefile</code>, or <code>mise.toml</code>.</div>';
+        body = '<div class="svc-empty">No scripts found in <code>package.json</code>, <code>Makefile</code>, <code>mise.toml</code>, <code>pyproject.toml</code>, <code>Cargo.toml</code>, <code>Justfile</code>, <code>Taskfile.yml</code>, or <code>composer.json</code>.</div>';
       } else {
         const multiRoot = svcState.taskGroups.length > 1;
         body = svcState.taskGroups
@@ -292,10 +338,44 @@ export function createServicesController({
             <div>${esc(svcState.dockerError || 'Docker is unavailable.')}</div>
             <button type="button" class="btn-sm secondary" data-svc-retry="1">Retry</button>
           </div>`;
-      } else if (svcState.containers.length === 0) {
-        body = '<div class="svc-empty">No Docker containers found on this machine.</div>';
+      } else if (svcState.containers.length === 0 && svcState.composeFiles.length === 0) {
+        body = '<div class="svc-empty">No Docker containers or Compose files found.</div>';
       } else {
-        body = svcState.containers
+        const composeHtml = svcState.composeFiles.length
+          ? svcState.composeFiles
+              .map((cf) => {
+                const confirmingDown = svcState.confirmComposeDownId === cf.id;
+                return `
+                  <div class="svc-row" title="${esc(cf.file)}">
+                    <div class="svc-row-main">
+                      <span class="svc-row-title">${esc(cf.relPath)}</span>
+                      <span class="host-meta-tag">compose</span>
+                    </div>
+                    <div class="svc-row-sub">${esc(cf.workspaceName)}</div>
+                    <div class="svc-row-actions">
+                      <button type="button" class="row-action-btn" data-svc-compose-act="up" data-svc-compose-id="${esc(cf.id)}" title="Docker Compose Up (-d)" aria-label="Compose Up ${esc(cf.relPath)}">${SVC_ICONS.play}</button>
+                      <button type="button" class="row-action-btn" data-svc-compose-act="logs" data-svc-compose-id="${esc(cf.id)}" title="Tail Compose Logs" aria-label="Compose Logs ${esc(cf.relPath)}">${SVC_ICONS.logs}</button>
+                      <button type="button" class="row-action-btn" data-svc-compose-act="restart" data-svc-compose-id="${esc(cf.id)}" title="Restart Compose Services" aria-label="Compose Restart ${esc(cf.relPath)}">${SVC_ICONS.restart}</button>
+                      <button type="button" class="row-action-btn danger" data-svc-compose-ask-down="${esc(cf.id)}" title="Docker Compose Down" aria-label="Compose Down ${esc(cf.relPath)}">${SVC_ICONS.stop}</button>
+                    </div>
+                  </div>
+                  ${
+                    confirmingDown
+                      ? `
+                    <div class="svc-confirm" role="alert">
+                      <span>Stop &amp; remove containers for "${esc(cf.relPath)}"?</span>
+                      <div class="svc-confirm-btns">
+                        <button type="button" class="btn-sm danger" data-svc-compose-do-down="${esc(cf.id)}">Compose Down</button>
+                        <button type="button" class="btn-sm secondary" data-svc-compose-cancel-down="1">Cancel</button>
+                      </div>
+                    </div>`
+                      : ''
+                  }
+                `;
+              })
+              .join('')
+          : '';
+        const containersHtml = svcState.containers
           .map((c) => {
             const busy = svcState.busyDockerIds.has(c.id);
             const confirmingStop = svcState.confirmDockerStopId === c.id;
@@ -310,6 +390,7 @@ export function createServicesController({
                   ${
                     c.running
                       ? `
+                    <button type="button" class="row-action-btn" data-svc-docker-exec="${esc(c.id)}" title="Open Shell (docker exec)" aria-label="Shell in ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.shell}</button>
                     <button type="button" class="row-action-btn" data-svc-docker-logs="${esc(c.id)}" title="Tail Container Logs in Terminal" aria-label="Logs for ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.logs}</button>
                     <button type="button" class="row-action-btn" data-svc-docker-act="restart" data-svc-docker-id="${esc(c.id)}" title="Restart Container" aria-label="Restart ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.restart}</button>
                     <button type="button" class="row-action-btn danger" data-svc-docker-ask-stop="${esc(c.id)}" title="Stop Container" aria-label="Stop ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.stop}</button>
@@ -336,6 +417,7 @@ export function createServicesController({
             `;
           })
           .join('');
+        body = `${composeHtml}${containersHtml}`;
       }
     }
     return `<section class="svc-section">${renderSectionHeader('docker', 'Docker Containers', countLabel)}${body}</section>`;
@@ -476,6 +558,43 @@ export function createServicesController({
         return;
       }
 
+      const execBtn = e.target.closest('[data-svc-docker-exec]');
+      if (execBtn) {
+        const c = svcState.containers.find((item) => item.id === execBtn.dataset.svcDockerExec);
+        if (c) openDockerShell(c);
+        return;
+      }
+
+      const askComposeDown = e.target.closest('[data-svc-compose-ask-down]');
+      if (askComposeDown) {
+        const id = askComposeDown.dataset.svcComposeAskDown;
+        svcState.confirmComposeDownId = svcState.confirmComposeDownId === id ? null : id;
+        rerenderSidebar();
+        return;
+      }
+
+      if (e.target.closest('[data-svc-compose-cancel-down]')) {
+        svcState.confirmComposeDownId = null;
+        rerenderSidebar();
+        return;
+      }
+
+      const doComposeDown = e.target.closest('[data-svc-compose-do-down]');
+      if (doComposeDown) {
+        const cf = svcState.composeFiles.find((item) => item.id === doComposeDown.dataset.svcComposeDoDown);
+        svcState.confirmComposeDownId = null;
+        rerenderSidebar();
+        if (cf) runComposeAction(cf, 'down');
+        return;
+      }
+
+      const composeAct = e.target.closest('[data-svc-compose-act]');
+      if (composeAct) {
+        const cf = svcState.composeFiles.find((item) => item.id === composeAct.dataset.svcComposeId);
+        if (cf) runComposeAction(cf, composeAct.dataset.svcComposeAct);
+        return;
+      }
+
       const logsBtn = e.target.closest('[data-svc-docker-logs]');
       if (logsBtn) {
         const c = svcState.containers.find((item) => item.id === logsBtn.dataset.svcDockerLogs);
@@ -493,8 +612,10 @@ export function createServicesController({
   function onWorkspacesChanged() {
     svcState.loaded = false;
     svcState.taskGroups = [];
+    svcState.composeFiles = [];
     svcState.confirmKillPid = null;
     svcState.confirmDockerStopId = null;
+    svcState.confirmComposeDownId = null;
   }
 
   return {

@@ -340,6 +340,70 @@ test('UI: SQL table staged edits, structure view and destructive-query confirmat
   });
 });
 
+test('UI: SQL Query tool supports selecting and deleting rows on editable single-table SELECT', async () => {
+  await withDom(async (doc) => {
+    const viewerEl = doc.getElementById('viewer');
+    const calls = [];
+    const conn = { id: 'c1', label: 'app', driver: 'postgres', source: 'saved', host: 'localhost', port: 5432, database: 'app' };
+    const { ctrl, views } = makeCtrl(async (_n, args) => {
+      calls.push(args);
+      if (args.action === 'list_connections') return { connections: [conn] };
+      if (args.action === 'run_query') {
+        return {
+          command: 'SELECT',
+          columns: ['user_id', 'nama'],
+          rows: [
+            [1300245, 'IIS'],
+            [1300246, 'IIS 2'],
+          ],
+          rowCount: 2,
+          durationMs: 5,
+        };
+      }
+      if (args.action === 'table_schema') {
+        return {
+          columns: [
+            { name: 'user_id', type: 'integer', isPk: true, nullable: false },
+            { name: 'nama', type: 'text', nullable: true },
+          ],
+        };
+      }
+      if (args.action === 'delete_rows') {
+        return { affected: args.pkFilters.length, table: args.table };
+      }
+      return {};
+    });
+    await ctrl.refresh({ silent: true });
+    const qTab = {
+      key: 'db-query:c1:2',
+      dbQuery: { connId: 'c1', driver: 'postgres', sql: 'SELECT user_id, nama FROM public."user"', limit: 100 },
+    };
+    views.viewer = () => ctrl.renderDbQueryTabBody(qTab, viewerEl);
+    views.viewer();
+    viewerEl.querySelector('#btnDbRunSql').click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.ok(viewerEl.querySelector('[data-row-select="0"]'));
+    assert.equal(viewerEl.querySelector('#btnDbQueryDeleteRows').disabled, true);
+
+    // Select row #2 via row number header and click Delete toolbar button
+    viewerEl.querySelector('[data-row-select="1"]').click();
+    assert.equal(viewerEl.querySelector('#btnDbQueryDeleteRows').disabled, false);
+    viewerEl.querySelector('#btnDbQueryDeleteRows').click();
+    assert.ok(viewerEl.innerHTML.includes('Delete 1 row from'));
+
+    viewerEl.querySelector('#btnDbConfirmDelete').click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const del = calls.find((c) => c.action === 'delete_rows');
+    assert.equal(del.schema, 'public');
+    assert.equal(del.table, 'user');
+    assert.deepEqual(del.pkFilters, [{ user_id: 1300246 }]);
+    assert.equal(qTab.dbQuery.result.rows.length, 1);
+    assert.equal(qTab.dbQuery.result.rows[0][0], 1300245);
+  });
+});
+
 test('UI: MongoDB sidebar tree, collection documents (list/table/JSON), editor and shell', async () => {
   await withDom(async (doc) => {
     const sideEl = doc.getElementById('side');

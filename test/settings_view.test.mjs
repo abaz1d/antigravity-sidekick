@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -244,5 +245,60 @@ test('createSettingsController uses draft/Cancel/Save workflow and WorkspaceStat
     assert.equal(ctrl.getSettings().terminalTheme, 'nord');
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Settings Reload Plugin requires two-step inline confirmation before calling onReloadPlugin', () => {
+  const dom = new JSDOM('<!DOCTYPE html><html><body><div id="body"></div></body></html>');
+  const prevDocument = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    let reloadCalls = 0;
+    let reloading = false;
+    const body = dom.window.document.getElementById('body');
+    const ctrl = createSettingsController({
+      state: { tabs: [], activeTabKey: 'settings' },
+      onSettingsChange: () => {},
+      persistSettings: () => {},
+      onReloadPlugin: () => {
+        reloadCalls++;
+        reloading = true;
+      },
+      isReloading: () => reloading,
+      getUpdateState: () => ({}),
+      renderAll: () => {},
+      showToast: () => {},
+    });
+
+    ctrl.renderSettingsTabBody({ key: 'settings' }, body);
+
+    const initialBtn = dom.window.document.getElementById('btnSettingsReloadPlugin');
+    assert.ok(initialBtn);
+    assert.equal(dom.window.document.getElementById('btnSettingsReloadConfirm'), null);
+
+    // First click reveals Cancel + Confirm Reload without triggering reload yet
+    initialBtn.onclick();
+    assert.equal(reloadCalls, 0);
+    const cancelBtn = dom.window.document.getElementById('btnSettingsReloadCancel');
+    const confirmBtn = dom.window.document.getElementById('btnSettingsReloadConfirm');
+    assert.ok(cancelBtn);
+    assert.ok(confirmBtn);
+
+    // Cancel returns to single Reload Plugin button
+    cancelBtn.onclick();
+    assert.equal(reloadCalls, 0);
+    assert.ok(dom.window.document.getElementById('btnSettingsReloadPlugin'));
+    assert.equal(dom.window.document.getElementById('btnSettingsReloadConfirm'), null);
+
+    // Confirm triggers onReloadPlugin and shows disabled Reloading… state
+    dom.window.document.getElementById('btnSettingsReloadPlugin').onclick();
+    dom.window.document.getElementById('btnSettingsReloadConfirm').onclick();
+    assert.equal(reloadCalls, 1);
+    const busyBtn = dom.window.document.getElementById('btnSettingsReloadPlugin');
+    assert.ok(busyBtn);
+    assert.equal(busyBtn.disabled, true);
+    assert.equal(busyBtn.textContent, 'Reloading…');
+  } finally {
+    globalThis.document = prevDocument;
   }
 });

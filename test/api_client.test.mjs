@@ -8,9 +8,12 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import {
+  ApiHistoryStore,
   WsClientManager,
   deleteRequestFromWorkspace,
+  deleteWorkspaceEnvironment,
   executeApiRequest,
+  getWorkspaceEnvironment,
   importIntoWorkspace,
   interpolateVars,
   listWorkspaceCollections,
@@ -20,6 +23,7 @@ import {
   parseDotEnv,
   parsePostmanCollection,
   saveRequestToWorkspace,
+  saveWorkspaceEnvironment,
   serializeBru,
   toCurl,
 } from '../src/api_client.mjs';
@@ -673,6 +677,90 @@ test('MCP stdio sidekick_api supports ws_connect, authenticated /ws-api bridge s
     child.kill();
     await wsSrv.close();
     rmSync(tmpWs, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('API Key auth, multipart form-data upload, .bru environment CRUD, and ApiHistoryStore work cleanly', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'sk-api-extra-'));
+  const dataDir = mkdtempSync(join(tmpdir(), 'sk-api-hist-'));
+  const srv = await startEchoServer();
+  try {
+    // API Key & Multipart .bru roundtrip
+    const reqObj = {
+      name: 'Upload Doc',
+      method: 'POST',
+      url: `${srv.url}/upload`,
+      auth: { type: 'apikey', key: 'X-Custom', value: '{{MY_KEY}}', in: 'header' },
+      body: {
+        mode: 'multipart',
+        raw: '',
+        form: [
+          { key: 'title', value: 'Report', enabled: true, type: 'text' },
+          { key: 'file', value: 'notes.txt', enabled: true, type: 'file' },
+        ],
+      },
+    };
+    const bruText = serializeBru(reqObj);
+    assert.ok(bruText.includes('auth:apikey {'));
+    assert.ok(bruText.includes('body:multipart-form {'));
+    assert.ok(bruText.includes('@file(notes.txt)'));
+    const parsed = parseBru(bruText);
+    assert.equal(parsed.auth.type, 'apikey');
+    assert.equal(parsed.auth.key, 'X-Custom');
+    assert.equal(parsed.body.mode, 'multipart');
+    assert.equal(parsed.body.form[1].type, 'file');
+    assert.equal(parsed.body.form[1].value, 'notes.txt');
+
+    // Environment CRUD
+    const savedEnv = saveWorkspaceEnvironment(ws, {
+      name: 'staging',
+      vars: { MY_KEY: 'secret-123', BASE_URL: srv.url },
+      secretKeys: ['MY_KEY'],
+    });
+    const loadedEnv = getWorkspaceEnvironment(ws, savedEnv.id);
+    assert.equal(loadedEnv.vars.MY_KEY, 'secret-123');
+    assert.deepEqual(loadedEnv.secretKeys, ['MY_KEY']);
+
+    // Multipart upload + API Key execution against echo server
+    writeFileSync(join(ws, 'notes.txt'), 'hello multipart');
+    writeFileSync(join(ws, '.env'), 'SECRET_KEY=no\n');
+    const res = await executeApiRequest(reqObj, { workspace: ws, envId: savedEnv.id });
+    assert.equal(res.status, 200);
+    const echo = JSON.parse(res.bodyText);
+    assert.equal(echo.custom, 'secret-123');
+    assert.ok(echo.body.includes('Report'));
+    assert.ok(echo.body.includes('hello multipart'));
+
+    // Agent multipart guard blocks sensitive files like .env
+    await assert.rejects(
+      () =>
+        executeApiRequest(
+          {
+            method: 'POST',
+            url: `${srv.url}/upload`,
+            body: { mode: 'multipart', form: [{ key: 'f', value: '.env', type: 'file', enabled: true }] },
+          },
+          { workspace: ws, restrictSecretsToKnownHosts: true },
+        ),
+      /sensitive file/,
+    );
+
+    // Delete env
+    deleteWorkspaceEnvironment(ws, savedEnv.id);
+    assert.equal(listWorkspaceCollections(ws).environments.some((e) => e.id === savedEnv.id), false);
+
+    // Persistent history
+    const hist = new ApiHistoryStore(dataDir);
+    hist.add(ws, { request: reqObj, status: 200, durationMs: 12 });
+    const hist2 = new ApiHistoryStore(dataDir);
+    assert.equal(hist2.list(ws).history.length, 1);
+    assert.equal(hist2.list(ws).history[0].status, 200);
+    hist2.clear(ws);
+    assert.equal(hist2.list(ws).history.length, 0);
+  } finally {
+    await srv.close();
+    rmSync(ws, { recursive: true, force: true });
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

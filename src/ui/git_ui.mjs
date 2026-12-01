@@ -472,7 +472,7 @@ export function createGitUi(deps) {
         const label = r.replace(/^HEAD -> /, '').replace(/^tag: /, '');
         const kind = r.startsWith('tag: ') ? 'tag' : r.includes('/') && !r.startsWith('HEAD') ? 'remote' : 'local';
         const icon = kind === 'tag' ? 'tag' : kind === 'remote' ? 'cloud' : 'git-branch';
-        return `<span class="scm-ref-badge ref-${kind}" title="${esc(r)}"><span class="codicon codicon-${icon}" aria-hidden="true"></span>${esc(label)}</span>`;
+        return `<span class="scm-ref-badge ref-${kind}" title="${esc(r)}"><span class="codicon codicon-${icon}" aria-hidden="true"></span><span class="scm-ref-label">${esc(label)}</span></span>`;
       })
       .join('');
   }

@@ -534,6 +534,14 @@ test('MCP stdio server serves sidekick_db tool end-to-end over JSON-RPC', async 
     assert.equal(selRes.result.isError, undefined);
     assert.equal(selRes.result.structuredContent.rows[0][0], 'Updated Widget');
 
+    const structRes = await rpc('tools/call', {
+      name: 'sidekick_db_inspect',
+      arguments: { action: 'table_structure', connId: conns[0].id, table: 'items', workspace_path: ws },
+    });
+    assert.equal(structRes.result.isError, undefined);
+    assert.equal(structRes.result.structuredContent.table, 'items');
+    assert.ok(structRes.result.structuredContent.ddl.includes('CREATE TABLE'));
+
     const delRes = await rpc('tools/call', {
       name: 'sidekick_db_inspect',
       arguments: { action: 'run_query', connId: conns[0].id, sql: 'DELETE FROM items', workspace_path: ws },
@@ -987,6 +995,72 @@ test('Redis extended DbManager operations (set, list, stream, redisAction, rawRe
     await mgr?.closeAll().catch(() => {});
     server.closeAllConnections?.();
     server.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('SQL CSV/JSON import, ER diagram generation, and SSH tunnel config/guard work on SQLite/DbConnectionStore', async () => {
+  const { DbConnectionStore, DbManager, loadSqliteModule, parseSqlImportData } = await import('../src/db.mjs');
+  const tmp = mkdtempSync(join(tmpdir(), 'sidekick-db-extra-'));
+  try {
+    const csvParsed = parseSqlImportData('csv', 'name,qty\n"Widget, A",3\nBolt,10\n');
+    assert.deepEqual(csvParsed.columns, ['name', 'qty']);
+    assert.equal(csvParsed.rows.length, 2);
+    assert.equal(csvParsed.rows[0].name, 'Widget, A');
+
+    const jsonParsed = parseSqlImportData('json', '[{"name":"Nut","qty":5},{"name":"Washer","qty":12}]');
+    assert.equal(jsonParsed.rows.length, 2);
+
+    const dbFile = join(tmp, 'shop.sqlite');
+    const { DatabaseSync } = await loadSqliteModule();
+    const sdb = new DatabaseSync(dbFile);
+    sdb.exec(`
+      CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+      CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, category_id INTEGER REFERENCES categories(id), title TEXT NOT NULL, qty INTEGER);
+      INSERT INTO categories (name) VALUES ('Hardware');
+    `);
+    sdb.close?.();
+
+    const store = new DbConnectionStore(join(tmp, 'data'));
+    const savedPg = store.saveConnection({
+      driver: 'postgres',
+      host: '10.0.0.5',
+      port: 5432,
+      database: 'app',
+      username: 'pg',
+      sshHostId: 'host_bastion',
+    });
+    assert.equal(savedPg.sshHostId, 'host_bastion');
+
+    const mgr = new DbManager(store);
+    await assert.rejects(() => mgr._openSshTunnel(savedPg), /was not found/);
+
+    const sqliteConn = store.saveConnection({ driver: 'sqlite', filePath: dbFile });
+    const impCsv = await mgr.importTableRows(sqliteConn.id, {
+      table: 'products',
+      format: 'csv',
+      rawText: 'category_id,title,qty\n1,Hammer,4\n1,Nail,50',
+    });
+    assert.equal(impCsv.inserted, 2);
+
+    const impJson = await mgr.importTableRows(sqliteConn.id, {
+      table: 'products',
+      format: 'json',
+      rawText: '[{"category_id":1,"title":"Saw","qty":2}]',
+    });
+    assert.equal(impJson.inserted, 1);
+
+    const preview = await mgr.previewTable(sqliteConn.id, { table: 'products' });
+    assert.equal(preview.rows.length, 3);
+
+    const erd = await mgr.getSchemaDiagram(sqliteConn.id);
+    assert.equal(erd.tableCount, 2);
+    assert.equal(erd.relationCount, 1);
+    assert.ok(erd.mermaid.startsWith('erDiagram'));
+    assert.ok(erd.mermaid.includes('categories ||--o{ products'));
+
+    await mgr.closeAll();
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });

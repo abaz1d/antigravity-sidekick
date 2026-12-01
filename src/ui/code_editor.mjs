@@ -85,6 +85,7 @@ export function createCodeEditorController({
   openWithSystemApp,
   getSelectedExplorerTargetDir,
   onDraftChange,
+  onOpenCommandPalette,
 }) {
   let wordWrap = (() => {
     try {
@@ -625,6 +626,10 @@ export function createCodeEditorController({
 
     // ⌥Z: View: Toggle Word Wrap (bound in the VS Code workbench, not in plain Monaco)
     ed.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.KeyZ, () => toggleWordWrap());
+    if (onOpenCommandPalette) {
+      ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyP, () => onOpenCommandPalette());
+      ed.addCommand(monaco.KeyCode.F1, () => onOpenCommandPalette());
+    }
 
     // Merge conflict actions as CodeLens above each conflict, like VS Code's merge-conflict extension
     codeLensEmitter = new monaco.Emitter();
@@ -1447,6 +1452,7 @@ export function createCodeEditorController({
     requestCloseTab,
     openFindInEditor,
     openGoToLineInEditor,
+    runEditorAction,
     duplicateEntry,
   };
 }

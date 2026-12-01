@@ -39,7 +39,23 @@ const HOST_ICONS = {
   trash: ci('trash'),
   upload: ci('cloud-upload'),
   download: ci('cloud-download'),
+  transferSwap: ci('arrow-swap'),
   upDir: ci('arrow-up'),
+  sortUp: ci('arrow-up'),
+  sortDown: ci('arrow-down'),
+  back: ci('chevron-left'),
+  forward: ci('chevron-right'),
+  eye: ci('eye'),
+  eyeClosed: ci('eye-closed'),
+  filter: ci('filter'),
+  star: ci('star-empty'),
+  pinned: ci('pinned'),
+  more: ci('ellipsis'),
+  archive: ci('export'),
+  extract: ci('download'),
+  retry: ci('debug-restart'),
+  clearAll: ci('clear-all'),
+  queue: ci('history'),
   importIcon: ci('cloud-download'),
   snippet: ci('symbol-snippet'),
   play: ci('play'),
@@ -55,12 +71,123 @@ const HOST_ICONS = {
   stop: ci('debug-stop'),
 };
 
+export const SFTP_ARCHIVE_RE = /\.(tar\.(?:gz|bz2|xz)|tgz|tar|zip)$/i;
+const SFTP_STREAMABLE_RE = /\.(png|jpe?g|gif|webp|svg|ico|bmp|avif|mp4|webm|mov|m4v|mp3|wav|ogg|m4a|flac|aac)$/i;
+const sftpCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
 function formatBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatSpeed(bps) {
+  const n = Number(bps) || 0;
+  if (n <= 0) return '';
+  return `${formatBytes(n)}/s`;
+}
+
+export function formatEta(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (!s) return '';
+  if (s < 60) return `${s}s left`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}m ${rem}s left`;
+  return `${Math.floor(m / 60)}h ${m % 60}m left`;
+}
+
+export function modeToSymbolic(mode) {
+  if (mode == null || !Number.isFinite(Number(mode))) return '';
+  const m = Number(mode) & 0o7777;
+  const u = `${m & 0o400 ? 'r' : '-'}${m & 0o200 ? 'w' : '-'}${m & 0o4000 ? (m & 0o100 ? 's' : 'S') : m & 0o100 ? 'x' : '-'}`;
+  const g = `${m & 0o040 ? 'r' : '-'}${m & 0o020 ? 'w' : '-'}${m & 0o2000 ? (m & 0o010 ? 's' : 'S') : m & 0o010 ? 'x' : '-'}`;
+  const o = `${m & 0o004 ? 'r' : '-'}${m & 0o002 ? 'w' : '-'}${m & 0o1000 ? (m & 0o001 ? 't' : 'T') : m & 0o001 ? 'x' : '-'}`;
+  return `${u}${g}${o}`;
+}
+
+export function modeBitsToObject(mode) {
+  const m = Number.isFinite(Number(mode)) ? Number(mode) & 0o7777 : 0o644;
+  return {
+    ur: Boolean(m & 0o400),
+    uw: Boolean(m & 0o200),
+    ux: Boolean(m & 0o100),
+    gr: Boolean(m & 0o040),
+    gw: Boolean(m & 0o020),
+    gx: Boolean(m & 0o010),
+    or: Boolean(m & 0o004),
+    ow: Boolean(m & 0o002),
+    ox: Boolean(m & 0o001),
+    suid: Boolean(m & 0o4000),
+    sgid: Boolean(m & 0o2000),
+    sticky: Boolean(m & 0o1000),
+  };
+}
+
+export function objectToModeOctal(bits = {}) {
+  const m =
+    (bits.suid ? 0o4000 : 0) |
+    (bits.sgid ? 0o2000 : 0) |
+    (bits.sticky ? 0o1000 : 0) |
+    (bits.ur ? 0o400 : 0) |
+    (bits.uw ? 0o200 : 0) |
+    (bits.ux ? 0o100 : 0) |
+    (bits.gr ? 0o040 : 0) |
+    (bits.gw ? 0o020 : 0) |
+    (bits.gx ? 0o010 : 0) |
+    (bits.or ? 0o004 : 0) |
+    (bits.ow ? 0o002 : 0) |
+    (bits.ox ? 0o001 : 0);
+  return m > 0o777 ? m.toString(8).padStart(4, '0') : m.toString(8).padStart(3, '0');
+}
+
+export function filterSftpEntries(entries, { showHidden = true, filterQuery = '' } = {}) {
+  const q = String(filterQuery || '').trim().toLowerCase();
+  return (entries || []).filter((ent) => {
+    if (!showHidden && ent.name.startsWith('.')) return false;
+    if (q && !ent.name.toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+export function sortSftpEntries(entries, sortCol = 'name', sortDir = 'ascending') {
+  const dirFactor = sortDir === 'descending' ? -1 : 1;
+  return [...(entries || [])].sort((a, b) => {
+    const aDir = a.type === 'dir' ? 0 : 1;
+    const bDir = b.type === 'dir' ? 0 : 1;
+    if (aDir !== bDir) return aDir - bDir;
+    let cmp = 0;
+    if (sortCol === 'size') cmp = (Number(a.size) || 0) - (Number(b.size) || 0);
+    else if (sortCol === 'mtime') cmp = (Number(a.mtime) || 0) - (Number(b.mtime) || 0);
+    if (cmp === 0) cmp = sftpCollator.compare(a.name || '', b.name || '');
+    return cmp * dirFactor;
+  });
+}
+
+export function splitBreadcrumbSegments(rawPath) {
+  const clean = String(rawPath || '').trim();
+  if (!clean) return [{ label: '/', path: '/' }];
+  const isWin = /^[A-Za-z]:/.test(clean) || clean.includes('\\');
+  if (isWin) {
+    const parts = clean.replace(/\\+$/, '').split('\\').filter(Boolean);
+    const out = [];
+    let acc = '';
+    parts.forEach((p, idx) => {
+      acc = idx === 0 ? `${p}\\` : `${acc.replace(/\\+$/, '')}\\${p}`;
+      out.push({ label: p, path: acc });
+    });
+    return out.length ? out : [{ label: clean, path: clean }];
+  }
+  const parts = clean.split('/').filter(Boolean);
+  const out = [{ label: '/', path: '/' }];
+  let acc = '';
+  for (const p of parts) {
+    acc += `/${p}`;
+    out.push({ label: p, path: acc });
+  }
+  return out;
 }
 
 function formatShortDate(ms) {
@@ -77,6 +204,14 @@ function formatShortDate(ms) {
 function joinPosix(base, name) {
   if (!base || base === '/') return `/${name}`;
   return `${base.replace(/\/+$/, '')}/${name}`;
+}
+
+function joinPanePath(pane, name) {
+  const base = pane?.path || '/';
+  if (pane?.mode === 'local' && (/^[A-Za-z]:/.test(base) || base.includes('\\'))) {
+    return `${base.replace(/\\+$/, '')}\\${name}`;
+  }
+  return joinPosix(base, name);
 }
 
 export function arrayBufferToBase64(buf) {
@@ -96,6 +231,10 @@ export function createHostsAndSftpController({
   getWorkspace,
   showToast,
   openSshTerminal,
+  openLocalTerminal,
+  openContextMenu,
+  openLocalFile,
+  revealLocalPath,
   sendSnippetToTerminal,
   getLiveTerminalCount,
   openSftpTabInWorkbench,
@@ -1445,190 +1584,460 @@ export function createHostsAndSftpController({
     }
   }
 
-  // ---- Dual-Pane SFTP Tab Management ----
-  function createSftpTabState(host) {
+  // ---- Dual-Pane SFTP Tab Management (Termius-Parity) ----
+  function createPaneState(slot, mode, host = null) {
+    const isRemote = mode === 'remote' && Boolean(host);
+    const initialPath = isRemote ? '/' : getWorkspace() || '';
     return {
-      host,
+      slot,
+      endpoint: isRemote ? hostEndpointKey(host) : 'local',
+      mode: isRemote ? 'remote' : 'local',
+      host: isRemote ? { ...host } : null,
       connId: null,
+      via: null,
       connecting: false,
       connectError: null,
       needsAuth: false,
-      localPath: getWorkspace() || '',
-      localParent: null,
-      localEntries: [],
-      localLoading: false,
-      localError: null,
+      path: initialPath,
+      parent: null,
+      entries: [],
+      loading: false,
+      error: null,
+      history: initialPath ? [initialPath] : [],
+      historyIdx: initialPath ? 0 : -1,
+      editingPath: false,
+      showHidden: true,
+      filterOpen: false,
+      filterQuery: '',
+      sortCol: 'name',
+      sortDir: 'ascending',
+      selectedPaths: new Set(),
+      lastClickedPath: null,
+      inlinePrompt: null,
+      sortAnnouncement: '',
+    };
+  }
+
+  function hostEndpointKey(h) {
+    if (!h) return 'local';
+    return h.id || `adhoc:${h.username || ''}@${h.hostname}:${h.port || 22}`;
+  }
+
+  function bookmarkScope(pane) {
+    if (!pane || pane.mode === 'local') return 'local';
+    return hostEndpointKey(pane.host);
+  }
+
+  function loadBookmarks(pane) {
+    try {
+      const raw = localStorage.getItem(`sidekick_sftp_bm:${bookmarkScope(pane)}`);
+      const arr = JSON.parse(raw || '[]');
+      return Array.isArray(arr) ? arr.filter((p) => typeof p === 'string' && p.trim()) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function toggleBookmark(pane, targetPath) {
+    const clean = String(targetPath || '').trim();
+    if (!clean) return false;
+    const list = loadBookmarks(pane);
+    const idx = list.indexOf(clean);
+    const added = idx < 0;
+    if (added) list.unshift(clean);
+    else list.splice(idx, 1);
+    try {
+      localStorage.setItem(`sidekick_sftp_bm:${bookmarkScope(pane)}`, JSON.stringify(list.slice(0, 30)));
+    } catch {}
+    return added;
+  }
+
+  function availableSftpHosts(tab) {
+    const sshHosts = hostState.hosts.filter((h) => !h.protocol || h.protocol === 'ssh');
+    const seen = new Set(sshHosts.map(hostEndpointKey));
+    const out = [...sshHosts];
+    for (const slot of ['left', 'right']) {
+      const ph = tab?.sftp?.panes?.[slot]?.host;
+      if (ph && !seen.has(hostEndpointKey(ph))) {
+        seen.add(hostEndpointKey(ph));
+        out.push(ph);
+      }
+    }
+    return out;
+  }
+
+  function syncTabSummary(tab) {
+    const s = tab?.sftp;
+    if (!s) return;
+    const primary =
+      s.panes.right.mode === 'remote'
+        ? s.panes.right
+        : s.panes.left.mode === 'remote'
+          ? s.panes.left
+          : null;
+    if (primary) {
+      s.host = primary.host;
+      s.connId = primary.connId;
+      s.remotePath = primary.path || '/';
+    } else {
+      s.connId = null;
+    }
+  }
+
+  function loadSavedSplitPct() {
+    try {
+      const n = Number(localStorage.getItem('sidekick_sftp_split_pct'));
+      if (Number.isFinite(n) && n >= 15 && n <= 85) return n;
+    } catch {}
+    return 50;
+  }
+
+  function saveSplitPct(pct) {
+    try {
+      localStorage.setItem('sidekick_sftp_split_pct', String(Math.round(pct * 10) / 10));
+    } catch {}
+  }
+
+  function createSftpTabState(host) {
+    const panes = {
+      left: createPaneState('left', 'local', null),
+      right: createPaneState('right', 'remote', host),
+    };
+    return {
+      host,
+      connId: null,
       remotePath: '/',
-      remoteParent: null,
-      remoteEntries: [],
-      remoteLoading: false,
-      remoteError: null,
-      inlinePrompt: null, // { side: 'local'|'remote', kind: 'mkdir'|'rename'|'delete', item?, value }
-      transfer: null, // { direction, name, transferred, total, percent, status, error }
+      panes,
+      splitPct: loadSavedSplitPct(),
+      activeSlot: 'right',
+      transfers: [],
+      transfer: null,
+      queueOpen: false,
+      seenDoneIds: new Set(),
       pollTimer: null,
+      uploadTargetSlot: 'right',
     };
   }
 
   async function openSftpForHost(host) {
+    if (!hostState.loaded && !hostState.loading) loadHosts().catch(() => {});
     const tab = openSftpTabInWorkbench(host, createSftpTabState(host));
-    await refreshLocalPane(tab);
-    if (!tab.sftp.connId && !tab.sftp.connecting) {
-      await connectSftpTab(tab);
+    await refreshPane(tab, 'left');
+    const rp = tab.sftp.panes.right;
+    if (rp.mode === 'remote' && !rp.connId && !rp.connecting) {
+      await connectPane(tab, 'right');
     }
   }
 
-  async function connectSftpTab(tab, { password = '', passphrase = '' } = {}) {
-    const s = tab.sftp;
-    s.connecting = true;
-    s.connectError = null;
+  async function connectPane(tab, slot, { password = '', passphrase = '' } = {}) {
+    const pane = tab.sftp.panes[slot];
+    if (!pane || pane.mode !== 'remote' || !pane.host) return;
+    pane.connecting = true;
+    pane.connectError = null;
     rerenderViewer();
     try {
       const res = await callTool('sidekick_sftp', {
         action: 'connect',
-        hostId: s.host.id || undefined,
-        host: !s.host.id ? s.host : undefined,
+        hostId: pane.host.id || undefined,
+        host: !pane.host.id ? pane.host : undefined,
         password: password || undefined,
         passphrase: passphrase || undefined,
       });
-      s.connId = res.connId;
-      s.via = res.via || null;
-      s.remotePath = res.cwd || '/';
-      s.needsAuth = false;
-      s.connecting = false;
-      await refreshRemotePane(tab, s.remotePath);
-      showToast(`Connected SFTP to ${s.host.label}`);
+      pane.connId = res.connId;
+      pane.via = res.via || null;
+      pane.path = res.cwd || '/';
+      pane.history = [pane.path];
+      pane.historyIdx = 0;
+      pane.needsAuth = false;
+      pane.connecting = false;
+      syncTabSummary(tab);
+      await refreshPane(tab, slot, pane.path, { pushHistory: false });
+      showToast(`Connected SFTP to ${pane.host.label}`);
     } catch (err) {
-      s.connecting = false;
-      s.connectError = err.message;
-      s.needsAuth = true;
+      pane.connecting = false;
+      pane.connectError = err.message;
+      pane.needsAuth = true;
+      syncTabSummary(tab);
       rerenderViewer();
     }
+  }
+
+  async function disconnectPane(pane) {
+    if (!pane?.connId) return;
+    const cid = pane.connId;
+    pane.connId = null;
+    callTool('sidekick_sftp', { action: 'disconnect', connId: cid }).catch(() => {});
   }
 
   async function disconnectSftpTab(tab) {
     const s = tab?.sftp;
     if (!s) return;
     clearTimeout(s.pollTimer);
-    if (s.connId) {
-      const cid = s.connId;
-      s.connId = null;
-      callTool('sidekick_sftp', { action: 'disconnect', connId: cid }).catch(() => {});
-    }
+    await Promise.all([disconnectPane(s.panes?.left), disconnectPane(s.panes?.right)]);
+    syncTabSummary(tab);
   }
 
-  async function refreshLocalPane(tab, nextPath = null) {
+  async function switchPaneEndpoint(tab, slot, endpointVal) {
     const s = tab.sftp;
-    s.localLoading = true;
-    s.localError = null;
-    rerenderViewer();
-    try {
-      const res = await callTool('sidekick_sftp', {
-        action: 'list_local',
-        path: nextPath ?? s.localPath ?? getWorkspace() ?? undefined,
-      });
-      s.localPath = res.path;
-      s.localParent = res.parent;
-      s.localEntries = res.entries || [];
-    } catch (err) {
-      s.localError = err.message;
-    } finally {
-      s.localLoading = false;
-      rerenderViewer();
-    }
-  }
-
-  async function refreshRemotePane(tab, nextPath = null) {
-    const s = tab.sftp;
-    if (!s.connId) return;
-    s.remoteLoading = true;
-    s.remoteError = null;
-    rerenderViewer();
-    try {
-      const res = await callTool('sidekick_sftp', {
-        action: 'list_remote',
-        connId: s.connId,
-        path: nextPath ?? s.remotePath ?? '/',
-      });
-      s.remotePath = res.path;
-      s.remoteParent = res.parent;
-      s.remoteEntries = res.entries || [];
-    } catch (err) {
-      s.remoteError = err.message;
-    } finally {
-      s.remoteLoading = false;
-      rerenderViewer();
-    }
-  }
-
-  async function startSftpTransfer(tab, direction, item) {
-    const s = tab.sftp;
-    if (!s.connId) {
-      showToast('Connect SFTP first');
+    const pane = s.panes[slot];
+    if (!pane || pane.endpoint === endpointVal) return;
+    await disconnectPane(pane);
+    if (endpointVal === 'local') {
+      s.panes[slot] = createPaneState(slot, 'local', null);
+      syncTabSummary(tab);
+      await refreshPane(tab, slot);
       return;
     }
-    const localPath =
-      direction === 'upload' ? item.path : joinPosix(s.localPath, item.name);
-    const remotePath =
-      direction === 'upload' ? joinPosix(s.remotePath, item.name) : item.path;
+    const host = availableSftpHosts(tab).find((h) => hostEndpointKey(h) === endpointVal);
+    if (!host) return;
+    s.panes[slot] = createPaneState(slot, 'remote', host);
+    syncTabSummary(tab);
+    await connectPane(tab, slot);
+  }
 
+  async function refreshPane(tab, slot, nextPath = null, { pushHistory = true } = {}) {
+    const pane = tab.sftp.panes[slot];
+    if (!pane) return;
+    if (pane.mode === 'remote' && !pane.connId) return;
+    const targetPath = nextPath ?? pane.path ?? (pane.mode === 'local' ? getWorkspace() || undefined : '/');
+    const pathChanged = nextPath !== null && nextPath !== pane.path;
+    pane.loading = true;
+    pane.error = null;
+    if (pathChanged) {
+      pane.selectedPaths.clear();
+      pane.lastClickedPath = null;
+      pane.inlinePrompt = null;
+      pane.editingPath = false;
+    }
+    rerenderViewer();
     try {
-      const res = await callTool('sidekick_sftp', {
-        action: 'transfer',
-        connId: s.connId,
-        direction,
-        localPath,
-        remotePath,
-        isDir: item.type === 'dir',
-      });
-      s.transfer = res;
-      rerenderViewer();
-      pollTransfer(tab, res.transferId);
+      const res =
+        pane.mode === 'local'
+          ? await callTool('sidekick_sftp', { action: 'list_local', path: targetPath })
+          : await callTool('sidekick_sftp', { action: 'list_remote', connId: pane.connId, path: targetPath || '/' });
+      pane.path = res.path;
+      pane.parent = res.parent;
+      pane.entries = res.entries || [];
+      const existingSet = new Set(pane.entries.map((e) => e.path));
+      for (const sel of [...pane.selectedPaths]) {
+        if (!existingSet.has(sel)) pane.selectedPaths.delete(sel);
+      }
+      if (pushHistory && res.path) {
+        if (pane.history[pane.historyIdx] !== res.path) {
+          pane.history = pane.history.slice(0, pane.historyIdx + 1);
+          pane.history.push(res.path);
+          if (pane.history.length > 50) pane.history.shift();
+          pane.historyIdx = pane.history.length - 1;
+        }
+      }
+      syncTabSummary(tab);
     } catch (err) {
-      showToast(`Transfer failed: ${err.message}`);
+      pane.error = err.message;
+    } finally {
+      pane.loading = false;
+      rerenderViewer();
     }
   }
 
-  function pollTransfer(tab, transferId) {
+  function visibleEntriesFor(pane) {
+    const filtered = filterSftpEntries(pane.entries, {
+      showHidden: pane.showHidden,
+      filterQuery: pane.filterQuery,
+    });
+    return sortSftpEntries(filtered, pane.sortCol, pane.sortDir);
+  }
+
+  function selectedItemsFor(pane) {
+    if (!pane.selectedPaths.size) return [];
+    return pane.entries.filter((e) => pane.selectedPaths.has(e.path));
+  }
+
+  function otherSlotOf(slot) {
+    return slot === 'left' ? 'right' : 'left';
+  }
+
+  function paneDisplayLabel(pane) {
+    return pane.mode === 'local' ? 'Local' : pane.host?.label || pane.host?.hostname || 'Remote';
+  }
+
+  async function queueTransferBatch(
+    tab,
+    fromSlot,
+    toSlot,
+    items,
+    { destDirOverride = null, skipConflictCheck = false, decisions = null } = {},
+  ) {
+    const s = tab.sftp;
+    const srcPane = s.panes[fromSlot];
+    const dstPane = s.panes[toSlot];
+    if (!items?.length) return;
+    if (srcPane.mode === 'remote' && !srcPane.connId) {
+      showToast(`Connect ${paneDisplayLabel(srcPane)} first`);
+      return;
+    }
+    if (dstPane.mode === 'remote' && !dstPane.connId) {
+      showToast(`Connect ${paneDisplayLabel(dstPane)} first`);
+      return;
+    }
+    if (srcPane.mode === 'remote' && dstPane.mode === 'remote' && srcPane.connId === dstPane.connId && !destDirOverride && srcPane.path === dstPane.path) {
+      showToast('Source and destination folders are identical.');
+      return;
+    }
+
+    const destDir = destDirOverride || dstPane.path;
+    const destJoin = (name) => {
+      if (dstPane.mode === 'local' && (/^[A-Za-z]:/.test(destDir) || destDir.includes('\\'))) {
+        return `${destDir.replace(/\\+$/, '')}\\${name}`;
+      }
+      return joinPosix(destDir, name);
+    };
+
+    if (!skipConflictCheck) {
+      try {
+        const chk = await callTool('sidekick_sftp', {
+          action: 'check_conflicts',
+          side: dstPane.mode,
+          connId: dstPane.connId || undefined,
+          path: destDir,
+          names: items.map((i) => i.name),
+        });
+        if (chk?.conflicts?.length > 0) {
+          dstPane.inlinePrompt = {
+            kind: 'conflict',
+            conflicts: chk.conflicts,
+            idx: 0,
+            applyAll: chk.conflicts.length > 1,
+            decisions: {},
+            fromSlot,
+            toSlot,
+            items,
+            destDir,
+          };
+          rerenderViewer();
+          return;
+        }
+      } catch {
+        // Proceed with transfer if conflict check is unavailable
+      }
+    }
+
+    let started = 0;
+    for (const item of items) {
+      const policy = decisions?.[item.name] || 'overwrite';
+      if (policy === 'skip') continue;
+      const dstTarget = destJoin(item.name);
+      let payload;
+      if (srcPane.mode === 'local' && dstPane.mode === 'remote') {
+        payload = {
+          action: 'transfer',
+          connId: dstPane.connId,
+          direction: 'upload',
+          localPath: item.path,
+          remotePath: dstTarget,
+          isDir: item.type === 'dir',
+          conflictPolicy: policy,
+        };
+      } else if (srcPane.mode === 'remote' && dstPane.mode === 'local') {
+        payload = {
+          action: 'transfer',
+          connId: srcPane.connId,
+          direction: 'download',
+          localPath: dstTarget,
+          remotePath: item.path,
+          isDir: item.type === 'dir',
+          conflictPolicy: policy,
+        };
+      } else if (srcPane.mode === 'remote' && dstPane.mode === 'remote') {
+        payload = {
+          action: 'transfer',
+          srcConnId: srcPane.connId,
+          dstConnId: dstPane.connId,
+          direction: 'remote_to_remote',
+          srcPath: item.path,
+          dstPath: dstTarget,
+          isDir: item.type === 'dir',
+          conflictPolicy: policy,
+        };
+      } else {
+        payload = {
+          action: 'transfer',
+          direction: 'local_copy',
+          srcPath: item.path,
+          dstPath: dstTarget,
+          isDir: item.type === 'dir',
+          conflictPolicy: policy,
+        };
+      }
+      try {
+        const res = await callTool('sidekick_sftp', payload);
+        s.transfer = res;
+        started++;
+      } catch (err) {
+        showToast(`Transfer failed (${item.name}): ${err.message}`, 'error');
+      }
+    }
+    if (started > 0) pollTransfers(tab);
+    else rerenderViewer();
+  }
+
+  function pollTransfers(tab) {
     const s = tab.sftp;
     clearTimeout(s.pollTimer);
     const tick = async () => {
       try {
-        const res = await callTool('sidekick_sftp', { action: 'progress', transferId });
-        s.transfer = res;
+        const res = await callTool('sidekick_sftp', { action: 'progress' });
+        const list = res.transfers || [];
+        s.transfers = list;
+        s.transfer = list.find((t) => t.status === 'running') || list.find((t) => t.status === 'queued') || list[0] || null;
+
+        let refreshLeft = false;
+        let refreshRight = false;
+        for (const t of list) {
+          if (t.status === 'done' && !s.seenDoneIds.has(t.transferId)) {
+            s.seenDoneIds.add(t.transferId);
+            if (t.direction === 'download' || t.direction === 'local_copy') {
+              if (s.panes.left.mode === 'local') refreshLeft = true;
+              if (s.panes.right.mode === 'local') refreshRight = true;
+            }
+            if (t.direction === 'upload' || t.direction === 'remote_to_remote') {
+              const targetConn = t.direction === 'remote_to_remote' ? t.dstConnId : t.connId;
+              if (s.panes.left.connId === targetConn) refreshLeft = true;
+              if (s.panes.right.connId === targetConn) refreshRight = true;
+            }
+          }
+        }
+        if (refreshLeft) await refreshPane(tab, 'left', null, { pushHistory: false });
+        if (refreshRight) await refreshPane(tab, 'right', null, { pushHistory: false });
         rerenderViewer();
-        if (res.status === 'running') {
+
+        if (list.some((t) => t.status === 'running' || t.status === 'queued')) {
           s.pollTimer = setTimeout(tick, 250);
-        } else if (res.status === 'done') {
-          showToast(`${res.direction === 'upload' ? 'Uploaded' : 'Downloaded'} ${res.name}`);
-          if (res.direction === 'upload') await refreshRemotePane(tab);
-          else await refreshLocalPane(tab);
-        } else if (res.status === 'error') {
-          showToast(`Transfer error: ${res.error}`);
-        } else if (res.status === 'cancelled') {
-          showToast(`Cancelled ${res.name}`);
-          if (res.direction === 'upload') await refreshRemotePane(tab);
-          else await refreshLocalPane(tab);
         }
       } catch {
         // Stop polling on transport error
       }
     };
-    s.pollTimer = setTimeout(tick, 180);
+    s.pollTimer = setTimeout(tick, 140);
   }
 
-  async function uploadFinderFiles(tab, fileList) {
+  async function uploadFinderFiles(tab, slot, fileList) {
     const s = tab.sftp;
-    if (!s.connId || !fileList?.length) return;
+    const pane = s.panes[slot];
+    if (!pane || pane.mode !== 'remote' || !pane.connId || !fileList?.length) return;
     const CHUNK_SIZE = 256 * 1024;
     for (const file of fileList) {
       const safeName = file.name.replace(/[/\\]/g, '_');
-      const remotePath = joinPosix(s.remotePath, safeName);
+      const remotePath = joinPosix(pane.path, safeName);
+      const startedAt = Date.now();
       s.transfer = {
+        transferId: `local_${startedAt}`,
         direction: 'upload',
         name: safeName,
         transferred: 0,
         total: file.size,
         percent: 0,
+        speedBps: 0,
+        etaSec: 0,
         status: 'running',
         error: null,
       };
@@ -1638,7 +2047,7 @@ export function createHostsAndSftpController({
         if (buf.byteLength === 0) {
           await callTool('sidekick_sftp', {
             action: 'upload_chunk',
-            connId: s.connId,
+            connId: pane.connId,
             remotePath,
             base64: '',
             append: false,
@@ -1648,341 +2057,1370 @@ export function createHostsAndSftpController({
             const slice = buf.slice(offset, offset + CHUNK_SIZE);
             await callTool('sidekick_sftp', {
               action: 'upload_chunk',
-              connId: s.connId,
+              connId: pane.connId,
               remotePath,
               base64: arrayBufferToBase64(slice),
               append: offset > 0,
             });
             const sent = Math.min(buf.byteLength, offset + CHUNK_SIZE);
+            const elapsed = Math.max(0.1, (Date.now() - startedAt) / 1000);
             s.transfer.transferred = sent;
             s.transfer.percent = Math.round((sent / buf.byteLength) * 100);
+            s.transfer.speedBps = Math.round(sent / elapsed);
+            s.transfer.etaSec =
+              s.transfer.speedBps > 0 ? Math.ceil((buf.byteLength - sent) / s.transfer.speedBps) : 0;
             rerenderViewer();
           }
         }
         s.transfer.transferred = file.size;
         s.transfer.percent = 100;
+        s.transfer.etaSec = 0;
         s.transfer.status = 'done';
         rerenderViewer();
       } catch (err) {
         s.transfer.status = 'error';
         s.transfer.error = err.message;
         rerenderViewer();
-        showToast(`Upload failed: ${err.message}`);
+        showToast(`Upload failed: ${err.message}`, 'error');
         return;
       }
     }
-    showToast(`Uploaded ${fileList.length} file(s)`);
-    await refreshRemotePane(tab);
+    showToast(`Uploaded ${fileList.length} file(s)`, 'success');
+    await refreshPane(tab, slot, null, { pushHistory: false });
   }
 
-  function renderSftpPaneHtml(tab, side) {
-    const s = tab.sftp;
-    const isLocal = side === 'local';
-    const curPath = isLocal ? s.localPath : s.remotePath;
-    const parent = isLocal ? s.localParent : s.remoteParent;
-    const entries = isLocal ? s.localEntries : s.remoteEntries;
-    const loading = isLocal ? s.localLoading : s.remoteLoading;
-    const error = isLocal ? s.localError : s.remoteError;
-    const prompt = s.inlinePrompt && s.inlinePrompt.side === side ? s.inlinePrompt : null;
+  function openTerminalInPaneDir(pane, dirPath) {
+    const targetDir = dirPath || pane.path;
+    if (pane.mode === 'local') {
+      openLocalTerminal?.(targetDir);
+    } else if (pane.host) {
+      openSshTerminal?.(pane.host, { cwd: targetDir });
+    }
+  }
 
-    let inlineBarHtml = '';
-    if (prompt) {
-      if (prompt.kind === 'delete') {
-        inlineBarHtml = `
-          <div class="sftp-inline-bar">
-            <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Delete "${esc(prompt.item.name)}"?</span>
-            <button type="button" class="btn-sm danger" data-sftp-prompt-ok="${side}">Delete</button>
-            <button type="button" class="btn-sm secondary" data-sftp-prompt-cancel="1">Cancel</button>
-          </div>`;
-      } else {
-        const placeholder =
-          prompt.kind === 'mkdir' ? 'New folder name' : prompt.kind === 'chmod' ? 'Octal mode, e.g. 644' : 'New name';
-        const btnLabel = prompt.kind === 'mkdir' ? 'Create' : prompt.kind === 'chmod' ? 'Apply' : 'Rename';
-        inlineBarHtml = `
-          <div class="sftp-inline-bar">
-            <div class="input-wrap">
-              <input id="sftpPromptInput" type="text" placeholder="${placeholder}" value="${esc(prompt.value || '')}" autocomplete="off" spellcheck="false" aria-label="${placeholder}" />
-            </div>
-            <button type="button" class="btn-sm primary" data-sftp-prompt-ok="${side}">${btnLabel}</button>
-            <button type="button" class="btn-sm secondary" data-sftp-prompt-cancel="1">Cancel</button>
-          </div>`;
+  function openPaneItem(tab, slot, item) {
+    const pane = tab.sftp.panes[slot];
+    if (!pane || !item) return;
+    if (item.type === 'dir') {
+      refreshPane(tab, slot, item.path);
+      return;
+    }
+    if (pane.mode === 'remote') {
+      if (!SFTP_STREAMABLE_RE.test(item.name) && item.size > 5 * 1024 * 1024) {
+        showToast('File is larger than 5 MB; download it instead.');
+        return;
+      }
+      openRemoteFile?.({ connId: pane.connId, remotePath: item.path, hostLabel: pane.host?.label });
+    } else {
+      openLocalFile?.(item.path);
+    }
+  }
+
+  function openChmodPrompt(pane, items) {
+    if (!items?.length) return;
+    const firstMode = items[0].mode != null ? items[0].mode : items[0].type === 'dir' ? 0o755 : 0o644;
+    const bits = modeBitsToObject(firstMode);
+    pane.inlinePrompt = {
+      kind: 'chmod',
+      items,
+      bits,
+      octal: objectToModeOctal(bits),
+      recursive: false,
+      hasDir: items.some((i) => i.type === 'dir'),
+    };
+    rerenderViewer();
+  }
+
+  function openCompressPrompt(pane, items) {
+    if (!items?.length) return;
+    const base = items.length === 1 ? items[0].name.replace(/\.[^.]+$/, '') || items[0].name : 'archive';
+    pane.inlinePrompt = {
+      kind: 'compress',
+      items,
+      value: `${base}.tar.gz`,
+    };
+    rerenderViewer();
+  }
+
+  async function extractArchiveItem(tab, slot, item) {
+    const pane = tab.sftp.panes[slot];
+    if (!pane || !item) return;
+    try {
+      await callTool('sidekick_sftp', {
+        action: 'extract',
+        side: pane.mode,
+        connId: pane.connId || undefined,
+        path: item.path,
+        destDir: pane.path,
+      });
+      showToast(`Extracted ${item.name}`, 'success');
+      await refreshPane(tab, slot, null, { pushHistory: false });
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function duplicatePaneItem(tab, slot, item) {
+    const pane = tab.sftp.panes[slot];
+    if (!pane || !item) return;
+    try {
+      const res = await callTool('sidekick_sftp', {
+        action: 'copy',
+        side: pane.mode,
+        connId: pane.connId || undefined,
+        srcPath: item.path,
+        dstPath: item.path,
+      });
+      showToast(`Duplicated as ${res.path.split(/[/\\]/).pop()}`, 'success');
+      await refreshPane(tab, slot, null, { pushHistory: false });
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  function buildSftpContextMenu(tab, slot, rowItem) {
+    const s = tab.sftp;
+    const pane = s.panes[slot];
+    const otherSlot = otherSlotOf(slot);
+    const otherPane = s.panes[otherSlot];
+    const otherLabel = paneDisplayLabel(otherPane);
+
+    if (rowItem && !pane.selectedPaths.has(rowItem.path)) {
+      pane.selectedPaths.clear();
+      pane.selectedPaths.add(rowItem.path);
+      pane.lastClickedPath = rowItem.path;
+      rerenderViewer();
+    }
+    const batch = rowItem ? selectedItemsFor(pane) : [];
+    const targets = batch.length ? batch : rowItem ? [rowItem] : [];
+    const single = targets.length === 1 ? targets[0] : null;
+    const items = [];
+
+    if (targets.length > 0) {
+      items.push({
+        label:
+          targets.length > 1
+            ? `Transfer ${targets.length} Items to ${otherLabel}`
+            : `Transfer to ${otherLabel}`,
+        onClick: () => queueTransferBatch(tab, slot, otherSlot, targets),
+      });
+      if (single && single.type !== 'dir') {
+        items.push({
+          label: pane.mode === 'remote' ? 'Edit / Preview File' : 'Open File',
+          onClick: () => openPaneItem(tab, slot, single),
+        });
+      }
+      if (single && pane.mode === 'local' && revealLocalPath) {
+        items.push({
+          label: 'Reveal in File Manager',
+          onClick: () => revealLocalPath(single.path),
+        });
       }
     }
 
-    let rowsHtml = '';
-    if (loading) {
-      rowsHtml = `<div class="sidebar-empty">Loading ${isLocal ? 'local' : 'remote'} directory…</div>`;
-    } else if (error) {
-      rowsHtml = `<div class="sidebar-empty" style="color:var(--sk-git-deleted)">Error: ${esc(error)}</div>`;
-    } else if (!isLocal && !s.connId) {
-      rowsHtml = '<div class="sidebar-empty">Not connected to remote server.</div>';
-    } else if (entries.length === 0) {
-      rowsHtml = '<div class="sidebar-empty">Directory is empty. Drop files here to transfer.</div>';
+    const termDir = single && single.type === 'dir' ? single.path : pane.path;
+    items.push({
+      label: 'Open in Terminal Here',
+      onClick: () => openTerminalInPaneDir(pane, termDir),
+    });
+
+    items.push({ sep: true });
+    items.push({
+      label: 'New Folder…',
+      onClick: () => {
+        pane.inlinePrompt = { kind: 'mkdir', value: '' };
+        rerenderViewer();
+      },
+    });
+
+    if (single) {
+      items.push(
+        { label: 'Duplicate', onClick: () => duplicatePaneItem(tab, slot, single) },
+        {
+          label: 'Rename…',
+          hint: 'F2',
+          onClick: () => {
+            pane.inlinePrompt = { kind: 'rename', item: single, value: single.name };
+            rerenderViewer();
+          },
+        },
+      );
+    }
+
+    if (targets.length > 0) {
+      items.push(
+        {
+          label: targets.length > 1 ? `Permissions (${targets.length} items)…` : 'Permissions (Chmod)…',
+          onClick: () => openChmodPrompt(pane, targets),
+        },
+        {
+          label: targets.length > 1 ? `Compress ${targets.length} Items…` : 'Compress to Archive…',
+          onClick: () => openCompressPrompt(pane, targets),
+        },
+      );
+      if (single && single.type !== 'dir' && SFTP_ARCHIVE_RE.test(single.name)) {
+        items.push({
+          label: 'Extract Archive Here',
+          onClick: () => extractArchiveItem(tab, slot, single),
+        });
+      }
+      items.push({ sep: true });
+      if (single) {
+        items.push(
+          {
+            label: 'Copy Path',
+            onClick: async () => {
+              await copyTextReliable(single.path);
+              showToast('Copied path');
+            },
+          },
+          {
+            label: 'Copy Name',
+            onClick: async () => {
+              await copyTextReliable(single.name);
+              showToast('Copied name');
+            },
+          },
+          {
+            label: 'Properties',
+            onClick: () => {
+              pane.inlinePrompt = { kind: 'properties', item: single };
+              rerenderViewer();
+            },
+          },
+        );
+      }
+      items.push(
+        { sep: true },
+        {
+          label: targets.length > 1 ? `Delete ${targets.length} Items…` : 'Delete…',
+          danger: true,
+          onClick: () => {
+            pane.inlinePrompt = { kind: 'delete', items: targets };
+            rerenderViewer();
+          },
+        },
+      );
     } else {
-      rowsHtml = entries
-        .map((ent, idx) => {
-          const ext = ent.name.includes('.') ? `.${ent.name.split('.').pop().toLowerCase()}` : '';
-          const icon = ent.type === 'dir' ? ICONS.folderClosed : fileIconSvg(ent.name, ext);
-          const xferTitle = isLocal ? 'Upload to Remote' : 'Download to Local';
-          const xferIcon = isLocal ? HOST_ICONS.upload : HOST_ICONS.download;
-          return `
-            <div class="sftp-row" draggable="true" data-sftp-side="${side}" data-sftp-idx="${idx}" title="${esc(ent.path)}">
-              <button type="button" class="sftp-col-name" data-sftp-open-side="${side}" data-sftp-open-idx="${idx}">
+      items.push(
+        {
+          label: pane.showHidden ? 'Hide Hidden Files (.*)' : 'Show Hidden Files (.*)',
+          onClick: () => {
+            pane.showHidden = !pane.showHidden;
+            rerenderViewer();
+          },
+        },
+        {
+          label: 'Refresh Directory',
+          onClick: () => refreshPane(tab, slot, null, { pushHistory: false }),
+        },
+      );
+    }
+    return items;
+  }
+
+  function renderInlineBarHtml(tab, slot) {
+    const pane = tab.sftp.panes[slot];
+    const prompt = pane.inlinePrompt;
+    if (!prompt) {
+      const selected = selectedItemsFor(pane);
+      if (selected.length === 0) return '';
+      const otherLabel = paneDisplayLabel(tab.sftp.panes[otherSlotOf(slot)]);
+      return `
+        <div class="sftp-inline-bar">
+          <span style="font-weight:600">${selected.length} selected</span>
+          <button type="button" class="btn-sm primary" data-sftp-batch-xfer="${slot}">Transfer → ${esc(otherLabel)}</button>
+          <button type="button" class="btn-sm secondary" data-sftp-batch-chmod="${slot}" title="Permissions">${HOST_ICONS.permissions} Chmod</button>
+          <button type="button" class="btn-sm secondary" data-sftp-batch-compress="${slot}" title="Compress">${HOST_ICONS.archive} Archive</button>
+          <button type="button" class="btn-sm danger" data-sftp-batch-del="${slot}">Delete</button>
+          <button type="button" class="btn-sm secondary" data-sftp-sel-clear="${slot}" style="margin-left:auto">Clear</button>
+        </div>`;
+    }
+
+    if (prompt.kind === 'delete') {
+      const items = prompt.items || (prompt.item ? [prompt.item] : []);
+      const label = items.length === 1 ? `"${items[0].name}"` : `${items.length} selected items`;
+      return `
+        <div class="sftp-inline-bar">
+          <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Delete ${esc(label)}?</span>
+          <button type="button" class="btn-sm danger" data-sftp-prompt-ok="${slot}">Delete</button>
+          <button type="button" class="btn-sm secondary" data-sftp-prompt-cancel="${slot}">Cancel</button>
+        </div>`;
+    }
+
+    if (prompt.kind === 'conflict') {
+      const curName = prompt.conflicts[prompt.idx] || prompt.conflicts[0];
+      const rem = prompt.conflicts.length - prompt.idx - 1;
+      return `
+        <div class="sftp-inline-bar">
+          <span style="flex:1;min-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+            Conflict: <strong>${esc(curName)}</strong> already exists${rem > 0 ? ` (+${rem} more)` : ''}
+          </span>
+          ${
+            prompt.conflicts.length > 1
+              ? `<label class="sftp-inline-check"><input type="checkbox" data-sftp-conflict-all="${slot}" ${prompt.applyAll ? 'checked' : ''} /> Apply to all</label>`
+              : ''
+          }
+          <button type="button" class="btn-sm primary" data-sftp-conflict-act="overwrite" data-sftp-slot="${slot}">Overwrite</button>
+          <button type="button" class="btn-sm secondary" data-sftp-conflict-act="rename" data-sftp-slot="${slot}">Keep Both</button>
+          <button type="button" class="btn-sm secondary" data-sftp-conflict-act="skip" data-sftp-slot="${slot}">Skip</button>
+          <button type="button" class="btn-sm secondary" data-sftp-prompt-cancel="${slot}">Cancel</button>
+        </div>`;
+    }
+
+    if (prompt.kind === 'chmod') {
+      const b = prompt.bits;
+      const label = prompt.items.length === 1 ? prompt.items[0].name : `${prompt.items.length} items`;
+      const chk = (k, txt) =>
+        `<label><input type="checkbox" data-sftp-chmod-bit="${k}" data-sftp-slot="${slot}" ${b[k] ? 'checked' : ''} />${txt}</label>`;
+      return `
+        <div class="sftp-inline-bar">
+          <span style="font-weight:600;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(label)}">${esc(label)}</span>
+          <span class="sftp-chmod-group">Owner ${chk('ur', 'r')}${chk('uw', 'w')}${chk('ux', 'x')}</span>
+          <span class="sftp-chmod-group">Group ${chk('gr', 'r')}${chk('gw', 'w')}${chk('gx', 'x')}</span>
+          <span class="sftp-chmod-group">Other ${chk('or', 'r')}${chk('ow', 'w')}${chk('ox', 'x')}</span>
+          <span class="sftp-chmod-group">Spec ${chk('suid', 'suid')}${chk('sgid', 'sgid')}${chk('sticky', 't')}</span>
+          <div class="input-wrap" style="flex:0 0 68px;min-width:68px">
+            <input id="sftpPromptInput" type="text" data-sftp-chmod-octal="${slot}" value="${esc(prompt.octal)}" maxlength="4" aria-label="Octal mode" />
+          </div>
+          ${
+            prompt.hasDir
+              ? `<label class="sftp-inline-check"><input type="checkbox" data-sftp-chmod-rec="${slot}" ${prompt.recursive ? 'checked' : ''} /> Recursive</label>`
+              : ''
+          }
+          <button type="button" class="btn-sm primary" data-sftp-prompt-ok="${slot}">Apply</button>
+          <button type="button" class="btn-sm secondary" data-sftp-prompt-cancel="${slot}">Cancel</button>
+        </div>`;
+    }
+
+    if (prompt.kind === 'properties') {
+      const it = prompt.item;
+      const modeStr =
+        it.mode != null ? `${it.mode.toString(8).padStart(3, '0')} (${modeToSymbolic(it.mode)})` : '—';
+      const dateStr = it.mtime ? new Date(it.mtime).toLocaleString() : '—';
+      return `
+        <div class="sftp-inline-bar">
+          <span style="flex:1;min-width:0;font-family:var(--sk-font-mono);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(it.path)}">
+            <strong>${esc(it.name)}</strong> · ${esc(it.type.toUpperCase())}${it.linkTarget ? ` → ${esc(it.linkTarget)}` : ''} · ${Number(it.size || 0).toLocaleString()} B · Mode ${esc(modeStr)} · ${esc(dateStr)}
+          </span>
+          <button type="button" class="btn-sm secondary" data-sftp-prop-copy="${slot}">Copy Path</button>
+          <button type="button" class="btn-sm secondary" data-sftp-prompt-cancel="${slot}">Close</button>
+        </div>`;
+    }
+
+    const placeholder =
+      prompt.kind === 'mkdir'
+        ? 'New folder name'
+        : prompt.kind === 'compress'
+          ? 'Archive name (.tar.gz, .tgz, .tar, .zip)'
+          : 'New name';
+    const btnLabel = prompt.kind === 'mkdir' ? 'Create' : prompt.kind === 'compress' ? 'Compress' : 'Rename';
+    return `
+      <div class="sftp-inline-bar">
+        <div class="input-wrap">
+          <input id="sftpPromptInput" type="text" placeholder="${placeholder}" value="${esc(prompt.value || '')}" autocomplete="off" spellcheck="false" aria-label="${placeholder}" />
+        </div>
+        <button type="button" class="btn-sm primary" data-sftp-prompt-ok="${slot}">${btnLabel}</button>
+        <button type="button" class="btn-sm secondary" data-sftp-prompt-cancel="${slot}">Cancel</button>
+      </div>`;
+  }
+
+  function renderPaneRowsHtml(tab, slot, visible) {
+    const pane = tab.sftp.panes[slot];
+    const otherPane = tab.sftp.panes[otherSlotOf(slot)];
+    const xferTitle = `Transfer to ${paneDisplayLabel(otherPane)}`;
+    const xferIcon =
+      pane.mode === 'local' && otherPane.mode === 'remote'
+        ? HOST_ICONS.upload
+        : pane.mode === 'remote' && otherPane.mode === 'local'
+          ? HOST_ICONS.download
+          : HOST_ICONS.transferSwap;
+
+    return visible
+      .map((ent) => {
+        const ext = ent.name.includes('.') ? `.${ent.name.split('.').pop().toLowerCase()}` : '';
+        const icon = ent.type === 'dir' ? ICONS.folderClosed : fileIconSvg(ent.name, ext);
+        const checked = pane.selectedPaths.has(ent.path);
+        return `
+          <tr class="sftp-row${checked ? ' is-selected' : ''}" draggable="true" data-sftp-slot="${slot}" data-sftp-path="${esc(ent.path)}" data-is-dir="${ent.type === 'dir' ? '1' : '0'}" data-sort-name="${esc(ent.name)}" data-sort-size="${Number(ent.size) || 0}" data-sort-mtime="${Number(ent.mtime) || 0}" title="${esc(ent.path)}">
+            <td class="sftp-col-check">
+              <input type="checkbox" data-sftp-row-check="${slot}" data-sftp-path="${esc(ent.path)}" ${checked ? 'checked' : ''} aria-label="Select ${esc(ent.name)}" />
+            </td>
+            <td>
+              <button type="button" class="sftp-col-name" data-sftp-open-slot="${slot}" data-sftp-path="${esc(ent.path)}">
                 <span class="tree-icon">${icon}</span>
                 <span class="tree-name">${esc(ent.name)}</span>
+                ${ent.linkTarget ? `<span class="sftp-link-badge">→ ${esc(ent.linkTarget)}</span>` : ''}
               </button>
-              <span class="sftp-col-size">${ent.type === 'dir' ? 'DIR' : esc(formatBytes(ent.size))}</span>
-              <span class="sftp-col-date">${esc(formatShortDate(ent.mtime))}</span>
+            </td>
+            <td class="sftp-col-size">${ent.type === 'dir' ? 'DIR' : esc(formatBytes(ent.size))}</td>
+            <td class="sftp-col-date">${esc(formatShortDate(ent.mtime))}</td>
+            <td>
               <span class="sftp-row-acts">
-                <button type="button" class="row-action-btn" data-sftp-xfer-side="${side}" data-sftp-xfer-idx="${idx}" title="${xferTitle}" aria-label="${xferTitle} ${esc(ent.name)}">${xferIcon}</button>
+                <button type="button" class="row-action-btn" data-sftp-xfer-slot="${slot}" data-sftp-path="${esc(ent.path)}" title="${esc(xferTitle)}" aria-label="${esc(xferTitle)} ${esc(ent.name)}">${xferIcon}</button>
                 ${
-                  !isLocal && ent.type === 'file'
-                    ? `<button type="button" class="row-action-btn" data-sftp-editfile-idx="${idx}" title="Edit File" aria-label="Edit ${esc(ent.name)}">${HOST_ICONS.editFile}</button>`
+                  ent.type !== 'dir'
+                    ? `<button type="button" class="row-action-btn" data-sftp-editfile-slot="${slot}" data-sftp-path="${esc(ent.path)}" title="${pane.mode === 'remote' ? 'Edit / Preview' : 'Open File'}" aria-label="Open ${esc(ent.name)}">${HOST_ICONS.editFile}</button>`
                     : ''
                 }
-                <button type="button" class="row-action-btn" data-sftp-ren-side="${side}" data-sftp-ren-idx="${idx}" title="Rename" aria-label="Rename ${esc(ent.name)}">${HOST_ICONS.edit}</button>
-                ${
-                  !isLocal
-                    ? `<button type="button" class="row-action-btn" data-sftp-chmod-idx="${idx}" title="Permissions${ent.mode != null ? ` (${ent.mode.toString(8).padStart(3, '0')})` : ''}" aria-label="Permissions of ${esc(ent.name)}">${HOST_ICONS.permissions}</button>`
-                    : ''
-                }
-                <button type="button" class="row-action-btn" data-sftp-del-side="${side}" data-sftp-del-idx="${idx}" title="Delete" aria-label="Delete ${esc(ent.name)}">${HOST_ICONS.trash}</button>
+                <button type="button" class="row-action-btn" data-sftp-more-slot="${slot}" data-sftp-path="${esc(ent.path)}" title="More Actions" aria-label="Actions for ${esc(ent.name)}">${HOST_ICONS.more}</button>
               </span>
-            </div>
-          `;
-        })
-        .join('');
+            </td>
+          </tr>`;
+      })
+      .join('');
+  }
+
+  function renderSftpPaneHtml(tab, slot) {
+    const pane = tab.sftp.panes[slot];
+    const isRemote = pane.mode === 'remote';
+    const sshHosts = availableSftpHosts(tab);
+    const bookmarks = loadBookmarks(pane);
+    const isBookmarked = bookmarks.includes(pane.path);
+    const canBack = pane.historyIdx > 0;
+    const canFwd = pane.historyIdx >= 0 && pane.historyIdx < pane.history.length - 1;
+    const visible = visibleEntriesFor(pane);
+    const allVisibleSelected = visible.length > 0 && visible.every((e) => pane.selectedPaths.has(e.path));
+
+    const endpointOptionsHtml = [
+      `<option value="local" ${pane.endpoint === 'local' ? 'selected' : ''}>Local Filesystem</option>`,
+      ...sshHosts.map((h) => {
+        const key = hostEndpointKey(h);
+        const lbl = `Remote: ${h.label || h.hostname} (${h.hostname})`;
+        return `<option value="${esc(key)}" ${pane.endpoint === key ? 'selected' : ''}>${esc(lbl)}</option>`;
+      }),
+    ].join('');
+
+    const crumbs = splitBreadcrumbSegments(pane.path);
+    const sepChar = pane.mode === 'local' && pane.path?.includes('\\') ? '\\' : '/';
+    const editableVal =
+      pane.path && pane.path !== '/' && !pane.path.endsWith('/') && !pane.path.endsWith('\\')
+        ? `${pane.path}${sepChar}`
+        : pane.path || '/';
+    const pathControlHtml = pane.editingPath
+      ? `<div class="input-wrap">
+           <input type="text" data-sftp-path-input="${slot}" value="${esc(editableVal)}" autocomplete="off" spellcheck="false" aria-label="${isRemote ? 'Remote path' : 'Local path'}" />
+         </div>`
+      : `<div class="sftp-crumbs" data-sftp-edit-path="${slot}" title="Click folder to jump, or click empty space to edit path">
+           ${crumbs
+             .map((c, i) => {
+               const isPosixRoot = i === 0 && c.label === '/';
+               if (isPosixRoot && crumbs.length > 1) {
+                 return `<button type="button" class="sftp-crumb-btn" data-sftp-crumb-slot="${slot}" data-sftp-crumb-path="/" title="Root (/)" aria-label="Root directory">${HOST_ICONS.forward}</button>`;
+               }
+               const iconHtml = isPosixRoot ? `<span class="tree-icon">${ICONS.folderClosed}</span>` : `<span class="tree-icon">${ICONS.folderClosed}</span>`;
+               return `${i > 0 && !(i === 1 && crumbs[0].label === '/') ? `<span class="sftp-crumb-sep">${HOST_ICONS.forward}</span>` : ''}<button type="button" class="sftp-crumb-btn" data-sftp-crumb-slot="${slot}" data-sftp-crumb-path="${esc(c.path)}">${iconHtml}<span>${esc(c.label)}</span></button>`;
+             })
+             .join('')}
+         </div>`;
+
+    const filterBarHtml = pane.filterOpen
+      ? `<div class="sftp-inline-bar">
+           <div class="input-wrap">
+             <input type="text" data-sftp-filter-input="${slot}" placeholder="Filter current folder by name…" value="${esc(pane.filterQuery)}" autocomplete="off" spellcheck="false" aria-label="Filter files" />
+           </div>
+           ${pane.filterQuery ? `<button type="button" class="btn-sm secondary" data-sftp-filter-clear="${slot}">Clear</button>` : ''}
+         </div>`
+      : '';
+
+    let contentHtml = '';
+    if (pane.connecting) {
+      contentHtml = `<div class="sidebar-empty">Connecting SFTP to ${esc(pane.host?.label || '')} (${esc(pane.host?.hostname || '')}:${pane.host?.port || 22})…</div>`;
+    } else if (isRemote && !pane.connId && pane.needsAuth) {
+      const target = `${pane.host?.username ? `${pane.host.username}@` : ''}${pane.host?.hostname || ''}:${pane.host?.port || 22}`;
+      contentHtml = `
+        <form class="sftp-auth-box" data-sftp-auth-form="${slot}" novalidate>
+          <div class="sftp-auth-title">Authenticate SFTP: ${esc(pane.host?.label || '')}</div>
+          <div class="sftp-auth-sub">${esc(target)}</div>
+          ${pane.connectError ? `<div class="hosts-error" role="alert">${esc(pane.connectError)}</div>` : ''}
+          <div class="hosts-field">
+            <label for="sftpAuthPw_${slot}">Password (or key passphrase)</label>
+            <div class="input-wrap"><input id="sftpAuthPw_${slot}" type="password" placeholder="Enter password or passphrase" autocomplete="current-password" /></div>
+          </div>
+          <div class="hosts-form-actions">
+            <button type="submit" class="btn-sm primary">Connect SFTP</button>
+          </div>
+        </form>`;
+    } else if (pane.loading) {
+      contentHtml = `<div class="sidebar-empty">Loading ${isRemote ? 'remote' : 'local'} directory…</div>`;
+    } else if (pane.error) {
+      contentHtml = `<div class="sidebar-empty" style="color:var(--sk-git-deleted)">Error: ${esc(pane.error)}</div>`;
+    } else if (isRemote && !pane.connId) {
+      contentHtml = '<div class="sidebar-empty">Not connected to remote server.</div>';
+    } else {
+      const sortAttr = (col) => (pane.sortCol === col ? ` aria-sort="${pane.sortDir}"` : '');
+      const sortIcon = `<span class="sftp-sort-ind" aria-hidden="true">${HOST_ICONS.sortUp}${HOST_ICONS.sortDown}</span>`;
+      const parentRowHtml = pane.parent
+        ? `<tr class="sftp-row sftp-parent-row" data-sftp-parent-slot="${slot}" title="Parent Directory (${esc(pane.parent)})">
+             <td class="sftp-col-check"></td>
+             <td>
+               <button type="button" class="sftp-col-name" data-sftp-up="${slot}">
+                 <span class="tree-icon">${ICONS.folderClosed}</span>
+                 <span class="tree-name">..</span>
+               </button>
+             </td>
+             <td class="sftp-col-size">--</td>
+             <td class="sftp-col-date"></td>
+             <td></td>
+           </tr>`
+        : '';
+      const tbodyHtml =
+        visible.length === 0
+          ? `${parentRowHtml}<tr><td colspan="5"><div class="sidebar-empty">${pane.entries.length > 0 ? 'No matching files in filter.' : 'Directory is empty. Drop files here to transfer.'}</div></td></tr>`
+          : `${parentRowHtml}${renderPaneRowsHtml(tab, slot, visible)}`;
+      contentHtml = `
+        <div role="status" class="sftp-sr-status" data-sftp-sr="${slot}">${esc(pane.sortAnnouncement)}</div>
+        <table class="sftp-table">
+          <caption>${esc(paneDisplayLabel(pane))} files at ${esc(pane.path || '/')}</caption>
+          <thead>
+            <tr>
+              <th scope="col" class="sftp-col-check">
+                <input type="checkbox" data-sftp-all-check="${slot}" ${allVisibleSelected ? 'checked' : ''} aria-label="Select all files in ${esc(paneDisplayLabel(pane))}" />
+              </th>
+              <th scope="col"${sortAttr('name')}>
+                <button type="button" data-sftp-sort-slot="${slot}" data-sftp-sort-col="name">Name ${sortIcon}</button>
+              </th>
+              <th scope="col" class="sftp-th-size is-num"${sortAttr('size')}>
+                <button type="button" data-sftp-sort-slot="${slot}" data-sftp-sort-col="size">${sortIcon} Size</button>
+              </th>
+              <th scope="col" class="sftp-th-date is-num"${sortAttr('mtime')}>
+                <button type="button" data-sftp-sort-slot="${slot}" data-sftp-sort-col="mtime">${sortIcon} Modified</button>
+              </th>
+              <th scope="col" class="sftp-th-acts">Actions</th>
+            </tr>
+          </thead>
+          <tbody data-sftp-tbody="${slot}">${tbodyHtml}</tbody>
+        </table>`;
     }
 
     return `
-      <div class="sftp-pane${isLocal ? '' : ' is-remote'}" data-sftp-drop="${side}">
+      <div class="sftp-pane${isRemote ? ' is-remote' : ''}" data-sftp-drop="${slot}" data-sftp-pane="${slot}" tabindex="-1">
         <div class="sftp-pane-header">
-          <span class="sftp-pane-label">${isLocal ? 'Local' : `Remote: ${esc(s.host.label)}${s.via ? ` <span class="status-muted">via ${esc(s.via)}</span>` : ''}`}</span>
+          <select class="sftp-endpoint-select" data-sftp-endpoint="${slot}" aria-label="${slot === 'left' ? 'Left' : 'Right'} SFTP endpoint">
+            ${endpointOptionsHtml}
+          </select>
+          ${pane.via ? `<span class="status-muted" style="font-size:11px;white-space:nowrap">via ${esc(pane.via)}</span>` : ''}
           <div class="sidebar-actions">
             ${
-              !isLocal
-                ? `<button type="button" class="icon-btn" data-sftp-finder-upload="1" title="Upload File" aria-label="Upload File">${HOST_ICONS.upload}</button>`
+              slot === 'left'
+                ? `<button type="button" class="icon-btn" data-sftp-swap-panes="1" title="Swap Left & Right Panes" aria-label="Swap Panes">${HOST_ICONS.transferSwap}</button>`
                 : ''
             }
-            <button type="button" class="icon-btn" data-sftp-mkdir="${side}" title="New Folder" aria-label="New Folder">${ICONS.folderAdd}</button>
-            <button type="button" class="icon-btn" data-sftp-refresh="${side}" title="Refresh Directory" aria-label="Refresh Directory">${ICONS.refresh}</button>
+            ${
+              isRemote
+                ? `<button type="button" class="icon-btn" data-sftp-finder-upload="${slot}" title="Upload Local File…" aria-label="Upload File">${HOST_ICONS.upload}</button>`
+                : ''
+            }
+            <button type="button" class="icon-btn${pane.filterOpen || pane.filterQuery ? ' is-active' : ''}" data-sftp-filter-toggle="${slot}" title="Filter Files" aria-label="Filter Files">${HOST_ICONS.filter}</button>
+            <button type="button" class="icon-btn${!pane.showHidden ? ' is-active' : ''}" data-sftp-hidden-toggle="${slot}" title="${pane.showHidden ? 'Hide Dotfiles (.*)' : 'Show Dotfiles (.*)'}" aria-label="Toggle Hidden Files">${pane.showHidden ? HOST_ICONS.eye : HOST_ICONS.eyeClosed}</button>
+            <button type="button" class="icon-btn" data-sftp-open-term="${slot}" title="Open in Terminal Here" aria-label="Open in Terminal Here">${HOST_ICONS.terminal}</button>
+            <button type="button" class="icon-btn" data-sftp-mkdir="${slot}" title="New Folder" aria-label="New Folder">${ICONS.folderAdd}</button>
+            <button type="button" class="icon-btn" data-sftp-refresh="${slot}" title="Refresh Directory" aria-label="Refresh Directory">${ICONS.refresh}</button>
           </div>
         </div>
         <div class="sftp-path-bar">
-          <button type="button" class="icon-btn" data-sftp-up="${side}" title="Parent Directory" aria-label="Parent Directory" ${parent ? '' : 'disabled'}>${HOST_ICONS.upDir}</button>
-          <div class="input-wrap">
-            <input type="text" data-sftp-path-input="${side}" value="${esc(curPath || '')}" autocomplete="off" spellcheck="false" aria-label="${isLocal ? 'Local path' : 'Remote path'}" />
+          <button type="button" class="icon-btn" data-sftp-back="${slot}" title="Back" aria-label="Back" ${canBack ? '' : 'disabled'}>${HOST_ICONS.back}</button>
+          <button type="button" class="icon-btn" data-sftp-fwd="${slot}" title="Forward" aria-label="Forward" ${canFwd ? '' : 'disabled'}>${HOST_ICONS.forward}</button>
+          ${pathControlHtml}
+          <button type="button" class="icon-btn${isBookmarked ? ' is-active' : ''}" data-sftp-bookmarks="${slot}" title="Bookmarks" aria-label="Bookmarks">${isBookmarked ? HOST_ICONS.pinned : HOST_ICONS.star}</button>
+        </div>
+        ${filterBarHtml}
+        ${renderInlineBarHtml(tab, slot)}
+        <div class="sftp-list-body scroller">${contentHtml}</div>
+      </div>`;
+  }
+
+  function formatTransferStatusLine(t) {
+    const dirVerb =
+      t.direction === 'upload'
+        ? 'Uploading'
+        : t.direction === 'download'
+          ? 'Downloading'
+          : t.direction === 'remote_to_remote'
+            ? 'Relaying'
+            : 'Copying';
+    const doneVerb =
+      t.direction === 'upload'
+        ? 'Uploaded'
+        : t.direction === 'download'
+          ? 'Downloaded'
+          : t.direction === 'remote_to_remote'
+            ? 'Relayed'
+            : 'Copied';
+    if (t.status === 'done') return `${doneVerb} ${t.name}${t.total ? ` (${formatBytes(t.total)})` : ''}`;
+    if (t.status === 'error') return `Failed ${t.name}: ${t.error || 'Error'}`;
+    if (t.status === 'cancelled') return `Cancelled ${t.name}`;
+    if (t.status === 'queued') return `Queued: ${t.name}`;
+    if (t.status === 'paused') {
+      return `Paused ${t.name}${t.total ? ` (${formatBytes(t.transferred)} / ${formatBytes(t.total)})` : ''} ${t.percent || 0}%`;
+    }
+    const speed = formatSpeed(t.speedBps);
+    const eta = formatEta(t.etaSec);
+    const telemetry = [speed, eta].filter(Boolean).join(' · ');
+    return `${dirVerb} ${t.name}${t.total ? ` (${formatBytes(t.transferred)} / ${formatBytes(t.total)})` : ''} ${t.percent || 0}%${telemetry ? ` · ${telemetry}` : ''}`;
+  }
+
+  function renderTransferFooterHtml(tab) {
+    const s = tab.sftp;
+    const list = s.transfers.length ? s.transfers : s.transfer ? [s.transfer] : [];
+    const active = s.transfer || list[0] || null;
+
+    const queueDrawerHtml =
+      s.queueOpen && list.length > 0
+        ? `
+        <div class="sftp-queue-drawer scroller">
+          <div class="sftp-queue-head">
+            <span>Transfer Queue & History (${list.length})</span>
+            <button type="button" class="btn-sm secondary" data-sftp-clear-xfers="1">${HOST_ICONS.clearAll} Clear Finished</button>
           </div>
+          ${list
+            .map((item) => {
+              const speed = item.status === 'running' ? formatSpeed(item.speedBps) : '';
+              const eta = item.status === 'running' ? formatEta(item.etaSec) : '';
+              return `
+                <div class="sftp-queue-row">
+                  <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(formatTransferStatusLine(item))}</span>
+                  ${speed || eta ? `<span class="sftp-queue-meta">${esc([speed, eta].filter(Boolean).join(' · '))}</span>` : ''}
+                  ${
+                    item.status === 'running' || item.status === 'queued'
+                      ? `<button type="button" class="btn-sm secondary" data-sftp-pause="${esc(item.transferId)}">Pause</button>`
+                      : ''
+                  }
+                  ${
+                    item.status === 'paused'
+                      ? `<button type="button" class="btn-sm primary" data-sftp-resume="${esc(item.transferId)}">Resume</button>`
+                      : ''
+                  }
+                  ${
+                    ['running', 'queued', 'paused'].includes(item.status)
+                      ? `<button type="button" class="btn-sm secondary" data-sftp-cancel="${esc(item.transferId)}">Cancel</button>`
+                      : ''
+                  }
+                  ${
+                    ['error', 'cancelled'].includes(item.status) && !String(item.transferId).startsWith('local_')
+                      ? `<button type="button" class="btn-sm secondary" data-sftp-retry="${esc(item.transferId)}">${HOST_ICONS.retry} Retry</button>`
+                      : ''
+                  }
+                </div>`;
+            })
+            .join('')}
+        </div>`
+        : '';
+
+    if (!active) {
+      return `
+        ${queueDrawerHtml}
+        <div class="sftp-transfer-bar">
+          <span class="sftp-transfer-label status-muted">Drag files between panes (Local ↔ Remote or Remote ↔ Remote), right-click for actions, or drop OS files onto Remote.</span>
+        </div>`;
+    }
+
+    const fillCls =
+      active.status === 'done'
+        ? 'done'
+        : active.status === 'error' || active.status === 'cancelled'
+          ? 'error'
+          : '';
+    const activeCount = list.filter((x) => ['running', 'queued', 'paused'].includes(x.status)).length;
+
+    return `
+      ${queueDrawerHtml}
+      <div class="sftp-transfer-bar">
+        <span class="sftp-transfer-label">${esc(formatTransferStatusLine(active))}</span>
+        <div class="sftp-progress-track" role="progressbar" aria-valuenow="${active.percent || 0}" aria-valuemin="0" aria-valuemax="100">
+          <div class="sftp-progress-fill ${fillCls}" style="width:${active.percent || 0}%"></div>
         </div>
-        ${inlineBarHtml}
-        <div class="sftp-list-head">
-          <span>Name</span>
-          <span style="text-align:right">Size</span>
-          <span style="text-align:right">Modified</span>
-          <span style="text-align:right">Actions</span>
-        </div>
-        <div class="sftp-list-body scroller">${rowsHtml}</div>
-      </div>
-    `;
+        ${
+          active.status === 'running' && !String(active.transferId).startsWith('local_')
+            ? `<button type="button" class="btn-sm secondary" data-sftp-pause="${esc(active.transferId)}">Pause</button>`
+            : ''
+        }
+        ${
+          active.status === 'paused'
+            ? `<button type="button" class="btn-sm primary" data-sftp-resume="${esc(active.transferId)}">Resume</button>`
+            : ''
+        }
+        ${
+          ['running', 'queued', 'paused'].includes(active.status) && !String(active.transferId).startsWith('local_')
+            ? `<button type="button" class="btn-sm secondary" data-sftp-cancel="${esc(active.transferId)}">Cancel</button>`
+            : ''
+        }
+        ${
+          ['error', 'cancelled'].includes(active.status) && !String(active.transferId).startsWith('local_')
+            ? `<button type="button" class="btn-sm secondary" data-sftp-retry="${esc(active.transferId)}">${HOST_ICONS.retry} Retry</button>`
+            : ''
+        }
+        ${
+          list.length > 0
+            ? `<button type="button" class="btn-sm secondary" data-sftp-queue-toggle="1">${HOST_ICONS.queue} Queue (${activeCount || list.length})</button>`
+            : ''
+        }
+      </div>`;
+  }
+
+  function sortPaneDomInPlace(paneEl, pane, nextCol, buttonEl) {
+    const nextDir = pane.sortCol === nextCol && pane.sortDir === 'ascending' ? 'descending' : 'ascending';
+    pane.sortCol = nextCol;
+    pane.sortDir = nextDir;
+
+    const thead = paneEl.querySelector('thead');
+    const tbody = paneEl.querySelector('tbody');
+    if (!thead || !tbody) return;
+
+    thead.querySelectorAll('th[scope="col"]').forEach((th) => th.removeAttribute('aria-sort'));
+    buttonEl.closest('th')?.setAttribute('aria-sort', nextDir);
+
+    const rows = [...tbody.querySelectorAll('tr.sftp-row:not(.sftp-parent-row)')];
+    const factor = nextDir === 'descending' ? -1 : 1;
+    rows.sort((ra, rb) => {
+      const aDir = ra.dataset.isDir === '1' ? 0 : 1;
+      const bDir = rb.dataset.isDir === '1' ? 0 : 1;
+      if (aDir !== bDir) return aDir - bDir;
+      let cmp = 0;
+      if (nextCol === 'size') cmp = Number(ra.dataset.sortSize || 0) - Number(rb.dataset.sortSize || 0);
+      else if (nextCol === 'mtime') cmp = Number(ra.dataset.sortMtime || 0) - Number(rb.dataset.sortMtime || 0);
+      if (cmp === 0) cmp = sftpCollator.compare(ra.dataset.sortName || '', rb.dataset.sortName || '');
+      return cmp * factor;
+    });
+    for (const row of rows) {
+      if (typeof tbody.moveBefore === 'function') tbody.moveBefore(row, null);
+      else tbody.appendChild(row);
+    }
+    const label = nextCol === 'mtime' ? 'Modified' : nextCol === 'size' ? 'Size' : 'Name';
+    pane.sortAnnouncement = `Sorted by ${label}, ${nextDir}, ${rows.length} items`;
+    const sr = paneEl.querySelector('[data-sftp-sr]');
+    if (sr) sr.textContent = pane.sortAnnouncement;
+    buttonEl.focus();
   }
 
   function renderSftpTabBody(tab, body) {
     const s = tab.sftp;
     body.classList.add('sftp-mode');
 
-    if (s.connecting) {
-      body.innerHTML = `<div class="sidebar-empty">Connecting SFTP to ${esc(s.host.label)} (${esc(s.host.hostname)}:${s.host.port || 22})…</div>`;
-      return;
-    }
+    const prevActive = document.activeElement;
+    const prevFilterSlot = prevActive?.dataset?.sftpFilterInput || null;
+    const prevCursor = prevFilterSlot ? prevActive.selectionStart : null;
 
-    if (!s.connId && s.needsAuth) {
-      const target = `${s.host.username ? `${s.host.username}@` : ''}${s.host.hostname}:${s.host.port || 22}`;
-      body.innerHTML = `
-        <form id="sftpAuthForm" class="sftp-auth-box" novalidate>
-          <div class="sftp-auth-title">Authenticate SFTP: ${esc(s.host.label)}</div>
-          <div class="sftp-auth-sub">${esc(target)}</div>
-          ${s.connectError ? `<div class="hosts-error" role="alert">${esc(s.connectError)}</div>` : ''}
-          <div class="hosts-field">
-            <label for="sftpAuthPw">Password (or key passphrase)</label>
-            <div class="input-wrap"><input id="sftpAuthPw" type="password" placeholder="Enter password or passphrase" autocomplete="current-password" /></div>
-          </div>
-          <div class="hosts-form-actions">
-            <button type="submit" class="btn-sm primary">Connect SFTP</button>
-          </div>
-        </form>
-      `;
-      const authForm = document.getElementById('sftpAuthForm');
-      const pwInput = document.getElementById('sftpAuthPw');
-      if (pwInput) pwInput.focus();
-      if (authForm) {
-        authForm.onsubmit = (e) => {
-          e.preventDefault();
-          const val = pwInput?.value || '';
-          connectSftpTab(tab, { password: val, passphrase: val });
-        };
-      }
-      return;
-    }
-
-    const t = s.transfer;
-    let transferHtml =
-      '<div class="sftp-transfer-bar"><span class="sftp-transfer-label status-muted">Drag files between Local and Remote panes, or drop local files onto Remote to upload.</span></div>';
-    if (t) {
-      const verb = t.direction === 'upload' ? 'Uploading' : 'Downloading';
-      const detail =
-        t.status === 'done'
-          ? `${t.direction === 'upload' ? 'Uploaded' : 'Downloaded'} ${t.name}${t.total ? ` (${formatBytes(t.total)})` : ''}`
-          : t.status === 'error'
-            ? `Failed ${t.name}: ${t.error}`
-            : t.status === 'cancelled'
-              ? `Cancelled ${t.name}${t.isDir ? ' (files already copied were kept)' : ''}`
-              : `${verb} ${t.name}${t.total ? ` (${formatBytes(t.transferred)} / ${formatBytes(t.total)})` : ''} ${t.percent}%`;
-      const fillCls = t.status === 'done' ? 'done' : t.status === 'error' || t.status === 'cancelled' ? 'error' : '';
-      transferHtml = `
-        <div class="sftp-transfer-bar">
-          <span class="sftp-transfer-label">${esc(detail)}</span>
-          <div class="sftp-progress-track" role="progressbar" aria-valuenow="${t.percent || 0}" aria-valuemin="0" aria-valuemax="100">
-            <div class="sftp-progress-fill ${fillCls}" style="width:${t.percent || 0}%"></div>
-          </div>
-          ${
-            t.status === 'running'
-              ? `<button type="button" class="btn-sm secondary" data-sftp-cancel="${esc(t.transferId)}">Cancel</button>`
-              : ''
-          }
-        </div>
-      `;
-    }
-
+    const splitPct = Number.isFinite(s.splitPct) ? s.splitPct : 50;
     body.innerHTML = `
       <input type="file" id="sftpFinderInput" multiple hidden />
-      <div class="sftp-panes">
-        ${renderSftpPaneHtml(tab, 'local')}
-        ${renderSftpPaneHtml(tab, 'remote')}
+      <div class="sftp-panes" style="--sftp-split:${splitPct}%">
+        ${renderSftpPaneHtml(tab, 'left')}
+        <div class="sftp-sash" data-sftp-sash="1" role="separator" aria-label="Resize SFTP panes" aria-valuenow="${Math.round(splitPct)}" aria-valuemin="15" aria-valuemax="85" tabindex="0" title="Drag to resize panels (double-click to reset 50/50)"></div>
+        ${renderSftpPaneHtml(tab, 'right')}
       </div>
-      ${transferHtml}
+      ${renderTransferFooterHtml(tab)}
     `;
 
-    // Focus inline prompt input if open
-    const promptInput = document.getElementById('sftpPromptInput');
-    if (promptInput) {
-      promptInput.focus();
-      promptInput.select();
-      promptInput.onkeydown = (e) => {
-        if (e.key === 'Enter') {
+    // Wire resizable sash between Left & Right SFTP panes
+    const sashEl = body.querySelector('[data-sftp-sash]');
+    const panesEl = body.querySelector('.sftp-panes');
+    if (sashEl && panesEl) {
+      const applySplit = (rawPct) => {
+        const clamped = Math.max(15, Math.min(85, rawPct));
+        s.splitPct = Math.round(clamped * 10) / 10;
+        panesEl.style.setProperty('--sftp-split', `${s.splitPct}%`);
+        sashEl.setAttribute('aria-valuenow', String(Math.round(s.splitPct)));
+        saveSplitPct(s.splitPct);
+      };
+      let draggingSash = false;
+      sashEl.onpointerdown = (e) => {
+        e.preventDefault();
+        draggingSash = true;
+        sashEl.classList.add('dragging');
+        sashEl.setPointerCapture?.(e.pointerId);
+      };
+      sashEl.onpointermove = (e) => {
+        if (!draggingSash) return;
+        const rect = panesEl.getBoundingClientRect();
+        const isStacked = window.getComputedStyle?.(panesEl)?.flexDirection === 'column';
+        const span = isStacked ? rect.height : rect.width;
+        if (span <= 0) return;
+        const pos = isStacked ? e.clientY - rect.top : e.clientX - rect.left;
+        applySplit((pos / span) * 100);
+      };
+      const endSashDrag = (e) => {
+        if (!draggingSash) return;
+        draggingSash = false;
+        sashEl.classList.remove('dragging');
+        try {
+          sashEl.releasePointerCapture?.(e.pointerId);
+        } catch {}
+      };
+      sashEl.onpointerup = endSashDrag;
+      sashEl.onpointercancel = endSashDrag;
+      sashEl.ondblclick = () => applySplit(50);
+      sashEl.onkeydown = (e) => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
           e.preventDefault();
-          body.querySelector('[data-sftp-prompt-ok]')?.click();
-        } else if (e.key === 'Escape') {
-          s.inlinePrompt = null;
-          rerenderViewer();
+          e.stopPropagation();
+          applySplit((s.splitPct ?? 50) - 3);
+        } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          e.stopPropagation();
+          applySplit((s.splitPct ?? 50) + 3);
+        } else if (e.key === 'Enter' || e.key === 'Home') {
+          e.preventDefault();
+          e.stopPropagation();
+          applySplit(50);
         }
       };
     }
 
-    // Wire path inputs
+    if (prevFilterSlot) {
+      const fInp = body.querySelector(`[data-sftp-filter-input="${prevFilterSlot}"]`);
+      if (fInp) {
+        fInp.focus();
+        if (prevCursor != null) fInp.setSelectionRange(prevCursor, prevCursor);
+      }
+    }
+
+    // Focus auth password if a pane is awaiting credentials
+    body.querySelectorAll('[data-sftp-auth-form]').forEach((authForm) => {
+      const slot = authForm.dataset.sftpAuthForm;
+      const pwInput = authForm.querySelector('input[type="password"]');
+      if (pwInput && !prevFilterSlot) pwInput.focus();
+      authForm.onsubmit = (e) => {
+        e.preventDefault();
+        const val = pwInput?.value || '';
+        connectPane(tab, slot, { password: val, passphrase: val });
+      };
+    });
+
+    // Focus inline prompt input if open
+    const promptInput = body.querySelector('#sftpPromptInput');
+    if (promptInput && !prevFilterSlot) {
+      promptInput.focus();
+      if (!promptInput.dataset.sftpChmodOctal) promptInput.select();
+      promptInput.onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          promptInput.closest('.sftp-inline-bar')?.querySelector('[data-sftp-prompt-ok]')?.click();
+        } else if (e.key === 'Escape') {
+          const slot = promptInput.closest('[data-sftp-pane]')?.dataset.sftpPane;
+          if (slot && s.panes[slot]) {
+            s.panes[slot].inlinePrompt = null;
+            rerenderViewer();
+          }
+        }
+      };
+    }
+
+    // Live bidirectional sync for Chmod checkboxes <-> octal input
+    body.querySelectorAll('[data-sftp-chmod-bit]').forEach((cb) => {
+      cb.onchange = () => {
+        const slot = cb.dataset.sftpSlot;
+        const pr = s.panes[slot]?.inlinePrompt;
+        if (!pr || pr.kind !== 'chmod') return;
+        pr.bits[cb.dataset.sftpChmodBit] = cb.checked;
+        pr.octal = objectToModeOctal(pr.bits);
+        const octInp = body.querySelector(`[data-sftp-chmod-octal="${slot}"]`);
+        if (octInp) octInp.value = pr.octal;
+      };
+    });
+    body.querySelectorAll('[data-sftp-chmod-octal]').forEach((inp) => {
+      inp.oninput = () => {
+        const slot = inp.dataset.sftpChmodOctal;
+        const pr = s.panes[slot]?.inlinePrompt;
+        if (!pr || pr.kind !== 'chmod') return;
+        pr.octal = inp.value.trim();
+        if (/^[0-7]{3,4}$/.test(pr.octal)) {
+          pr.bits = modeBitsToObject(parseInt(pr.octal, 8));
+          inp
+            .closest('.sftp-inline-bar')
+            ?.querySelectorAll('[data-sftp-chmod-bit]')
+            .forEach((box) => {
+              box.checked = Boolean(pr.bits[box.dataset.sftpChmodBit]);
+            });
+        }
+      };
+    });
+    body.querySelectorAll('[data-sftp-chmod-rec]').forEach((cb) => {
+      cb.onchange = () => {
+        const pr = s.panes[cb.dataset.sftpChmodRec]?.inlinePrompt;
+        if (pr) pr.recursive = cb.checked;
+      };
+    });
+    body.querySelectorAll('[data-sftp-conflict-all]').forEach((cb) => {
+      cb.onchange = () => {
+        const pr = s.panes[cb.dataset.sftpConflictAll]?.inlinePrompt;
+        if (pr) pr.applyAll = cb.checked;
+      };
+    });
+
+    // Endpoint switcher (<select>)
+    body.querySelectorAll('[data-sftp-endpoint]').forEach((sel) => {
+      sel.onchange = () => switchPaneEndpoint(tab, sel.dataset.sftpEndpoint, sel.value);
+    });
+
+    // Path inputs (cursor at end like Termius; deferred blur so clicks outside aren't swallowed)
     body.querySelectorAll('[data-sftp-path-input]').forEach((inp) => {
+      const slot = inp.dataset.sftpPathInput;
+      inp.focus();
+      const end = inp.value.length;
+      inp.setSelectionRange(end, end);
       inp.onkeydown = (e) => {
         if (e.key === 'Enter') {
-          const side = inp.dataset.sftpPathInput;
-          const next = inp.value.trim();
-          if (side === 'local') refreshLocalPane(tab, next);
-          else refreshRemotePane(tab, next);
+          e.preventDefault();
+          const raw = inp.value.trim();
+          const next = raw.length > 1 ? raw.replace(/[/\\]+$/, '') : raw;
+          s.panes[slot].editingPath = false;
+          if (next) refreshPane(tab, slot, next);
+          else rerenderViewer();
+        } else if (e.key === 'Escape') {
+          s.panes[slot].editingPath = false;
+          rerenderViewer();
+        }
+      };
+      inp.onblur = () => {
+        const t = setTimeout(() => {
+          if (s.panes[slot]?.editingPath && typeof document !== 'undefined' && document.activeElement !== inp) {
+            s.panes[slot].editingPath = false;
+            rerenderViewer();
+          }
+        }, 80);
+        t.unref?.();
+      };
+    });
+
+    // Live filter input (updates tbody directly so typing stays smooth)
+    body.querySelectorAll('[data-sftp-filter-input]').forEach((inp) => {
+      const slot = inp.dataset.sftpFilterInput;
+      if (!prevFilterSlot && !promptInput) inp.focus();
+      inp.oninput = () => {
+        const pane = s.panes[slot];
+        pane.filterQuery = inp.value;
+        const tbody = body.querySelector(`[data-sftp-tbody="${slot}"]`);
+        if (tbody) {
+          const vis = visibleEntriesFor(pane);
+          const parentRow = pane.parent
+            ? `<tr class="sftp-row sftp-parent-row" data-sftp-parent-slot="${slot}" title="Parent Directory (${esc(pane.parent)})"><td class="sftp-col-check"></td><td><button type="button" class="sftp-col-name" data-sftp-up="${slot}"><span class="tree-icon">${ICONS.folderClosed}</span><span class="tree-name">..</span></button></td><td class="sftp-col-size">--</td><td class="sftp-col-date"></td><td></td></tr>`
+            : '';
+          tbody.innerHTML =
+            vis.length === 0
+              ? `${parentRow}<tr><td colspan="5"><div class="sidebar-empty">${pane.entries.length > 0 ? 'No matching files in filter.' : 'Directory is empty.'}</div></td></tr>`
+              : `${parentRow}${renderPaneRowsHtml(tab, slot, vis)}`;
+        }
+      };
+      inp.onkeydown = (e) => {
+        if (e.key === 'Escape') {
+          s.panes[slot].filterOpen = false;
+          s.panes[slot].filterQuery = '';
+          rerenderViewer();
         }
       };
     });
 
-    // Wire Finder file input
-    const finderInput = document.getElementById('sftpFinderInput');
+    // Finder file input
+    const finderInput = body.querySelector('#sftpFinderInput');
     if (finderInput) {
       finderInput.onchange = () => {
-        if (finderInput.files?.length) uploadFinderFiles(tab, finderInput.files);
+        if (finderInput.files?.length) uploadFinderFiles(tab, s.uploadTargetSlot || 'right', finderInput.files);
       };
     }
 
-    // Wire clicks
+    // Header select-all checkboxes
+    body.querySelectorAll('[data-sftp-all-check]').forEach((cb) => {
+      cb.onchange = () => {
+        const slot = cb.dataset.sftpAllCheck;
+        const pane = s.panes[slot];
+        const vis = visibleEntriesFor(pane);
+        if (cb.checked) vis.forEach((e) => pane.selectedPaths.add(e.path));
+        else vis.forEach((e) => pane.selectedPaths.delete(e.path));
+        rerenderViewer();
+      };
+    });
+
+    // Keyboard shortcuts per pane (Cmd/Ctrl+H dotfiles, Cmd/Ctrl+A select all, F2 rename, Delete)
+    body.onkeydown = (e) => {
+      if (e.target.matches('input, select, textarea')) return;
+      const paneEl = e.target.closest('[data-sftp-pane]');
+      const slot = paneEl?.dataset.sftpPane || s.activeSlot || 'right';
+      const pane = s.panes[slot];
+      if (!pane) return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        pane.editingPath = true;
+        rerenderViewer();
+      } else if (mod && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        pane.showHidden = !pane.showHidden;
+        rerenderViewer();
+      } else if (mod && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        visibleEntriesFor(pane).forEach((ent) => pane.selectedPaths.add(ent.path));
+        rerenderViewer();
+      } else if (e.key === 'F2') {
+        const sel = selectedItemsFor(pane);
+        if (sel.length === 1) {
+          e.preventDefault();
+          pane.inlinePrompt = { kind: 'rename', item: sel[0], value: sel[0].name };
+          rerenderViewer();
+        }
+      } else if (e.key === 'Delete' || (e.metaKey && e.key === 'Backspace')) {
+        const sel = selectedItemsFor(pane);
+        if (sel.length > 0) {
+          e.preventDefault();
+          pane.inlinePrompt = { kind: 'delete', items: sel };
+          rerenderViewer();
+        }
+      } else if (e.key === 'Escape') {
+        if (pane.inlinePrompt) pane.inlinePrompt = null;
+        else pane.selectedPaths.clear();
+        rerenderViewer();
+      }
+    };
+
+    // Right-click context menu
+    body.oncontextmenu = (e) => {
+      const paneEl = e.target.closest('[data-sftp-pane]');
+      if (!paneEl || !openContextMenu) return;
+      e.preventDefault();
+      const slot = paneEl.dataset.sftpPane;
+      s.activeSlot = slot;
+      const pane = s.panes[slot];
+      const rowEl = e.target.closest('tr.sftp-row[data-sftp-path]');
+      const rowItem = rowEl ? pane.entries.find((x) => x.path === rowEl.dataset.sftpPath) : null;
+      openContextMenu(e, buildSftpContextMenu(tab, slot, rowItem));
+    };
+
+    // Click handler
     body.onclick = async (e) => {
+      const paneHost = e.target.closest('[data-sftp-pane]');
+      if (paneHost) s.activeSlot = paneHost.dataset.sftpPane;
+
+      // Sort column button (in-place DOM reorder without losing focus)
+      const sortBtn = e.target.closest('[data-sftp-sort-col]');
+      if (sortBtn) {
+        const slot = sortBtn.dataset.sftpSortSlot;
+        const paneEl = sortBtn.closest('[data-sftp-pane]');
+        if (paneEl && s.panes[slot]) sortPaneDomInPlace(paneEl, s.panes[slot], sortBtn.dataset.sftpSortCol, sortBtn);
+        return;
+      }
+
+      // Row checkbox or Shift/Cmd/Ctrl row selection
+      const rowCheck = e.target.closest('[data-sftp-row-check]');
+      if (rowCheck) {
+        const slot = rowCheck.dataset.sftpRowCheck;
+        const pane = s.panes[slot];
+        const p = rowCheck.dataset.sftpPath;
+        const vis = visibleEntriesFor(pane);
+        if (e.shiftKey && pane.lastClickedPath) {
+          const a = vis.findIndex((x) => x.path === pane.lastClickedPath);
+          const b = vis.findIndex((x) => x.path === p);
+          if (a >= 0 && b >= 0) {
+            const [lo, hi] = a < b ? [a, b] : [b, a];
+            for (let i = lo; i <= hi; i++) pane.selectedPaths.add(vis[i].path);
+          }
+        } else if (rowCheck.checked) {
+          pane.selectedPaths.add(p);
+        } else {
+          pane.selectedPaths.delete(p);
+        }
+        pane.lastClickedPath = p;
+        rerenderViewer();
+        return;
+      }
+
+      const swapBtn = e.target.closest('[data-sftp-swap-panes]');
+      if (swapBtn) {
+        const tmp = s.panes.left;
+        s.panes.left = s.panes.right;
+        s.panes.left.slot = 'left';
+        s.panes.right = tmp;
+        s.panes.right.slot = 'right';
+        syncTabSummary(tab);
+        rerenderViewer();
+        return;
+      }
+
       const finderBtn = e.target.closest('[data-sftp-finder-upload]');
       if (finderBtn) {
-        document.getElementById('sftpFinderInput')?.click();
+        s.uploadTargetSlot = finderBtn.dataset.sftpFinderUpload;
+        body.querySelector('#sftpFinderInput')?.click();
         return;
       }
+
+      const filterToggle = e.target.closest('[data-sftp-filter-toggle]');
+      if (filterToggle) {
+        const pane = s.panes[filterToggle.dataset.sftpFilterToggle];
+        pane.filterOpen = !pane.filterOpen;
+        if (!pane.filterOpen) pane.filterQuery = '';
+        rerenderViewer();
+        return;
+      }
+
+      const filterClear = e.target.closest('[data-sftp-filter-clear]');
+      if (filterClear) {
+        s.panes[filterClear.dataset.sftpFilterClear].filterQuery = '';
+        rerenderViewer();
+        return;
+      }
+
+      const hiddenToggle = e.target.closest('[data-sftp-hidden-toggle]');
+      if (hiddenToggle) {
+        const pane = s.panes[hiddenToggle.dataset.sftpHiddenToggle];
+        pane.showHidden = !pane.showHidden;
+        rerenderViewer();
+        return;
+      }
+
+      const termBtn = e.target.closest('[data-sftp-open-term]');
+      if (termBtn) {
+        const pane = s.panes[termBtn.dataset.sftpOpenTerm];
+        openTerminalInPaneDir(pane, pane.path);
+        return;
+      }
+
+      const backBtn = e.target.closest('[data-sftp-back]');
+      if (backBtn) {
+        const slot = backBtn.dataset.sftpBack;
+        const pane = s.panes[slot];
+        if (pane.historyIdx > 0) {
+          pane.historyIdx--;
+          refreshPane(tab, slot, pane.history[pane.historyIdx], { pushHistory: false });
+        }
+        return;
+      }
+
+      const fwdBtn = e.target.closest('[data-sftp-fwd]');
+      if (fwdBtn) {
+        const slot = fwdBtn.dataset.sftpFwd;
+        const pane = s.panes[slot];
+        if (pane.historyIdx < pane.history.length - 1) {
+          pane.historyIdx++;
+          refreshPane(tab, slot, pane.history[pane.historyIdx], { pushHistory: false });
+        }
+        return;
+      }
+
       const upBtn = e.target.closest('[data-sftp-up]');
       if (upBtn) {
-        const side = upBtn.dataset.sftpUp;
-        if (side === 'local' && s.localParent) refreshLocalPane(tab, s.localParent);
-        else if (side === 'remote' && s.remoteParent) refreshRemotePane(tab, s.remoteParent);
+        const slot = upBtn.dataset.sftpUp;
+        const pane = s.panes[slot];
+        if (pane.parent) refreshPane(tab, slot, pane.parent);
         return;
       }
+
+      const crumbBtn = e.target.closest('[data-sftp-crumb-slot]');
+      if (crumbBtn) {
+        refreshPane(tab, crumbBtn.dataset.sftpCrumbSlot, crumbBtn.dataset.sftpCrumbPath);
+        return;
+      }
+
+      const editPathArea = e.target.closest('[data-sftp-edit-path], [data-sftp-path-toggle]');
+      if (editPathArea && !e.target.closest('[data-sftp-crumb-slot]')) {
+        const slot = editPathArea.dataset.sftpEditPath || editPathArea.dataset.sftpPathToggle;
+        s.panes[slot].editingPath = !s.panes[slot].editingPath;
+        rerenderViewer();
+        return;
+      }
+
+      const bmBtn = e.target.closest('[data-sftp-bookmarks]');
+      if (bmBtn) {
+        const slot = bmBtn.dataset.sftpBookmarks;
+        const pane = s.panes[slot];
+        const list = loadBookmarks(pane);
+        const curPinned = list.includes(pane.path);
+        if (openContextMenu) {
+          const menuItems = [
+            {
+              label: curPinned ? `Remove Bookmark (${pane.path})` : `Bookmark "${pane.path}"`,
+              onClick: () => {
+                const added = toggleBookmark(pane, pane.path);
+                showToast(added ? `Bookmarked ${pane.path}` : 'Removed bookmark');
+                rerenderViewer();
+              },
+            },
+          ];
+          if (list.length > 0) {
+            menuItems.push({ sep: true });
+            for (const bp of list) {
+              menuItems.push({
+                label: bp,
+                hint: bp === pane.path ? 'current' : '',
+                onClick: () => refreshPane(tab, slot, bp),
+              });
+            }
+          }
+          openContextMenu(bmBtn, menuItems);
+        } else {
+          toggleBookmark(pane, pane.path);
+          rerenderViewer();
+        }
+        return;
+      }
+
       const refBtn = e.target.closest('[data-sftp-refresh]');
       if (refBtn) {
-        if (refBtn.dataset.sftpRefresh === 'local') refreshLocalPane(tab);
-        else refreshRemotePane(tab);
+        refreshPane(tab, refBtn.dataset.sftpRefresh, null, { pushHistory: false });
         return;
       }
+
       const mkBtn = e.target.closest('[data-sftp-mkdir]');
       if (mkBtn) {
-        s.inlinePrompt = { side: mkBtn.dataset.sftpMkdir, kind: 'mkdir', value: '' };
+        s.panes[mkBtn.dataset.sftpMkdir].inlinePrompt = { kind: 'mkdir', value: '' };
         rerenderViewer();
         return;
       }
+
+      // Batch selection toolbar actions
+      const batchXfer = e.target.closest('[data-sftp-batch-xfer]');
+      if (batchXfer) {
+        const slot = batchXfer.dataset.sftpBatchXfer;
+        await queueTransferBatch(tab, slot, otherSlotOf(slot), selectedItemsFor(s.panes[slot]));
+        return;
+      }
+      const batchChmod = e.target.closest('[data-sftp-batch-chmod]');
+      if (batchChmod) {
+        const pane = s.panes[batchChmod.dataset.sftpBatchChmod];
+        openChmodPrompt(pane, selectedItemsFor(pane));
+        return;
+      }
+      const batchComp = e.target.closest('[data-sftp-batch-compress]');
+      if (batchComp) {
+        const pane = s.panes[batchComp.dataset.sftpBatchCompress];
+        openCompressPrompt(pane, selectedItemsFor(pane));
+        return;
+      }
+      const batchDel = e.target.closest('[data-sftp-batch-del]');
+      if (batchDel) {
+        const pane = s.panes[batchDel.dataset.sftpBatchDel];
+        pane.inlinePrompt = { kind: 'delete', items: selectedItemsFor(pane) };
+        rerenderViewer();
+        return;
+      }
+      const selClear = e.target.closest('[data-sftp-sel-clear]');
+      if (selClear) {
+        s.panes[selClear.dataset.sftpSelClear].selectedPaths.clear();
+        rerenderViewer();
+        return;
+      }
+
+      // Conflict resolution buttons
+      const conflictBtn = e.target.closest('[data-sftp-conflict-act]');
+      if (conflictBtn) {
+        const slot = conflictBtn.dataset.sftpSlot;
+        const pane = s.panes[slot];
+        const pr = pane.inlinePrompt;
+        if (pr?.kind === 'conflict') {
+          const policy = conflictBtn.dataset.sftpConflictAct;
+          if (pr.applyAll) {
+            for (let i = pr.idx; i < pr.conflicts.length; i++) pr.decisions[pr.conflicts[i]] = policy;
+            pr.idx = pr.conflicts.length;
+          } else {
+            pr.decisions[pr.conflicts[pr.idx]] = policy;
+            pr.idx++;
+          }
+          if (pr.idx >= pr.conflicts.length) {
+            pane.inlinePrompt = null;
+            await queueTransferBatch(tab, pr.fromSlot, pr.toSlot, pr.items, {
+              destDirOverride: pr.destDir,
+              skipConflictCheck: true,
+              decisions: pr.decisions,
+            });
+          } else {
+            rerenderViewer();
+          }
+        }
+        return;
+      }
+
+      const propCopy = e.target.closest('[data-sftp-prop-copy]');
+      if (propCopy) {
+        const it = s.panes[propCopy.dataset.sftpPropCopy]?.inlinePrompt?.item;
+        if (it) {
+          await copyTextReliable(it.path);
+          showToast('Copied path');
+        }
+        return;
+      }
+
       const cancelBtn = e.target.closest('[data-sftp-prompt-cancel]');
       if (cancelBtn) {
-        s.inlinePrompt = null;
+        const slot = cancelBtn.dataset.sftpPromptCancel;
+        if (s.panes[slot]) s.panes[slot].inlinePrompt = null;
         rerenderViewer();
         return;
       }
+
       const okBtn = e.target.closest('[data-sftp-prompt-ok]');
-      if (okBtn && s.inlinePrompt) {
-        const pr = s.inlinePrompt;
-        const side = pr.side;
-        const val = document.getElementById('sftpPromptInput')?.value.trim() || '';
-        s.inlinePrompt = null;
+      if (okBtn) {
+        const slot = okBtn.dataset.sftpPromptOk;
+        const pane = s.panes[slot];
+        const pr = pane?.inlinePrompt;
+        if (!pr) return;
+        const val = body.querySelector('#sftpPromptInput')?.value.trim() || '';
+        pane.inlinePrompt = null;
         try {
           if (pr.kind === 'mkdir') {
             if (!val) return;
-            const targetPath =
-              side === 'local' ? joinPosix(s.localPath, val) : joinPosix(s.remotePath, val);
-            await callTool('sidekick_sftp', { action: 'mkdir', side, connId: s.connId, path: targetPath });
-            showToast(`Created folder ${val}`);
+            await callTool('sidekick_sftp', {
+              action: 'mkdir',
+              side: pane.mode,
+              connId: pane.connId || undefined,
+              path: joinPanePath(pane, val),
+            });
+            showToast(`Created folder ${val}`, 'success');
           } else if (pr.kind === 'rename') {
             if (!val || val === pr.item.name) {
               rerenderViewer();
               return;
             }
-            const newPath =
-              side === 'local' ? joinPosix(s.localPath, val) : joinPosix(s.remotePath, val);
             await callTool('sidekick_sftp', {
               action: 'rename',
-              side,
-              connId: s.connId,
+              side: pane.mode,
+              connId: pane.connId || undefined,
               oldPath: pr.item.path,
-              newPath,
+              newPath: joinPanePath(pane, val),
             });
-            showToast(`Renamed to ${val}`);
+            showToast(`Renamed to ${val}`, 'success');
           } else if (pr.kind === 'chmod') {
-            if (!val) {
+            const modeVal = val || pr.octal;
+            if (!modeVal) {
               rerenderViewer();
               return;
             }
+            for (const targetItem of pr.items) {
+              await callTool('sidekick_sftp', {
+                action: 'chmod',
+                side: pane.mode,
+                connId: pane.connId || undefined,
+                path: targetItem.path,
+                mode: modeVal,
+                recursive: Boolean(pr.recursive && targetItem.type === 'dir'),
+              });
+            }
+            showToast(`Updated permissions (${modeVal})`, 'success');
+          } else if (pr.kind === 'compress') {
+            if (!val) return;
             await callTool('sidekick_sftp', {
-              action: 'chmod',
-              side,
-              connId: s.connId,
-              path: pr.item.path,
-              mode: val,
+              action: 'compress',
+              side: pane.mode,
+              connId: pane.connId || undefined,
+              path: pane.path,
+              names: pr.items.map((i) => i.name),
+              archiveName: val,
             });
-            showToast(`Permissions of ${pr.item.name} set to ${val}`);
+            showToast(`Created archive ${val}`, 'success');
           } else if (pr.kind === 'delete') {
-            await callTool('sidekick_sftp', {
-              action: 'delete',
-              side,
-              connId: s.connId,
-              path: pr.item.path,
-              isDir: pr.item.type === 'dir',
-            });
-            showToast(`Deleted ${pr.item.name}`, 'success');
+            for (const targetItem of pr.items) {
+              await callTool('sidekick_sftp', {
+                action: 'delete',
+                side: pane.mode,
+                connId: pane.connId || undefined,
+                path: targetItem.path,
+                isDir: targetItem.type === 'dir',
+              });
+              pane.selectedPaths.delete(targetItem.path);
+            }
+            showToast(
+              pr.items.length === 1 ? `Deleted ${pr.items[0].name}` : `Deleted ${pr.items.length} items`,
+              'success',
+            );
           }
-          if (side === 'local') await refreshLocalPane(tab);
-          else await refreshRemotePane(tab);
+          await refreshPane(tab, slot, null, { pushHistory: false });
         } catch (err) {
           showToast(err.message, 'error');
           rerenderViewer();
@@ -1990,125 +3428,170 @@ export function createHostsAndSftpController({
         return;
       }
 
-      const cancelXfer = e.target.closest('[data-sftp-cancel]');
-      if (cancelXfer) {
-        try {
-          s.transfer = await callTool('sidekick_sftp', { action: 'cancel', transferId: cancelXfer.dataset.sftpCancel });
-          rerenderViewer();
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
+      // Queue & Transfer controls (Pause, Resume, Cancel, Retry, Clear, Toggle Drawer)
+      const queueTog = e.target.closest('[data-sftp-queue-toggle]');
+      if (queueTog) {
+        s.queueOpen = !s.queueOpen;
+        rerenderViewer();
         return;
       }
-      const chmodBtn = e.target.closest('[data-sftp-chmod-idx]');
-      if (chmodBtn) {
-        const item = s.remoteEntries[Number(chmodBtn.dataset.sftpChmodIdx)];
-        if (item) {
-          s.inlinePrompt = {
-            side: 'remote',
-            kind: 'chmod',
-            item,
-            value: item.mode != null ? item.mode.toString(8).padStart(3, '0') : '',
-          };
-          rerenderViewer();
-        }
+      const clearXfers = e.target.closest('[data-sftp-clear-xfers]');
+      if (clearXfers) {
+        const res = await callTool('sidekick_sftp', { action: 'clear_transfers' });
+        s.transfers = res.transfers || [];
+        s.transfer = s.transfers[0] || null;
+        rerenderViewer();
         return;
       }
-      const editFileBtn = e.target.closest('[data-sftp-editfile-idx]');
-      if (editFileBtn) {
-        const item = s.remoteEntries[Number(editFileBtn.dataset.sftpEditfileIdx)];
-        if (item && openRemoteFile) {
-          if (item.size > 5 * 1024 * 1024) showToast('File is larger than 5 MB; download it instead.');
-          else openRemoteFile({ connId: s.connId, remotePath: item.path, hostLabel: s.host.label });
+      for (const [attr, act] of [
+        ['data-sftp-pause', 'pause'],
+        ['data-sftp-resume', 'resume'],
+        ['data-sftp-cancel', 'cancel'],
+        ['data-sftp-retry', 'retry'],
+      ]) {
+        const btn = e.target.closest(`[${attr}]`);
+        if (btn) {
+          const tid = btn.getAttribute(attr);
+          try {
+            const updated = await callTool('sidekick_sftp', { action: act, transferId: tid });
+            s.transfer = updated;
+            pollTransfers(tab);
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+          return;
         }
-        return;
       }
-      const xferBtn = e.target.closest('[data-sftp-xfer-side]');
+
+      // Row actions
+      const xferBtn = e.target.closest('[data-sftp-xfer-slot]');
       if (xferBtn) {
-        const side = xferBtn.dataset.sftpXferSide;
-        const idx = Number(xferBtn.dataset.sftpXferIdx);
-        const item = (side === 'local' ? s.localEntries : s.remoteEntries)[idx];
-        if (item) startSftpTransfer(tab, side === 'local' ? 'upload' : 'download', item);
+        const slot = xferBtn.dataset.sftpXferSlot;
+        const item = s.panes[slot].entries.find((x) => x.path === xferBtn.dataset.sftpPath);
+        if (item) await queueTransferBatch(tab, slot, otherSlotOf(slot), [item]);
         return;
       }
-      const renBtn = e.target.closest('[data-sftp-ren-side]');
-      if (renBtn) {
-        const side = renBtn.dataset.sftpRenSide;
-        const idx = Number(renBtn.dataset.sftpRenIdx);
-        const item = (side === 'local' ? s.localEntries : s.remoteEntries)[idx];
-        if (item) {
-          s.inlinePrompt = { side, kind: 'rename', item, value: item.name };
-          rerenderViewer();
-        }
+      const editBtn = e.target.closest('[data-sftp-editfile-slot]');
+      if (editBtn) {
+        const slot = editBtn.dataset.sftpEditfileSlot;
+        const item = s.panes[slot].entries.find((x) => x.path === editBtn.dataset.sftpPath);
+        if (item) openPaneItem(tab, slot, item);
         return;
       }
-      const delBtn = e.target.closest('[data-sftp-del-side]');
-      if (delBtn) {
-        const side = delBtn.dataset.sftpDelSide;
-        const idx = Number(delBtn.dataset.sftpDelIdx);
-        const item = (side === 'local' ? s.localEntries : s.remoteEntries)[idx];
-        if (item) {
-          s.inlinePrompt = { side, kind: 'delete', item };
-          rerenderViewer();
-        }
+      const moreBtn = e.target.closest('[data-sftp-more-slot]');
+      if (moreBtn && openContextMenu) {
+        const slot = moreBtn.dataset.sftpMoreSlot;
+        const item = s.panes[slot].entries.find((x) => x.path === moreBtn.dataset.sftpPath);
+        if (item) openContextMenu(moreBtn, buildSftpContextMenu(tab, slot, item));
         return;
       }
-      const openBtn = e.target.closest('[data-sftp-open-side]');
+
+      const openBtn = e.target.closest('[data-sftp-open-slot]');
       if (openBtn) {
-        const side = openBtn.dataset.sftpOpenSide;
-        const idx = Number(openBtn.dataset.sftpOpenIdx);
-        const item = (side === 'local' ? s.localEntries : s.remoteEntries)[idx];
-        if (item && item.type === 'dir') {
-          if (side === 'local') refreshLocalPane(tab, item.path);
-          else refreshRemotePane(tab, item.path);
-        } else if (item && item.type === 'file' && side === 'remote' && openRemoteFile) {
-          if (item.size > 5 * 1024 * 1024) showToast('File is larger than 5 MB; download it instead.');
-          else openRemoteFile({ connId: s.connId, remotePath: item.path, hostLabel: s.host.label });
+        const slot = openBtn.dataset.sftpOpenSlot;
+        const pane = s.panes[slot];
+        const p = openBtn.dataset.sftpPath;
+        const item = pane.entries.find((x) => x.path === p);
+        if (!item) return;
+        if (e.metaKey || e.ctrlKey) {
+          if (pane.selectedPaths.has(p)) pane.selectedPaths.delete(p);
+          else pane.selectedPaths.add(p);
+          pane.lastClickedPath = p;
+          rerenderViewer();
+          return;
         }
+        if (e.shiftKey && pane.lastClickedPath) {
+          const vis = visibleEntriesFor(pane);
+          const a = vis.findIndex((x) => x.path === pane.lastClickedPath);
+          const b = vis.findIndex((x) => x.path === p);
+          if (a >= 0 && b >= 0) {
+            const [lo, hi] = a < b ? [a, b] : [b, a];
+            for (let i = lo; i <= hi; i++) pane.selectedPaths.add(vis[i].path);
+            rerenderViewer();
+            return;
+          }
+        }
+        openPaneItem(tab, slot, item);
       }
     };
 
-    // Wire HTML5 Drag-and-Drop (Local <-> Remote AND Finder -> Remote)
+    // Drag-and-Drop (Multi-select aware, cross-pane transfer, drop onto folder, and OS Finder -> Remote)
     body.ondragstart = (e) => {
-      const row = e.target.closest('.sftp-row[data-sftp-side]');
+      const row = e.target.closest('tr.sftp-row[data-sftp-slot]');
       if (!row) return;
-      const side = row.dataset.sftpSide;
-      const idx = Number(row.dataset.sftpIdx);
-      e.dataTransfer.effectAllowed = 'copy';
-      e.dataTransfer.setData('application/x-sidekick-sftp', JSON.stringify({ side, idx }));
+      const slot = row.dataset.sftpSlot;
+      const pane = s.panes[slot];
+      const p = row.dataset.sftpPath;
+      const paths = pane.selectedPaths.has(p) ? [...pane.selectedPaths] : [p];
+      e.dataTransfer.effectAllowed = 'copyMove';
+      e.dataTransfer.setData('application/x-sidekick-sftp', JSON.stringify({ slot, paths }));
     };
 
     body.querySelectorAll('[data-sftp-drop]').forEach((paneEl) => {
-      const targetSide = paneEl.dataset.sftpDrop;
+      const targetSlot = paneEl.dataset.sftpDrop;
       paneEl.ondragover = (e) => {
         e.preventDefault();
         paneEl.classList.add('drop-active');
+        paneEl.querySelectorAll('.drop-folder-target').forEach((el) => el.classList.remove('drop-folder-target'));
+        const folderRow = e.target.closest('tr.sftp-row[data-is-dir="1"]');
+        if (folderRow) folderRow.classList.add('drop-folder-target');
       };
       paneEl.ondragleave = (e) => {
-        if (!paneEl.contains(e.relatedTarget)) paneEl.classList.remove('drop-active');
+        if (!paneEl.contains(e.relatedTarget)) {
+          paneEl.classList.remove('drop-active');
+          paneEl.querySelectorAll('.drop-folder-target').forEach((el) => el.classList.remove('drop-folder-target'));
+        }
       };
       paneEl.ondrop = async (e) => {
         e.preventDefault();
         paneEl.classList.remove('drop-active');
+        paneEl.querySelectorAll('.drop-folder-target').forEach((el) => el.classList.remove('drop-folder-target'));
+
+        const folderRow = e.target.closest('tr.sftp-row[data-is-dir="1"]');
+        const targetFolderPath = folderRow?.dataset.sftpPath || null;
 
         const internalRaw = e.dataTransfer?.getData('application/x-sidekick-sftp');
         if (internalRaw) {
           try {
-            const { side: fromSide, idx } = JSON.parse(internalRaw);
-            if (fromSide === targetSide) return;
-            const item = (fromSide === 'local' ? s.localEntries : s.remoteEntries)[idx];
-            if (!item) return;
-            const direction = fromSide === 'local' && targetSide === 'remote' ? 'upload' : 'download';
-            await startSftpTransfer(tab, direction, item);
+            const { slot: fromSlot, paths } = JSON.parse(internalRaw);
+            const srcPane = s.panes[fromSlot];
+            const items = (paths || []).map((p) => srcPane.entries.find((x) => x.path === p)).filter(Boolean);
+            if (!items.length) return;
+            // Same-pane drop onto a subfolder moves items into that folder
+            if (fromSlot === targetSlot) {
+              if (!targetFolderPath) return;
+              const targetFolder = s.panes[targetSlot].entries.find((x) => x.path === targetFolderPath);
+              if (!targetFolder) return;
+              for (const it of items) {
+                if (it.path === targetFolderPath) continue;
+                const nextDst =
+                  srcPane.mode === 'local' && (/^[A-Za-z]:/.test(targetFolderPath) || targetFolderPath.includes('\\'))
+                    ? `${targetFolderPath.replace(/\\+$/, '')}\\${it.name}`
+                    : joinPosix(targetFolderPath, it.name);
+                await callTool('sidekick_sftp', {
+                  action: 'rename',
+                  side: srcPane.mode,
+                  connId: srcPane.connId || undefined,
+                  oldPath: it.path,
+                  newPath: nextDst,
+                });
+              }
+              showToast(`Moved ${items.length} item(s) to ${targetFolder.name}`, 'success');
+              await refreshPane(tab, targetSlot, null, { pushHistory: false });
+              return;
+            }
+            await queueTransferBatch(tab, fromSlot, targetSlot, items, {
+              destDirOverride: targetFolderPath || null,
+            });
           } catch {
             // Ignore malformed payload
           }
           return;
         }
 
-        // Finder files dropped directly onto Remote pane
-        if (targetSide === 'remote' && e.dataTransfer?.files?.length) {
-          await uploadFinderFiles(tab, e.dataTransfer.files);
+        // External OS files dropped onto a Remote pane
+        if (s.panes[targetSlot]?.mode === 'remote' && e.dataTransfer?.files?.length) {
+          await uploadFinderFiles(tab, targetSlot, e.dataTransfer.files);
         }
       };
     });

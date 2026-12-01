@@ -18,6 +18,7 @@ export function getPreviewKind(relPath, data = null) {
   if (IMAGE_EXTS.has(ext) || data?.language === 'image' || data?.imageDataUrl) return 'image';
   if (AUDIO_EXTS.has(ext) || data?.language === 'audio') return 'audio';
   if (VIDEO_EXTS.has(ext) || data?.language === 'video') return 'video';
+  if (ext === '.pdf' || data?.language === 'pdf') return 'pdf';
   if (ext === '.svg') return 'svg';
   if (MERMAID_EXTS.has(ext)) return 'mermaid';
   if (CSV_EXTS.has(ext)) return 'csv';
@@ -30,6 +31,7 @@ export function shouldDefaultToPreview(kind) {
     kind === 'image' ||
     kind === 'audio' ||
     kind === 'video' ||
+    kind === 'pdf' ||
     kind === 'svg' ||
     kind === 'mermaid' ||
     kind === 'csv'
@@ -132,8 +134,8 @@ export function svgToImageUrl(svgRaw) {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(clean)}`;
 }
 
-// ---- Offline Mermaid SVG Renderer (flowchart/graph + sequenceDiagram) ----
-// shortcut: renders flowchart/graph and sequenceDiagram natively offline without bundling multi-MB mermaid.js; swap in mermaid if ER/gantt/class diagrams are needed
+// ---- Offline Mermaid SVG Renderer (flowchart/graph, sequenceDiagram, erDiagram) ----
+// shortcut: renders flowchart/graph, sequenceDiagram, and erDiagram natively offline without bundling multi-MB mermaid.js; swap in mermaid if gantt/class/state diagrams are needed
 
 function parseNodeToken(raw) {
   const t = String(raw || '').trim();
@@ -388,6 +390,160 @@ function renderSequenceSvg(lines) {
   </svg>`;
 }
 
+function renderErDiagramSvg(lines) {
+  const entities = new Map();
+  const rels = [];
+  let curEntity = null;
+
+  const ensureEntity = (name) => {
+    const clean = String(name || '').trim().replace(/^["']|["']$/g, '');
+    if (!clean) return null;
+    if (!entities.has(clean)) entities.set(clean, { name: clean, attrs: [] });
+    return entities.get(clean);
+  };
+
+  for (const raw of lines) {
+    const line = raw.replace(/%%.*$/, '').trim();
+    if (!line) continue;
+    if (curEntity) {
+      if (line === '}') {
+        curEntity = null;
+        continue;
+      }
+      const attrMatch = line.match(/^([^\s]+)\s+([^\s]+)(?:\s+(PK|FK|UK)(?:,\s*(?:PK|FK|UK))*)?(?:\s+"([^"]*)")?/i);
+      if (attrMatch) {
+        curEntity.attrs.push({
+          type: attrMatch[1],
+          name: attrMatch[2],
+          key: attrMatch[3] ? attrMatch[3].toUpperCase() : '',
+          comment: attrMatch[4] || '',
+        });
+      }
+      continue;
+    }
+
+    const openMatch = line.match(/^([A-Za-z0-9_.-]+)(?:\s*\["[^"]*"\])?\s*\{$/);
+    if (openMatch) {
+      curEntity = ensureEntity(openMatch[1]);
+      continue;
+    }
+
+    const relMatch = line.match(
+      /^([A-Za-z0-9_.-]+)\s+([|o}{]{1,2})(--|\.\.)([|o}{]{1,2})\s+([A-Za-z0-9_.-]+)\s*:\s*(?:"([^"]*)"|(.*))$/i,
+    );
+    if (relMatch) {
+      ensureEntity(relMatch[1]);
+      ensureEntity(relMatch[5]);
+      rels.push({
+        from: relMatch[1],
+        leftCard: relMatch[2],
+        dashed: relMatch[3] === '..',
+        rightCard: relMatch[4],
+        to: relMatch[5],
+        label: (relMatch[6] ?? relMatch[7] ?? '').trim(),
+      });
+    }
+  }
+
+  if (entities.size === 0) return null;
+
+  const list = [...entities.values()];
+  const cols = Math.max(1, Math.min(3, Math.ceil(Math.sqrt(list.length))));
+  const boxW = 190;
+  const headH = 28;
+  const rowH = 20;
+  const gapX = 64;
+  const gapY = 48;
+  const pad = 24;
+
+  const boxHeight = (ent) => headH + Math.max(1, Math.min(ent.attrs.length, 12)) * rowH + 8;
+  const rowCount = Math.ceil(list.length / cols);
+  const rowHeights = Array.from({ length: rowCount }, (_, r) => {
+    const slice = list.slice(r * cols, (r + 1) * cols);
+    return Math.max(...slice.map(boxHeight), headH + rowH + 8);
+  });
+
+  const rowTops = [];
+  let accY = pad;
+  for (let r = 0; r < rowCount; r++) {
+    rowTops.push(accY);
+    accY += rowHeights[r] + gapY;
+  }
+
+  const pos = new Map();
+  let maxW = 0;
+  let maxH = 0;
+  list.forEach((ent, i) => {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const x = pad + col * (boxW + gapX);
+    const y = rowTops[row];
+    const h = boxHeight(ent);
+    pos.set(ent.name, { x, y, w: boxW, h, cx: x + boxW / 2, cy: y + h / 2 });
+    maxW = Math.max(maxW, x + boxW + pad);
+    maxH = Math.max(maxH, y + h + pad);
+  });
+
+  const edgeSvg = rels
+    .map((r) => {
+      const a = pos.get(r.from);
+      const b = pos.get(r.to);
+      if (!a || !b) return '';
+      if (a === b) {
+        const sx = a.x + a.w;
+        const sy = a.cy - 10;
+        return `<path d="M ${sx} ${sy} h 28 v 24 h -28" fill="none" stroke="var(--sk-text-muted)" stroke-width="1.4"${r.dashed ? ' stroke-dasharray="4 3"' : ''} />${
+          r.label ? `<text x="${sx + 32}" y="${sy + 15}" font-size="10.5" fill="var(--sk-text-muted)">${esc(r.label)}</text>` : ''
+        }`;
+      }
+      const dx = b.cx - a.cx;
+      const dy = b.cy - a.cy;
+      const horiz = Math.abs(dx) >= Math.abs(dy);
+      const x1 = horiz ? (dx >= 0 ? a.x + a.w : a.x) : a.cx;
+      const y1 = horiz ? a.cy : (dy >= 0 ? a.y + a.h : a.y);
+      const x2 = horiz ? (dx >= 0 ? b.x : b.x + b.w) : b.cx;
+      const y2 = horiz ? b.cy : (dy >= 0 ? b.y : b.y + b.h);
+      const midX = (x1 + x2) / 2;
+      const midY = (y1 + y2) / 2;
+      const d = horiz ? `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}` : `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
+      const lbl = r.label
+        ? `<g><rect x="${midX - Math.min(68, r.label.length * 3.6 + 8)}" y="${midY - 9}" width="${Math.min(136, r.label.length * 7.2 + 16)}" height="18" rx="4" fill="var(--sk-sidebar-bg)" stroke="var(--sk-border-strong)" /><text x="${midX}" y="${midY + 3.5}" text-anchor="middle" font-size="10.5" fill="var(--sk-text-muted)">${esc(r.label)}</text></g>`
+        : '';
+      return `<path d="${d}" fill="none" stroke="var(--sk-text-muted)" stroke-width="1.5"${r.dashed ? ' stroke-dasharray="5 3"' : ''} marker-end="url(#sk-er-arrow)" />${lbl}`;
+    })
+    .join('');
+
+  const boxSvg = list
+    .map((ent) => {
+      const p = pos.get(ent.name);
+      const shown = ent.attrs.slice(0, 12);
+      const rows = shown.length
+        ? shown
+            .map((a, idx) => {
+              const ry = p.y + headH + 17 + idx * rowH;
+              const badge = a.key ? `${a.key} ` : '';
+              const label = `${badge}${a.name}`;
+              const trimmed = label.length > 18 ? `${label.slice(0, 17)}…` : label;
+              const typeTrim = a.type.length > 10 ? `${a.type.slice(0, 9)}…` : a.type;
+              return `<text x="${p.x + 10}" y="${ry}" font-size="11" fill="${a.key === 'PK' ? 'var(--sk-focus)' : 'var(--sk-text)'}">${esc(trimmed)}</text><text x="${p.x + p.w - 10}" y="${ry}" text-anchor="end" font-size="10.5" fill="var(--sk-text-muted)">${esc(typeTrim)}</text>`;
+            })
+            .join('')
+        : `<text x="${p.x + 10}" y="${p.y + headH + 17}" font-size="10.5" fill="var(--sk-text-muted)">(no columns)</text>`;
+      return `<g>
+        <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="5" fill="var(--sk-sidebar-bg)" stroke="var(--sk-border-strong)" stroke-width="1.4" />
+        <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${headH}" rx="5" fill="var(--sk-editor-bg)" stroke="var(--sk-border-strong)" stroke-width="1" />
+        <text x="${p.cx}" y="${p.y + 18}" text-anchor="middle" font-size="12" font-weight="600" fill="var(--sk-text-bright)">${esc(ent.name.slice(0, 24))}</text>
+        ${rows}
+      </g>`;
+    })
+    .join('');
+
+  return `<svg class="mmd-svg" viewBox="0 0 ${maxW} ${maxH}" width="${maxW}" height="${maxH}" role="img" aria-label="Mermaid entity relationship diagram">
+    <defs><marker id="sk-er-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sk-text-muted)" /></marker></defs>
+    ${edgeSvg}${boxSvg}
+  </svg>`;
+}
+
 export function renderMermaidSvg(code) {
   const lines = String(code || '')
     .split(/\r?\n/)
@@ -405,10 +561,14 @@ export function renderMermaidSvg(code) {
     const svg = renderSequenceSvg(lines.slice(1));
     if (svg) return { supported: true, html: `<div class="mmd-stage">${svg}</div>` };
   }
+  if (/^erDiagram\b/i.test(head)) {
+    const svg = renderErDiagramSvg(lines.slice(1));
+    if (svg) return { supported: true, html: `<div class="mmd-stage">${svg}</div>` };
+  }
 
   return {
     supported: false,
-    html: `<div class="preview-fallback"><div class="preview-note">Offline Mermaid preview supports <code>flowchart</code> / <code>graph</code> and <code>sequenceDiagram</code>. Showing source:</div><pre class="md-pre"><code>${esc(code)}</code></pre></div>`,
+    html: `<div class="preview-fallback"><div class="preview-note">Offline Mermaid preview supports <code>flowchart</code> / <code>graph</code>, <code>sequenceDiagram</code>, and <code>erDiagram</code>. Showing source:</div><pre class="md-pre"><code>${esc(code)}</code></pre></div>`,
   };
 }
 
@@ -424,9 +584,18 @@ function renderInlineMarkdown(raw) {
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // Safe links [label](https://...)
+  // Safe images ![alt](https://...)
+  text = text.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_, alt, url) => {
+    return `<img class="md-img" src="${url}" alt="${alt}" loading="lazy" />`;
+  });
+
+  // Safe links [label](https://...) and relative file links [label](path)
   text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
     return `<a href="${url}" data-md-link="${url}" rel="noopener noreferrer">${label}</a>`;
+  });
+  text = text.replace(/\[([^\]]+)\]\(([^)\s:#]+(?:#[^)\s]+)?)\)/g, (m, label, rel) => {
+    if (/^(?:javascript|vbscript|data):/i.test(rel)) return m;
+    return `<a href="#" data-md-rel="${rel}">${label}</a>`;
   });
 
   text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
@@ -584,13 +753,40 @@ function formatBytes(bytes) {
   return `${bytes} B`;
 }
 
-export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWithSystemApp } = {}) {
+export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWithSystemApp, openRelativeLink } = {}) {
   const kind = getPreviewKind(activeTab.relPath, activeTab.data);
-  const content = activeTab.editorText ?? activeTab.data?.content ?? '';
+  const content = activeTab.editContent ?? activeTab.editorText ?? activeTab.data?.content ?? '';
   if (!activeTab.previewState) {
     activeTab.previewState = { zoom: 1, bg: 'checker' };
   }
   const ps = activeTab.previewState;
+
+  if (kind === 'pdf') {
+    const mediaUrl = activeTab.data?.mediaUrl || '';
+    const absPath =
+      activeTab.workspace && activeTab.relPath ? `${activeTab.workspace}/${activeTab.relPath}` : '';
+    const sizeText = formatBytes(activeTab.data?.size);
+    body.innerHTML = `
+      <div class="rich-preview-shell">
+        <div class="rich-preview-toolbar">
+          <div class="rich-preview-meta">${esc(activeTab.name)}${sizeText ? ` · ${esc(sizeText)}` : ''} · PDF</div>
+          <div class="rich-preview-controls">
+            ${absPath ? `<button type="button" class="action-chip" id="btnPreviewOpenApp">Open in Default App</button>` : ''}
+          </div>
+        </div>
+        <div class="rich-media-stage bg-dark" style="padding:0">
+          ${
+            mediaUrl
+              ? `<embed id="richPdfFrame" class="rich-pdf-frame" type="application/pdf" src="${esc(mediaUrl)}" />`
+              : `<div class="rich-media-fallback">${activeTab.remote ? 'PDF stream unavailable (download it from the SFTP pane).' : `Inline PDF stream unavailable.${absPath ? ' Use Open in Default App above.' : ''}`}</div>`
+          }
+        </div>
+      </div>
+    `;
+    const openAppBtn = body.querySelector('#btnPreviewOpenApp');
+    if (openAppBtn && absPath) openAppBtn.onclick = () => openWithSystemApp?.(absPath);
+    return;
+  }
 
   if (kind === 'audio' || kind === 'video') {
     const mediaUrl = activeTab.data?.mediaUrl || '';
@@ -612,7 +808,7 @@ export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWi
               ? kind === 'video'
                 ? `<video id="richMediaPlayer" class="rich-video-player" controls preload="metadata" playsinline src="${esc(mediaUrl)}"></video>`
                 : `<audio id="richMediaPlayer" class="rich-audio-player" controls preload="metadata" src="${esc(mediaUrl)}"></audio>`
-              : `<div class="rich-media-fallback">Local media stream unavailable.${absPath ? ' Use Open in Default App above.' : ''}</div>`
+              : `<div class="rich-media-fallback">${activeTab.remote ? 'Media stream unavailable (download it from the SFTP pane).' : `Local media stream unavailable.${absPath ? ' Use Open in Default App above.' : ''}`}</div>`
           }
           <div id="richMediaErr" class="rich-media-fallback" hidden>Codec or sandbox playback unsupported in this WebView. Use Open in Default App above.</div>
         </div>
@@ -677,11 +873,15 @@ export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWi
   }
 
   if (kind === 'image') {
-    if (activeTab.data?.imageTooLarge || !activeTab.data?.imageDataUrl) {
+    const imgSrc = activeTab.data?.imageDataUrl || activeTab.data?.mediaUrl || '';
+    if (activeTab.data?.imageTooLarge || !imgSrc) {
+      const hint = activeTab.remote
+        ? 'Download it from the SFTP pane to view the full image locally.'
+        : 'Use "Open Tab" above to view the full image natively.';
       body.innerHTML = `
         <div class="sidebar-empty">
-          <div>Image preview skipped (${formatBytes(activeTab.data?.size)} exceeds 512 KB IPC preview cap).</div>
-          <div style="margin-top:6px;color:var(--sk-text-muted)">Use "Open Tab" above to view the full image natively.</div>
+          <div>Image preview skipped (${formatBytes(activeTab.data?.size)} exceeds preview cap).</div>
+          <div style="margin-top:6px;color:var(--sk-text-muted)">${hint}</div>
         </div>`;
       return;
     }
@@ -699,15 +899,23 @@ export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWi
           </div>
         </div>
         <div class="rich-media-stage bg-${esc(ps.bg)} scroller">
-          <img id="richPreviewImg" src="${activeTab.data.imageDataUrl}" alt="${esc(activeTab.name)}" style="transform:scale(${ps.zoom});transform-origin:center center" />
+          <img id="richPreviewImg" src="${esc(imgSrc)}" alt="${esc(activeTab.name)}" style="transform:scale(${ps.zoom});transform-origin:center center" />
+          <div id="richImgErr" class="rich-media-fallback" hidden>Unable to load image preview${activeTab.remote ? ' (SFTP connection may have closed).' : '.'}</div>
         </div>
       </div>
     `;
     const img = body.querySelector('#richPreviewImg');
     const meta = body.querySelector('#imgMeta');
+    const errBox = body.querySelector('#richImgErr');
     if (img && meta) {
       img.onload = () => {
         meta.textContent = `${activeTab.name} · ${img.naturalWidth} × ${img.naturalHeight} · ${formatBytes(activeTab.data.size)}`;
+      };
+    }
+    if (img && errBox) {
+      img.onerror = () => {
+        img.hidden = true;
+        errBox.hidden = false;
       };
     }
     bindMediaToolbar(body, activeTab, () => renderRichPreviewBody(activeTab, body, { openExternalUrl }));
@@ -751,6 +959,12 @@ export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWi
       if (link) {
         e.preventDefault();
         openExternalUrl?.(link.dataset.mdLink);
+        return;
+      }
+      const rel = e.target.closest('a[data-md-rel]');
+      if (rel) {
+        e.preventDefault();
+        openRelativeLink?.(rel.dataset.mdRel);
       }
     };
   }

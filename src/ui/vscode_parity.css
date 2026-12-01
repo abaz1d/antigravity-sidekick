@@ -225,7 +225,7 @@ textarea:focus-visible,
   color: var(--sk-text);
 }
 
-.section-header > span:not(.tree-chevron):not(.section-count):not(.row-actions) {
+.section-header > span:not(.tree-chevron):not(.section-count):not(.row-actions):not(.pane-actions):not(.pane-badge) {
   font-weight: 600;
 }
 
@@ -705,6 +705,33 @@ select {
   background: var(--sk-menu-sel-bg);
   color: var(--sk-menu-sel-fg);
   outline: none;
+}
+
+.sk-menu-item {
+  position: relative;
+}
+
+/* checked item: the check sits in the left gutter like VS Code menus */
+.sk-menu-check {
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 14px;
+  line-height: 1;
+}
+
+/* muted fixed-width column before a label (terminal split connectors) */
+.sk-menu-prefix {
+  display: inline-block;
+  width: 1.3em;
+  margin-right: 4px;
+  opacity: 0.55;
+  text-align: center;
+}
+
+.sk-menu-item:has(.sk-menu-hint) .sk-menu-hint {
+  margin-left: 16px;
 }
 
 .sk-menu-item.danger {

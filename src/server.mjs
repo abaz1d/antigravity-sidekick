@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -130,16 +130,21 @@ import {
   stopMenuBarHelperSync,
 } from './vpn.mjs';
 import {
+  ApiHistoryStore,
   WsClientManager,
   deleteRequestFromWorkspace,
+  deleteWorkspaceEnvironment,
   executeApiRequest,
+  getWorkspaceEnvironment,
   importIntoWorkspace,
   listWorkspaceCollections,
   parseCurl,
   saveRequestToWorkspace,
+  saveWorkspaceEnvironment,
   toCurl,
 } from './api_client.mjs';
 import {
+  IMAGE_MIME_BY_EXT,
   MEDIA_MIME_BY_EXT,
   createWorkspaceEntry,
   deleteWorkspaceEntry,
@@ -154,6 +159,7 @@ import {
   dockerContainerAction,
   getDockerLogs,
   killPortProcess,
+  listComposeFiles,
   listDockerContainers,
   listListeningPorts,
   listWorkspaceTasks,
@@ -165,6 +171,7 @@ import {
   rebuildPluginUi,
   refreshMcpServer,
 } from './plugin_reload.mjs';
+import { canReloadInProcess, loadFreshServerModule } from './reload_runtime.mjs';
 import { DEFAULT_DATA_DIR, checkPlatformDependencies, friendlyCliError, realPath as realpathSync } from './shared.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -743,7 +750,74 @@ export class WorkspaceWatchPool {
   }
 }
 
-export function createSidekickServer(dataDir, { terminalManager: extTermManager = null } = {}) {
+function serveStreamWithRanges(req, res, { size, mime, createStream }) {
+  const baseHeaders = {
+    'Content-Type': mime,
+    'Accept-Ranges': 'bytes',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store',
+  };
+  const pipeStream = (opts) => {
+    const rs = createStream(opts);
+    const cleanup = () => {
+      try {
+        rs.destroy?.();
+      } catch {
+        // already destroyed
+      }
+    };
+    res.on('close', cleanup);
+    rs.on('error', () => {
+      res.off('close', cleanup);
+      if (!res.headersSent) res.writeHead(404);
+      res.destroy();
+    });
+    rs.pipe(res);
+  };
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && size > 0) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+    if (!m) {
+      res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${size}` });
+      res.end();
+      return;
+    }
+    let start = m[1] ? Number.parseInt(m[1], 10) : 0;
+    let end = m[2] ? Number.parseInt(m[2], 10) : size - 1;
+    if (!m[1] && m[2]) {
+      start = Math.max(0, size - Number.parseInt(m[2], 10));
+      end = size - 1;
+    }
+    if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= size || end < start) {
+      res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${size}` });
+      res.end();
+      return;
+    }
+    end = Math.min(end, size - 1);
+    res.writeHead(206, {
+      ...baseHeaders,
+      'Content-Range': `bytes ${start}-${end}/${size}`,
+      'Content-Length': end - start + 1,
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    pipeStream({ start, end });
+    return;
+  }
+  res.writeHead(200, { ...baseHeaders, 'Content-Length': size });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  pipeStream();
+}
+
+export function createSidekickServer(
+  dataDir,
+  { terminalManager: extTermManager = null, sftpManager: extSftpManager = null, onReloadBackend = null } = {},
+) {
   const stateStore = new WorkspaceStateStore(dataDir);
   const searchJobs = new SearchJobs();
   const replaceUndo = new ReplaceUndoStore();
@@ -755,10 +829,11 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
   const snippetStore = new SnippetStore(dataDir);
   const tunnelStore = new TunnelStore(dataDir);
   const dbStore = new DbConnectionStore(dataDir);
-  const dbManager = new DbManager(dbStore);
+  const dbManager = new DbManager(dbStore, { hostStore });
   const dbHistory = new DbHistoryStore(dataDir);
   const termManager = extTermManager || new TerminalManager();
   const wsApiManager = new WsClientManager();
+  const apiHistory = new ApiHistoryStore(dataDir);
   termManager.registerUpgradeHandler('/ws-api', (url, wss, req, socket, head) => {
     const sessionId = url.searchParams.get('sessionId') || '';
     const since = Number(url.searchParams.get('since') || 0);
@@ -832,66 +907,65 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         res.end();
         return;
       }
-      const baseHeaders = {
-        'Content-Type': mediaInfo.mime,
-        'Accept-Ranges': 'bytes',
-        'Access-Control-Allow-Origin': '*',
-        'Cache-Control': 'no-store',
-      };
-      const rangeHeader = req.headers.range;
-      if (rangeHeader && st.size > 0) {
-        const m = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
-        if (!m) {
-          res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${st.size}` });
-          res.end();
-          return;
-        }
-        let start = m[1] ? Number.parseInt(m[1], 10) : 0;
-        let end = m[2] ? Number.parseInt(m[2], 10) : st.size - 1;
-        if (!m[1] && m[2]) {
-          start = Math.max(0, st.size - Number.parseInt(m[2], 10));
-          end = st.size - 1;
-        }
-        if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= st.size || end < start) {
-          res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${st.size}` });
-          res.end();
-          return;
-        }
-        end = Math.min(end, st.size - 1);
-        res.writeHead(206, {
-          ...baseHeaders,
-          'Content-Range': `bytes ${start}-${end}/${st.size}`,
-          'Content-Length': end - start + 1,
-        });
-        if (req.method === 'HEAD') {
-          res.end();
-          return;
-        }
-        const rsRange = createReadStream(target, { start, end });
-        rsRange.on('error', () => {
-          if (!res.headersSent) res.writeHead(404);
-          res.destroy();
-        });
-        rsRange.pipe(res);
-        return;
-      }
-      res.writeHead(200, { ...baseHeaders, 'Content-Length': st.size });
-      if (req.method === 'HEAD') {
-        res.end();
-        return;
-      }
-      const rs = createReadStream(target);
-      rs.on('error', () => {
-        if (!res.headersSent) res.writeHead(404);
-        res.destroy();
+      serveStreamWithRanges(req, res, {
+        size: st.size,
+        mime: mediaInfo.mime,
+        createStream: (opts) => createReadStream(target, opts),
       });
-      rs.pipe(res);
     } catch {
       if (!res.headersSent) res.writeHead(404);
       res.end();
     }
   });
-  const sftpManager = new SftpManager();
+  const sftpManager = extSftpManager || new SftpManager();
+  const MAX_SFTP_IMAGE_STREAM_BYTES = 25 * 1024 * 1024;
+  termManager.registerHttpHandler('/sftp-media', async (url, req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+    try {
+      const connId = url.searchParams.get('connId') || '';
+      const remotePath = url.searchParams.get('remotePath') || '';
+      const clean = posix.normalize(remotePath);
+      if (!connId || !remotePath) {
+        res.writeHead(400);
+        res.end();
+        return;
+      }
+      const extMatch = posix.extname(clean).toLowerCase();
+      const imageMime = IMAGE_MIME_BY_EXT[extMatch] || null;
+      const mediaInfo = MEDIA_MIME_BY_EXT[extMatch] || null;
+      const mime = imageMime || mediaInfo?.mime;
+      if (!mime) {
+        res.writeHead(415);
+        res.end();
+        return;
+      }
+      const { client } = sftpManager._getConn(connId);
+      const st = await client.stat(clean);
+      if (!st.isFile) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const size = Number(st.size) || 0;
+      if (imageMime && size > MAX_SFTP_IMAGE_STREAM_BYTES) {
+        res.writeHead(413);
+        res.end();
+        return;
+      }
+      serveStreamWithRanges(req, res, {
+        size,
+        mime,
+        createStream: (opts) => client.createReadStream(clean, opts),
+      });
+    } catch {
+      if (!res.headersSent) res.writeHead(404);
+      res.end();
+    }
+  });
   const portForwards = new PortForwardManager();
   termManager.sessionLogDir = join(dataDir, 'session-logs');
   const watchPool = new WorkspaceWatchPool();
@@ -1096,7 +1170,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
       try {
         const root = resolveWorkspaceRoot(workspace);
         const data = readWorkspaceFile(root, relPath);
-        if (data.language === 'audio' || data.language === 'video') {
+        if (data.language === 'audio' || data.language === 'video' || data.language === 'pdf') {
           try {
             const srv = await termManager.ensureWsServer();
             if (srv?.origin) {
@@ -2167,6 +2241,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
     uiSession,
     rebuild = true,
     restartServer = false,
+    preferProcessRestart = false,
   } = {}, extra) {
     if (uiSession && currentWorkspace) {
       stateStore.saveUiSession(currentWorkspace, uiSession);
@@ -2175,10 +2250,31 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
     const buildRes = rebuild
       ? await rebuildPluginUi(pluginRoot)
       : { rebuilt: false, reason: 'Rebuild skipped' };
-    const restartSupported = canRefreshMcpServer();
-    const restartScheduled = Boolean(restartServer && restartSupported);
-    // When the process is about to be replaced, skip the (slow) snapshot: the UI reloads
-    // itself from the new server anyway. Answer first, restart a moment later.
+    const processRestartSupported = canRefreshMcpServer();
+    const inProcessSupported = Boolean(onReloadBackend?.canReload);
+    const useProcessRestart = Boolean(
+      restartServer && preferProcessRestart && processRestartSupported,
+    );
+    const useInProcessReload = Boolean(
+      restartServer && !useProcessRestart && inProcessSupported,
+    );
+    const restartSupported = inProcessSupported || processRestartSupported;
+    const restartScheduled = Boolean(
+      restartServer && (useInProcessReload || processRestartSupported),
+    );
+    const restartMode = useInProcessReload
+      ? 'in-process'
+      : restartScheduled
+        ? 'process'
+        : null;
+
+    let preparedReload = null;
+    if (useInProcessReload) {
+      preparedReload = await onReloadBackend.prepare();
+    }
+
+    // When the server is about to reload, skip the (slow) snapshot: the UI reloads
+    // itself from the new server anyway. Answer first, swap/restart a moment later.
     let snapshot = null;
     if (!restartScheduled) {
       const explicit = currentWorkspaces?.length ? currentWorkspaces : currentWorkspace;
@@ -2195,9 +2291,18 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         terminalDefaultCwd,
       });
     }
-    if (restartScheduled) {
+    if (useInProcessReload && preparedReload) {
       const timer = setTimeout(() => {
-        refreshMcpServer({ serverName: 'sidekick_sidekick' }).catch(() => {});
+        preparedReload.commit().catch((err) => {
+          console.error('[sidekick] In-process reload failed:', err?.message || err);
+        });
+      }, 30);
+      timer.unref?.();
+    } else if (restartScheduled) {
+      const timer = setTimeout(() => {
+        refreshMcpServer({ serverName: 'sidekick_sidekick' }).catch((err) => {
+          console.error('[sidekick] RefreshMcpServers failed:', err?.message || err);
+        });
       }, 400);
       timer.unref?.();
     }
@@ -2205,6 +2310,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
       ...buildRes,
       restartSupported,
       restartScheduled,
+      restartMode,
       instanceId: SERVER_INSTANCE_ID,
       snapshot,
     };
@@ -2285,6 +2391,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
             uiSession,
             rebuild: true,
             restartServer: true,
+            preferProcessRestart: Boolean(updateRes.depsInstalled),
           },
           extra,
         );
@@ -2743,6 +2850,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         title: z.string().optional(),
         shell: z.string().max(200).optional(),
         shellIntegration: z.boolean().optional(),
+        slotKey: z.string().max(160).optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -2761,6 +2869,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
       title,
       shell,
       shellIntegration = true,
+      slotKey,
     }) => {
       try {
         let resolvedHost = host || null;
@@ -2785,6 +2894,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           title,
           shell,
           shellIntegration,
+          slotKey,
         });
         if (resolvedHost && resolvedHost.id) hostStore.markUsed(resolvedHost.id);
         return okResult(`Opened terminal ${data.title}`, data);
@@ -2814,7 +2924,11 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
       try {
         if (action === 'list') {
           const sessions = termManager.listSessions();
-          return okResult(`Active terminals: ${sessions.length}`, { sessions });
+          return okResult(`Active terminals: ${sessions.length}`, {
+            sessions,
+            closedSessionIds: termManager.recentlyClosed?.() || [],
+            maxSessions: termManager.maxSessions ?? 12,
+          });
         }
         if (!sessionId) throw new Error('sessionId is required.');
         if (action === 'poll') {
@@ -2903,21 +3017,32 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           'disconnect',
           'list_local',
           'list_remote',
+          'check_conflicts',
           'transfer',
           'upload_chunk',
           'mkdir',
           'rename',
+          'copy',
           'delete',
           'progress',
+          'pause',
+          'resume',
+          'retry',
           'cancel',
+          'clear_transfers',
           'chmod',
+          'compress',
+          'extract',
           'read_file',
           'write_file',
         ]),
         connId: z.string().optional(),
+        srcConnId: z.string().optional(),
+        dstConnId: z.string().optional(),
         hostId: z.string().optional(),
         host: sshHostInputSchema.optional(),
         mode: z.string().optional(),
+        recursive: z.boolean().optional(),
         content: z.string().optional(),
         expectedMtime: z.number().optional(),
         force: z.boolean().optional(),
@@ -2925,11 +3050,17 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         passphrase: z.string().optional(),
         path: z.string().optional(),
         side: z.enum(['local', 'remote']).optional(),
-        direction: z.enum(['upload', 'download']).optional(),
+        direction: z.enum(['upload', 'download', 'remote_to_remote', 'local_copy']).optional(),
+        conflictPolicy: z.enum(['overwrite', 'skip', 'rename']).optional(),
         localPath: z.string().optional(),
         remotePath: z.string().optional(),
+        srcPath: z.string().optional(),
+        dstPath: z.string().optional(),
         oldPath: z.string().optional(),
         newPath: z.string().optional(),
+        names: z.array(z.string()).optional(),
+        archiveName: z.string().optional(),
+        destDir: z.string().optional(),
         isDir: z.boolean().optional(),
         transferId: z.string().optional(),
         base64: z.string().optional(),
@@ -2971,13 +3102,27 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           const res = await sftpManager.listRemote(args.connId || '', args.path || '/');
           return okResult(`Listed remote ${res.path}`, res);
         }
+        if (args.action === 'check_conflicts') {
+          const res = await sftpManager.checkConflicts({
+            side: args.side || 'remote',
+            connId: args.connId || '',
+            dirPath: args.path || '/',
+            names: args.names || [],
+          });
+          return okResult('Conflict check complete', res);
+        }
         if (args.action === 'transfer') {
           const res = sftpManager.startTransfer({
             connId: args.connId || '',
+            srcConnId: args.srcConnId || '',
+            dstConnId: args.dstConnId || '',
             direction: args.direction,
             localPath: args.localPath || '',
             remotePath: args.remotePath || '',
+            srcPath: args.srcPath || '',
+            dstPath: args.dstPath || '',
             isDir: Boolean(args.isDir),
+            conflictPolicy: args.conflictPolicy || 'overwrite',
           });
           return okResult(`Started ${res.direction} for ${res.name}`, res);
         }
@@ -2985,9 +3130,25 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           const res = sftpManager.getTransferProgress(args.transferId);
           return okResult('Transfer status', res);
         }
+        if (args.action === 'pause') {
+          const res = sftpManager.pauseTransfer(args.transferId || '');
+          return okResult('Transfer paused', res);
+        }
+        if (args.action === 'resume') {
+          const res = sftpManager.resumeTransfer(args.transferId || '');
+          return okResult('Transfer resumed', res);
+        }
+        if (args.action === 'retry') {
+          const res = sftpManager.retryTransfer(args.transferId || '');
+          return okResult('Transfer retried', res);
+        }
         if (args.action === 'cancel') {
           const res = sftpManager.cancelTransfer(args.transferId || '');
           return okResult('Transfer cancelled', res);
+        }
+        if (args.action === 'clear_transfers') {
+          const res = sftpManager.clearTransfers();
+          return okResult('Cleared finished transfers', res);
         }
         if (args.action === 'chmod') {
           const res = await sftpManager.chmod({
@@ -2995,21 +3156,71 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
             connId: args.connId || '',
             targetPath: args.path || '',
             mode: args.mode,
+            recursive: Boolean(args.recursive),
           });
           return okResult(`Changed permissions of ${res.path}`, res);
         }
+        if (args.action === 'copy') {
+          const res = await sftpManager.copy({
+            side: args.side || 'remote',
+            connId: args.connId || '',
+            srcPath: args.srcPath || args.oldPath || '',
+            dstPath: args.dstPath || args.newPath || '',
+          });
+          return okResult(`Copied to ${res.path}`, res);
+        }
+        if (args.action === 'compress') {
+          const res = await sftpManager.compress({
+            side: args.side || 'remote',
+            connId: args.connId || '',
+            cwd: args.path || '/',
+            names: args.names || [],
+            archiveName: args.archiveName || '',
+          });
+          return okResult(`Created archive ${res.path}`, res);
+        }
+        if (args.action === 'extract') {
+          const res = await sftpManager.extract({
+            side: args.side || 'remote',
+            connId: args.connId || '',
+            archivePath: args.path || '',
+            destDir: args.destDir || '',
+          });
+          return okResult(`Extracted to ${res.path}`, res);
+        }
         if (args.action === 'read_file') {
-          const res = await sftpManager.readRemoteFile({ connId: args.connId || '', remotePath: args.remotePath || args.path });
+          const connId = args.connId || '';
+          const res = await sftpManager.readRemoteFile({ connId, remotePath: args.remotePath || args.path });
           const name = basename(res.path);
+          let mediaUrl = null;
+          let imageTooLarge = Boolean(res.imageTooLarge);
+          if (
+            res.language === 'audio' ||
+            res.language === 'video' ||
+            res.language === 'pdf' ||
+            (res.language === 'image' && !res.imageDataUrl && res.size <= MAX_SFTP_IMAGE_STREAM_BYTES)
+          ) {
+            try {
+              const srv = await termManager.ensureWsServer();
+              if (srv?.origin) {
+                const httpOrigin = srv.origin.replace(/^ws:/, 'http:');
+                mediaUrl = `${httpOrigin}/sftp-media?token=${encodeURIComponent(srv.token)}&connId=${encodeURIComponent(connId)}&remotePath=${encodeURIComponent(res.path)}`;
+                if (res.language === 'image') imageTooLarge = false;
+              }
+            } catch {
+              // Leave mediaUrl unset if local server cannot bind
+            }
+          }
           return okResult(`Opened ${res.path}`, {
             ...res,
             name,
             mtimeMs: res.mtime,
-            binary: false,
             truncated: false,
-            readOnly: false,
-            lineCount: res.content.split(/\r?\n/).length,
-            language: detectLanguage(name),
+            readOnly: Boolean(res.binary),
+            lineCount: res.binary ? 0 : res.content.split(/\r?\n/).length,
+            language: res.binary ? res.language : detectLanguage(name),
+            ...(mediaUrl ? { mediaUrl } : {}),
+            imageTooLarge,
           });
         }
         if (args.action === 'write_file') {
@@ -3225,6 +3436,12 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
     value: z.string(),
     enabled: z.boolean().optional(),
   });
+  const formPairSchema = kvPairSchema.extend({
+    type: z.enum(['text', 'file']).optional(),
+    fileName: z.string().optional(),
+    mimeType: z.string().optional(),
+    fileBase64: z.string().optional(),
+  });
   const apiRequestSchema = z.object({
     name: z.string().optional(),
     method: z.string().optional(),
@@ -3233,17 +3450,20 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
     headers: z.array(kvPairSchema).optional(),
     auth: z
       .object({
-        type: z.enum(['none', 'bearer', 'basic']).optional(),
+        type: z.enum(['none', 'bearer', 'basic', 'apikey']).optional(),
         token: z.string().optional(),
         username: z.string().optional(),
         password: z.string().optional(),
+        key: z.string().optional(),
+        value: z.string().optional(),
+        in: z.enum(['header', 'query']).optional(),
       })
       .optional(),
     body: z
       .object({
-        mode: z.enum(['none', 'json', 'form', 'text']).optional(),
+        mode: z.enum(['none', 'json', 'form', 'multipart', 'text']).optional(),
         raw: z.string().optional(),
-        form: z.array(kvPairSchema).optional(),
+        form: z.array(formPairSchema).optional(),
       })
       .optional(),
     relPath: z.string().nullable().optional(),
@@ -3254,7 +3474,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
     'sidekick_api',
     {
       title: 'API Client (Postman UI + Bruno .bru Storage)',
-      description: 'List/save/delete project .bru API requests, import Postman v2.1 / Bruno / cURL, parse/export cURL, and execute HTTP requests via Node fetch (UI internal helper).',
+      description: 'List/save/delete project .bru API requests, manage .bru environments, persist request history, import Postman v2.1 / Bruno / cURL, parse/export cURL, and execute HTTP requests via Node fetch (UI internal helper).',
       inputSchema: {
         action: z.enum([
           'list',
@@ -3268,9 +3488,20 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           'ws_send',
           'ws_disconnect',
           'ws_poll',
+          'env_get',
+          'env_save',
+          'env_delete',
+          'history_list',
+          'history_add',
+          'history_clear',
         ]),
         workspace: z.string().optional(),
         envId: z.string().optional(),
+        envName: z.string().optional(),
+        vars: z.record(z.string(), z.string()).optional(),
+        secretKeys: z.array(z.string()).optional(),
+        status: z.union([z.number().int(), z.string()]).optional(),
+        durationMs: z.number().optional(),
         request: apiRequestSchema.optional(),
         folder: z.string().optional(),
         targetRelPath: z.string().optional(),
@@ -3291,7 +3522,8 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         if (args.action === 'list') {
           if (!args.workspace) throw new Error('Workspace path is required.');
           const data = listWorkspaceCollections(args.workspace);
-          return okResult(`Loaded ${data.requests.length} API request(s)`, data);
+          const { history } = apiHistory.list(args.workspace);
+          return okResult(`Loaded ${data.requests.length} API request(s)`, { ...data, history });
         }
         if (args.action === 'save') {
           if (!args.workspace) throw new Error('Workspace path is required.');
@@ -3366,6 +3598,44 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           const res = wsApiManager.poll(args.sessionId, args.since || 0);
           return okResult(`Polled ${res.events.length} event(s)`, res);
         }
+        if (args.action === 'env_get') {
+          if (!args.workspace || !args.envId) throw new Error('workspace and envId are required.');
+          const env = getWorkspaceEnvironment(args.workspace, args.envId);
+          return okResult(`Loaded environment ${env.name}`, env);
+        }
+        if (args.action === 'env_save') {
+          if (!args.workspace) throw new Error('workspace is required.');
+          const saved = saveWorkspaceEnvironment(args.workspace, {
+            id: args.envId || '',
+            name: args.envName || '',
+            vars: args.vars || {},
+            secretKeys: args.secretKeys || [],
+          });
+          const col = listWorkspaceCollections(args.workspace);
+          return okResult(`Saved environment ${saved.name}`, { saved, ...col });
+        }
+        if (args.action === 'env_delete') {
+          if (!args.workspace || !args.envId) throw new Error('workspace and envId are required.');
+          const res = deleteWorkspaceEnvironment(args.workspace, args.envId);
+          const col = listWorkspaceCollections(args.workspace);
+          return okResult(`Deleted environment ${args.envId}`, { ...res, ...col });
+        }
+        if (args.action === 'history_list') {
+          return okResult('Loaded API history', apiHistory.list(args.workspace || ''));
+        }
+        if (args.action === 'history_add') {
+          return okResult(
+            'Recorded API history',
+            apiHistory.add(args.workspace || '', {
+              request: args.request || {},
+              status: args.status,
+              durationMs: args.durationMs,
+            }),
+          );
+        }
+        if (args.action === 'history_clear') {
+          return okResult('Cleared API history', apiHistory.clear(args.workspace || ''));
+        }
         throw new Error(`Unsupported API client action: ${args.action}`);
       } catch (err) {
         return errorResult(err);
@@ -3410,6 +3680,8 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           'history_clear',
           'saved_query_save',
           'saved_query_delete',
+          'import_rows',
+          'schema_diagram',
           'disconnect',
         ]),
         workspaces: z.array(z.string()).optional(),
@@ -3421,6 +3693,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         options: z.union([z.string(), z.record(z.string(), z.any())]).optional(),
         readOnly: z.boolean().optional(),
         envTag: z.enum(['', 'local', 'dev', 'staging', 'production']).optional(),
+        sshHostId: z.string().optional(),
         name: z.string().optional(),
         kind: z.string().optional(),
         cascade: z.boolean().optional(),
@@ -3451,7 +3724,7 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
         ssl: z.boolean().optional(),
         sslRejectUnauthorized: z.boolean().optional(),
         filePath: z.string().optional(),
-        format: z.enum(['uri', 'pgadmin', 'dbeaver', 'json', 'ndjson', 'canonical']).optional(),
+        format: z.enum(['uri', 'pgadmin', 'dbeaver', 'json', 'ndjson', 'canonical', 'csv']).optional(),
         rawText: z.string().optional(),
         schema: z.string().optional(),
         table: z.string().optional(),
@@ -3734,6 +4007,19 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
           const res = dbManager.stopRedisMonitor(args.sessionId || '');
           return okResult('Stopped Redis MONITOR', res);
         }
+        if (args.action === 'import_rows') {
+          const fmt = args.format === 'json' ? 'json' : 'csv';
+          const res = await dbManager.importTableRows(
+            args.connId || '',
+            { schema: args.schema || 'public', table: args.table || '', format: fmt, rawText: args.rawText || '' },
+            ws,
+          );
+          return okResult(`Imported ${res.inserted} row(s) into ${res.table}`, res);
+        }
+        if (args.action === 'schema_diagram') {
+          const res = await dbManager.getSchemaDiagram(args.connId || '', { schema: args.schema || '' }, ws);
+          return okResult(`Generated ER diagram (${res.tableCount} tables)`, res);
+        }
         if (args.action === 'disconnect') {
           const res = await dbManager.disconnect(args.connId || '');
           return okResult('Disconnected database', res);
@@ -3772,10 +4058,11 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
       try {
         if (args.action === 'snapshot') {
           const tasks = listWorkspaceTasks(args.workspaces || []);
+          const compose = listComposeFiles(args.workspaces || []);
           const [ports, docker] = await Promise.all([listListeningPorts(), listDockerContainers()]);
           return okResult(
             `Tasks: ${tasks.groups.reduce((s, g) => s + g.tasks.length, 0)}, Ports: ${ports.ports.length}, Docker: ${docker.containers.length}`,
-            { tasks, ports, docker },
+            { tasks, ports, docker, compose },
           );
         }
         if (args.action === 'kill_port') {
@@ -3858,12 +4145,13 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
     {
       title: 'Inspect Databases (Read-Only)',
       description:
-        'Read-only inspection of PostgreSQL, MySQL/MariaDB, MongoDB, Redis, and SQLite databases auto-detected from workspace .env/files or saved in Sidekick. Supports listing connections (without secrets), listing tables/collections/keys, reading schemas (MongoDB: sampled fields + indexes), previewing rows/documents, and running read-only SQL, mongosh (find/aggregate/count/distinct) or Redis queries.',
+        'Read-only inspection of PostgreSQL, MySQL/MariaDB, MongoDB, Redis, and SQLite databases auto-detected from workspace .env/files or saved in Sidekick. Supports listing connections (without secrets), listing tables/collections/keys, reading schemas & table structure (columns, indexes, foreign keys, referenced-by, DDL; MongoDB: sampled fields + indexes), previewing rows/documents, and running read-only SQL, mongosh (find/aggregate/count/distinct) or Redis queries.',
       inputSchema: {
         action: z.enum([
           'list_connections',
           'list_tables',
           'table_schema',
+          'table_structure',
           'preview_table',
           'run_query',
         ]),
@@ -3902,6 +4190,14 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
             ws,
           );
           return modelResult(`Schema for ${res.table} (${res.columns.length} columns)`, res);
+        }
+        if (args.action === 'table_structure') {
+          const res = await dbManager.getTableStructure(
+            args.connId || '',
+            { schema: args.schema || 'public', table: args.table || '' },
+            ws,
+          );
+          return modelResult(`Structure for ${res.table}`, res);
         }
         if (args.action === 'preview_table') {
           const res = await dbManager.previewTable(
@@ -4078,11 +4374,72 @@ export function createSidekickServer(dataDir, { terminalManager: extTermManager 
     },
   );
 
-  server.disposeSidekick = () => {
+  server.registerTool(
+    'sidekick_services_inspect',
+    {
+      title: 'Inspect Services, Ports, Docker & Tasks (Read-Only)',
+      description:
+        'Read-only inspection of workspace tasks/scripts (package.json, Makefile, mise.toml), listening TCP ports, Docker containers, and container logs. Never kills processes or mutates containers.',
+      inputSchema: {
+        action: z
+          .enum(['snapshot', 'list_tasks', 'list_ports', 'list_docker', 'docker_logs'])
+          .optional()
+          .describe('Inspection action (defaults to snapshot).'),
+        workspace_path: z.string().optional().describe('Active workspace absolute path for tasks discovery.'),
+        workspaces: z.array(z.string()).optional().describe('Optional list of workspace paths.'),
+        containerId: z.string().optional().describe('Docker container ID or name (for docker_logs).'),
+        tail: z.number().int().optional().describe('Number of log lines to fetch (10-500, default 100).'),
+      },
+    },
+    async (args) => {
+      try {
+        const action = args.action || 'snapshot';
+        const ws = args.workspaces?.length
+          ? args.workspaces
+          : args.workspace_path
+            ? [args.workspace_path]
+            : [];
+        if (action === 'snapshot') {
+          const tasks = listWorkspaceTasks(ws);
+          const compose = listComposeFiles(ws);
+          const [ports, docker] = await Promise.all([listListeningPorts(), listDockerContainers()]);
+          const taskCount = tasks.groups.reduce((s, g) => s + g.tasks.length, 0);
+          return modelResult(
+            `Tasks: ${taskCount}, Ports: ${ports.ports.length}, Docker: ${docker.containers.length}`,
+            { tasks, ports, docker, compose },
+          );
+        }
+        if (action === 'list_tasks') {
+          const tasks = listWorkspaceTasks(ws);
+          const taskCount = tasks.groups.reduce((s, g) => s + g.tasks.length, 0);
+          return modelResult(`Found ${taskCount} workspace task(s)`, tasks);
+        }
+        if (action === 'list_ports') {
+          const ports = await listListeningPorts();
+          return modelResult(`Found ${ports.ports.length} listening TCP port(s)`, ports);
+        }
+        if (action === 'list_docker') {
+          const docker = await listDockerContainers();
+          return modelResult(`Found ${docker.containers.length} Docker container(s)`, docker);
+        }
+        if (action === 'docker_logs') {
+          const res = await getDockerLogs(args.containerId || '', args.tail);
+          return modelResult(`Loaded logs for ${res.id}`, res);
+        }
+        throw new Error(`Unsupported services inspect action: ${action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.disposeSidekick = ({ keepTerminalManager = false } = {}) => {
     watchPool.dispose();
-    stopMenuBarHelperSync(dataDir);
+    if (!keepTerminalManager) {
+      stopMenuBarHelperSync(dataDir);
+      termManager.disposeAll();
+    }
     wsApiManager.disposeAll();
-    termManager.disposeAll();
     portForwards.disposeAll();
     sftpManager.disposeAll().catch(() => {});
     dbManager.closeAll().catch(() => {});
@@ -4111,8 +4468,72 @@ export async function startSidekickServer(argv = process.argv.slice(2)) {
   } catch {
     // Non-fatal; fallback polling still works
   }
-  const server = createSidekickServer(dataDir, { terminalManager });
-  const cleanup = () => server.disposeSidekick?.();
+
+  const stdioTransport = new StdioServerTransport();
+  let stdioStarted = false;
+  let activeTransport = null;
+  let currentServer = null;
+  let reloadQueue = Promise.resolve();
+
+  const createSessionTransport = () => ({
+    start: async () => {
+      if (!stdioStarted) {
+        stdioStarted = true;
+        await stdioTransport.start();
+      }
+    },
+    send: (message, options) => stdioTransport.send(message, options),
+    close: async () => {},
+  });
+
+  stdioTransport.onmessage = (message, extra) => {
+    activeTransport?.onmessage?.(message, extra);
+  };
+  stdioTransport.onerror = (err) => {
+    activeTransport?.onerror?.(err);
+  };
+  stdioTransport.onclose = () => {
+    activeTransport?.onclose?.();
+  };
+
+  const onReloadBackend = {
+    canReload: canReloadInProcess(),
+    async prepare() {
+      const { mod } = await loadFreshServerModule();
+      return {
+        commit: () => {
+          const run = async () => {
+            const oldServer = currentServer;
+            const clientCaps = oldServer?.server?.getClientCapabilities?.();
+            const clientVer = oldServer?.server?.getClientVersion?.();
+            const nextServer = mod.createSidekickServer(dataDir, {
+              terminalManager,
+              onReloadBackend,
+            });
+            if (clientCaps) nextServer.server._clientCapabilities = clientCaps;
+            if (clientVer) nextServer.server._clientVersion = clientVer;
+            const nextTransport = createSessionTransport();
+            activeTransport = nextTransport;
+            await nextServer.connect(nextTransport);
+            currentServer = nextServer;
+            oldServer?.disposeSidekick?.({ keepTerminalManager: true });
+            await oldServer?.close?.().catch(() => {});
+            try {
+              nextServer.sendToolListChanged?.();
+              nextServer.sendResourceListChanged?.();
+            } catch {
+              // Client may not subscribe to listChanged notifications
+            }
+          };
+          reloadQueue = reloadQueue.then(run, run);
+          return reloadQueue;
+        },
+      };
+    },
+  };
+
+  currentServer = createSidekickServer(dataDir, { terminalManager, onReloadBackend });
+  const cleanup = () => currentServer?.disposeSidekick?.();
   process.on('exit', cleanup);
   process.on('SIGINT', () => {
     cleanup();
@@ -4123,12 +4544,15 @@ export async function startSidekickServer(argv = process.argv.slice(2)) {
     process.exit(0);
   });
   process.stdin.on('close', cleanup);
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  return server;
+  const initialTransport = createSessionTransport();
+  activeTransport = initialTransport;
+  await currentServer.connect(initialTransport);
+  return currentServer;
 }
 
+const isReloadedModule = new URL(import.meta.url).searchParams.has('skgen');
 const isMain =
+  !isReloadedModule &&
   Boolean(process.argv[1]) &&
   realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
 if (isMain) {

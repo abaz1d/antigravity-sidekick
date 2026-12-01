@@ -8,14 +8,20 @@ import {
   dockerContainerAction,
   getDockerLogs,
   killPortProcess,
+  listComposeFiles,
   listWorkspaceTasks,
+  parseCargoTasks,
+  parseComposerScripts,
   parseDockerPsOutput,
+  parseJustfileTargets,
   parseLsofOutput,
   parseMakefileTargets,
   parseMiseTasks,
   parseNetstatOutput,
   parsePackageScripts,
+  parsePyprojectTasks,
   parseSsOutput,
+  parseTaskfileTargets,
 } from '../src/services.mjs';
 import { createServicesController } from '../src/ui/services_view.mjs';
 
@@ -145,6 +151,7 @@ test('services_view controller renders expanded sections, hides kill for PID 0/s
     },
   };
   let badgeData = null;
+  let monOpened = 0;
 
   const ctrl = createServicesController({
     callTool: async (name, args) => {
@@ -187,7 +194,20 @@ test('services_view controller renders expanded sections, hides kill for PID 0/s
     onBadgeChange: (b) => {
       badgeData = b;
     },
+    openTerminalMonitor: () => {
+      monOpened++;
+    },
   });
+
+  const termMonBtn = { onclick: null };
+  const actionsEl = {
+    innerHTML: '',
+    querySelector: (sel) => (sel === '#btnSvcTermMonitor' ? termMonBtn : null),
+  };
+  ctrl.renderSidebarHeader(actionsEl);
+  assert.ok(actionsEl.innerHTML.includes('id="btnSvcTermMonitor"'));
+  termMonBtn.onclick();
+  assert.equal(monOpened, 1);
 
   await ctrl.refresh();
   assert.deepEqual(badgeData, { ports: 3, runningContainers: 1 });
@@ -248,12 +268,45 @@ test('MCP stdio exposes model-accessible tools (db_inspect, api_client, vpn_stat
     for (const expected of [
       'open_sidekick',
       'sidekick_services',
+      'sidekick_services_inspect',
       'sidekick_db_inspect',
       'sidekick_api_client',
       'sidekick_vpn_status',
       'sidekick_ssh_list',
     ]) {
       assert.ok(names.has(expected), `Expected tool ${expected} to be registered`);
+    }
+
+    const svcTool = (toolsRes.result?.tools || []).find((t) => t.name === 'sidekick_services_inspect');
+    assert.ok(svcTool, 'Expected sidekick_services_inspect tool descriptor');
+    assert.equal(svcTool._meta?.ui?.visibility, undefined);
+
+    const wsDir = mkdtempSync(join(tmpdir(), 'sk-svc-ws-'));
+    try {
+      writeFileSync(join(wsDir, 'package.json'), JSON.stringify({ name: 'demo', scripts: { dev: 'vite', test: 'node --test' } }));
+      const tasksRes = await rpc('tools/call', {
+        name: 'sidekick_services_inspect',
+        arguments: { action: 'list_tasks', workspace_path: wsDir },
+      });
+      assert.ok(!tasksRes.result?.isError);
+      assert.equal(tasksRes.result?.structuredContent?.groups?.[0]?.tasks?.length, 2);
+
+      const snapRes = await rpc('tools/call', {
+        name: 'sidekick_services_inspect',
+        arguments: { workspace_path: wsDir },
+      });
+      assert.ok(!snapRes.result?.isError);
+      assert.ok(Array.isArray(snapRes.result?.structuredContent?.tasks?.groups));
+      assert.ok(Array.isArray(snapRes.result?.structuredContent?.ports?.ports));
+      assert.ok(Array.isArray(snapRes.result?.structuredContent?.docker?.containers));
+
+      const badLogsRes = await rpc('tools/call', {
+        name: 'sidekick_services_inspect',
+        arguments: { action: 'docker_logs', containerId: 'bad container!' },
+      });
+      assert.equal(badLogsRes.result?.isError, true);
+    } finally {
+      rmSync(wsDir, { recursive: true, force: true });
     }
 
     const sshRes = await rpc('tools/call', { name: 'sidekick_ssh_list', arguments: {} });
@@ -266,5 +319,47 @@ test('MCP stdio exposes model-accessible tools (db_inspect, api_client, vpn_stat
   } finally {
     child.kill();
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('extra task parsers (pyproject, Cargo, Justfile, Taskfile, composer) and compose discovery work safely', async () => {
+  const py = parsePyprojectTasks(`
+[project.scripts]
+serve = "app:main"
+
+[tool.poe.tasks]
+lint = "ruff check ."
+`, 'uv run');
+  assert.deepEqual(py.map((t) => [t.name, t.command]), [
+    ['serve', 'uv run serve'],
+    ['lint', 'uv run poe lint'],
+  ]);
+
+  const cargo = parseCargoTasks('[package]\nname = "demo"\n');
+  assert.ok(cargo.some((t) => t.command === 'cargo run'));
+  assert.ok(cargo.some((t) => t.command === 'cargo test'));
+
+  const just = parseJustfileTargets('CC := gcc\n# comment\ndev:\n\tcargo watch\nbuild target:\n\techo ok\n');
+  assert.deepEqual(just.map((t) => t.command), ['just dev', 'just build']);
+
+  const taskfile = parseTaskfileTargets('version: "3"\ntasks:\n  lint:\n    cmds: ["golangci-lint run"]\n  test:\n    cmds: ["go test ./..."]\n');
+  assert.deepEqual(taskfile.map((t) => t.command), ['task lint', 'task test']);
+
+  const composer = parseComposerScripts(JSON.stringify({ scripts: { test: 'phpunit', lint: ['phpcs', 'phpstan'] } }));
+  assert.deepEqual(composer.map((t) => t.command), ['composer run-script test', 'composer run-script lint']);
+
+  const ws = mkdtempSync(join(tmpdir(), 'sk-extra-tasks-'));
+  try {
+    writeFileSync(join(ws, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
+    writeFileSync(join(ws, 'Cargo.toml'), '[package]\nname = "demo"\n');
+    writeFileSync(join(ws, 'Justfile'), 'fmt:\n\tcargo fmt\n');
+    const tasks = listWorkspaceTasks([ws]);
+    assert.ok(tasks.groups[0].tasks.some((t) => t.source === 'Cargo.toml'));
+    assert.ok(tasks.groups[0].tasks.some((t) => t.source === 'Justfile'));
+    const compose = listComposeFiles([ws]);
+    assert.equal(compose.files.length, 1);
+    assert.equal(compose.files[0].relPath, 'compose.yaml');
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
   }
 });

@@ -25,5 +25,6 @@ Use the `open_sidekick` MCP tool (server `sidekick_sidekick`) to open or update 
 - `sidekick_api_client`: list, import, save, convert, and run `.bru` API requests.
 - `sidekick_vpn_status`: read-only check of WireGuard tunnel status.
 - `sidekick_ssh_list`: read-only list of configured SSH hosts and snippets.
+- `sidekick_services_inspect`: read-only inspection of workspace tasks, listening TCP ports, Docker containers, and container logs.
 
 Always include `[⚡ Open Sidekick](sidecar://sidekick/)` after opening or updating the panel.

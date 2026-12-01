@@ -51,6 +51,15 @@ function formatBytes(n) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function bytesToBase64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
 function cloneRequest(req) {
   return {
     name: req?.name || 'New Request',
@@ -63,6 +72,9 @@ function cloneRequest(req) {
       token: req?.auth?.token || '',
       username: req?.auth?.username || '',
       password: req?.auth?.password || '',
+      key: req?.auth?.key || '',
+      value: req?.auth?.value || '',
+      in: req?.auth?.in === 'query' ? 'query' : 'header',
     },
     body: {
       mode: req?.body?.mode || 'none',
@@ -107,6 +119,7 @@ export function createApiController({
     importError: null,
     importBusy: false,
     confirmDeleteRel: null,
+    envEditor: null, // { id, name, rows: [{ key, value, secret }], error, busy }
   };
 
   async function loadCollections({ force = false } = {}) {
@@ -117,6 +130,7 @@ export function createApiController({
       apiState.loaded = false;
       apiState.activeEnvId = '';
       apiState.confirmDeleteRel = null;
+      apiState.envEditor = null;
     }
     if (apiState.loading || (apiState.loaded && !force)) return;
     apiState.loading = true;
@@ -126,6 +140,7 @@ export function createApiController({
       const res = await callTool('sidekick_api', { action: 'list', workspace: ws });
       apiState.requests = res.requests || [];
       apiState.environments = res.environments || [];
+      if (Array.isArray(res.history)) apiState.history = res.history;
       if (
         apiState.activeEnvId &&
         !apiState.environments.some((e) => e.id === apiState.activeEnvId)
@@ -387,6 +402,7 @@ export function createApiController({
           <span class="tree-chevron">${hOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
           <span>History</span>
           <span class="section-count">${apiState.history.length}</span>
+          <button type="button" class="row-action-btn" id="btnApiHistClear" title="Clear History" aria-label="Clear History" style="margin-left:auto">${API_ICONS.trash}</button>
         </div>
       `);
       if (hOpen) {
@@ -411,6 +427,45 @@ export function createApiController({
       }
     }
 
+    const envEditorHtml = apiState.envEditor
+      ? `
+      <form id="apiEnvForm" class="hosts-form" novalidate>
+        <div class="hosts-form-title">
+          <span>${apiState.envEditor.id ? `Edit Env: ${esc(apiState.envEditor.name)}` : 'New .bru Environment'}</span>
+          <button type="button" class="icon-btn" id="apiEnvCancelTop" title="Close" aria-label="Close">${ICONS.clear}</button>
+        </div>
+        ${
+          apiState.envEditor.id
+            ? ''
+            : `<div class="hosts-field">
+                <label for="apiEnvName">Environment Name</label>
+                <div class="input-wrap"><input id="apiEnvName" type="text" placeholder="staging" value="${esc(apiState.envEditor.name)}" autocomplete="off" spellcheck="false" /></div>
+              </div>`
+        }
+        <div class="hosts-field">
+          <label>Variables (tick 🔒 to mask as secret)</label>
+          ${apiState.envEditor.rows
+            .map(
+              (r, i) => `
+            <div class="api-kv-row" data-env-row="${i}">
+              <div class="input-wrap"><input type="text" data-env-key="${i}" placeholder="KEY" value="${esc(r.key)}" autocomplete="off" spellcheck="false" /></div>
+              <div class="input-wrap"><input type="${r.secret ? 'password' : 'text'}" data-env-val="${i}" placeholder="Value" value="${esc(r.value)}" autocomplete="off" spellcheck="false" /></div>
+              <label title="Mark as vars:secret" style="display:flex;align-items:center;gap:2px;font-size:11px"><input type="checkbox" data-env-sec="${i}" ${r.secret ? 'checked' : ''} />🔒</label>
+              <button type="button" class="icon-btn" data-env-del="${i}" title="Remove variable">${API_ICONS.trash}</button>
+            </div>`,
+            )
+            .join('')}
+          <button type="button" class="btn-sm secondary" id="btnApiEnvAddRow" style="margin-top:4px">+ Add Variable</button>
+        </div>
+        ${apiState.envEditor.error ? `<div class="hosts-error" role="alert">${esc(apiState.envEditor.error)}</div>` : ''}
+        <div class="hosts-form-actions">
+          <button type="submit" class="btn-sm primary" ${apiState.envEditor.busy ? 'disabled' : ''}>${apiState.envEditor.busy ? 'Saving…' : 'Save Env'}</button>
+          ${apiState.envEditor.id ? '<button type="button" class="btn-sm danger" id="btnApiEnvDelete">Delete</button>' : ''}
+          <button type="button" class="btn-sm secondary" id="apiEnvCancel">Cancel</button>
+        </div>
+      </form>`
+      : '';
+
     container.innerHTML = `
       <div class="api-env-bar">
         <label for="apiEnvSelect" class="sr-only">Active Environment</label>
@@ -420,8 +475,15 @@ export function createApiController({
             ? `<button type="button" id="btnApiToggleVars" class="btn-sm ${apiState.showEnvVars ? 'primary' : 'secondary'}" title="Inspect active environment variables">Vars</button>`
             : ''
         }
+        ${
+          activeEnv?.source === 'bru'
+            ? `<button type="button" id="btnApiEditEnv" class="btn-sm secondary" title="Edit .bru Environment">Edit</button>`
+            : ''
+        }
+        <button type="button" id="btnApiNewEnv" class="btn-sm secondary" title="Create .bru Environment">+ Env</button>
       </div>
       ${envVarsHtml}
+      ${envEditorHtml}
       ${
         apiState.requests.length > 0
           ? `
@@ -450,6 +512,127 @@ export function createApiController({
       varsBtn.onclick = () => {
         apiState.showEnvVars = !apiState.showEnvVars;
         rerenderSidebar();
+      };
+    }
+    const newEnvBtn = document.getElementById('btnApiNewEnv');
+    if (newEnvBtn) {
+      newEnvBtn.onclick = () => {
+        apiState.envEditor = { id: '', name: '', rows: [{ key: 'BASE_URL', value: '', secret: false }], error: null, busy: false };
+        apiState.importOpen = false;
+        rerenderSidebar();
+      };
+    }
+    const editEnvBtn = document.getElementById('btnApiEditEnv');
+    if (editEnvBtn && activeEnv?.source === 'bru') {
+      editEnvBtn.onclick = async () => {
+        try {
+          const data = await callTool('sidekick_api', {
+            action: 'env_get',
+            workspace: getWorkspace(),
+            envId: activeEnv.id,
+          });
+          const secSet = new Set(data.secretKeys || []);
+          const rows = Object.entries(data.vars || {}).map(([k, v]) => ({ key: k, value: v, secret: secSet.has(k) }));
+          if (!rows.length) rows.push({ key: '', value: '', secret: false });
+          apiState.envEditor = { id: data.id, name: data.name, rows, error: null, busy: false };
+          apiState.importOpen = false;
+          rerenderSidebar();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      };
+    }
+
+    const envForm = document.getElementById('apiEnvForm');
+    if (envForm && apiState.envEditor) {
+      const ed = apiState.envEditor;
+      const closeEnv = () => {
+        apiState.envEditor = null;
+        rerenderSidebar();
+      };
+      document.getElementById('apiEnvCancel').onclick = closeEnv;
+      document.getElementById('apiEnvCancelTop').onclick = closeEnv;
+      const nameInp = document.getElementById('apiEnvName');
+      if (nameInp) nameInp.oninput = () => { ed.name = nameInp.value; };
+      document.getElementById('btnApiEnvAddRow').onclick = () => {
+        ed.rows.push({ key: '', value: '', secret: false });
+        rerenderSidebar();
+      };
+      envForm.querySelectorAll('[data-env-row]').forEach((row) => {
+        const idx = Number(row.dataset.envRow);
+        const k = row.querySelector('[data-env-key]');
+        const v = row.querySelector('[data-env-val]');
+        const s = row.querySelector('[data-env-sec]');
+        const d = row.querySelector('[data-env-del]');
+        if (k) k.oninput = () => { ed.rows[idx].key = k.value; };
+        if (v) v.oninput = () => { ed.rows[idx].value = v.value; };
+        if (s) s.onchange = () => { ed.rows[idx].secret = s.checked; rerenderSidebar(); };
+        if (d) d.onclick = () => { ed.rows.splice(idx, 1); rerenderSidebar(); };
+      });
+      const delEnvBtn = document.getElementById('btnApiEnvDelete');
+      if (delEnvBtn && ed.id) {
+        delEnvBtn.onclick = async () => {
+          ed.busy = true;
+          rerenderSidebar();
+          try {
+            const res = await callTool('sidekick_api', {
+              action: 'env_delete',
+              workspace: getWorkspace(),
+              envId: ed.id,
+            });
+            apiState.environments = res.environments || [];
+            if (apiState.activeEnvId === ed.id) apiState.activeEnvId = apiState.environments[0]?.id || '';
+            apiState.envEditor = null;
+            showToast('Deleted environment');
+          } catch (err) {
+            ed.error = err.message;
+            ed.busy = false;
+          }
+          rerenderSidebar();
+        };
+      }
+      envForm.onsubmit = async (e) => {
+        e.preventDefault();
+        if (ed.busy) return;
+        ed.busy = true;
+        ed.error = null;
+        rerenderSidebar();
+        try {
+          const vars = {};
+          const secretKeys = [];
+          for (const r of ed.rows) {
+            const key = r.key.trim();
+            if (!key) continue;
+            vars[key] = r.value;
+            if (r.secret) secretKeys.push(key);
+          }
+          const res = await callTool('sidekick_api', {
+            action: 'env_save',
+            workspace: getWorkspace(),
+            envId: ed.id || undefined,
+            envName: ed.name.trim(),
+            vars,
+            secretKeys,
+          });
+          apiState.environments = res.environments || [];
+          if (res.saved?.id) apiState.activeEnvId = res.saved.id;
+          apiState.envEditor = null;
+          showToast(`Saved environment ${res.saved?.name || ''}`.trim());
+        } catch (err) {
+          ed.error = err.message;
+          ed.busy = false;
+        }
+        rerenderSidebar();
+      };
+    }
+
+    const histClearBtn = document.getElementById('btnApiHistClear');
+    if (histClearBtn) {
+      histClearBtn.onclick = async (e) => {
+        e.stopPropagation();
+        apiState.history = [];
+        rerenderSidebar();
+        callTool('sidekick_api', { action: 'history_clear', workspace: getWorkspace() }).catch(() => {});
       };
     }
 
@@ -620,13 +803,29 @@ export function createApiController({
 
   // ---- Main Left Pane: Postman-Style Request Builder + Response Viewer ----
   function renderKvTableHtml(kind, rows) {
+    const isMultipart = kind === 'multipart';
     const rowsHtml = rows
       .map(
         (r, i) => `
       <div class="api-kv-row" data-kv-kind="${kind}" data-kv-idx="${i}">
         <input type="checkbox" data-kv-enabled="${i}" ${r.enabled !== false ? 'checked' : ''} aria-label="Enable row ${i + 1}" />
         <div class="input-wrap"><input type="text" data-kv-key="${i}" placeholder="Key" value="${esc(r.key)}" autocomplete="off" spellcheck="false" aria-label="Key ${i + 1}" /></div>
-        <div class="input-wrap"><input type="text" class="${kind === 'headers' && isSensitiveHeaderKey(r.key) ? 'sk-sensitive' : ''}" data-kv-val="${i}" placeholder="Value" value="${esc(r.value)}" autocomplete="off" spellcheck="false" aria-label="Value ${i + 1}" /></div>
+        ${
+          isMultipart
+            ? `<select class="hosts-select" style="width:74px" data-kv-ftype="${i}" aria-label="Field type ${i + 1}">
+                 <option value="text" ${r.type !== 'file' ? 'selected' : ''}>Text</option>
+                 <option value="file" ${r.type === 'file' ? 'selected' : ''}>File</option>
+               </select>`
+            : ''
+        }
+        ${
+          isMultipart && r.type === 'file'
+            ? `<div class="input-wrap" style="display:flex;gap:4px;align-items:center">
+                 <input type="text" data-kv-val="${i}" placeholder="Workspace path or pick file →" value="${esc(r.fileName || r.value)}" autocomplete="off" spellcheck="false" aria-label="File ${i + 1}" />
+                 <input type="file" data-kv-file="${i}" style="max-width:140px;font-size:11px" aria-label="Choose file ${i + 1}" />
+               </div>`
+            : `<div class="input-wrap"><input type="text" class="${kind === 'headers' && isSensitiveHeaderKey(r.key) ? 'sk-sensitive' : ''}" data-kv-val="${i}" placeholder="Value" value="${esc(r.value)}" autocomplete="off" spellcheck="false" aria-label="Value ${i + 1}" /></div>`
+        }
         <button type="button" class="icon-btn" data-kv-del="${i}" title="Remove row" aria-label="Remove row ${i + 1}">${API_ICONS.trash}</button>
       </div>
     `,
@@ -896,15 +1095,23 @@ export function createApiController({
       wsState.status = res.status || 'connecting';
       appendWsEvents(wsState, res.events);
 
-      apiState.history.unshift({
+      const histEntry = {
         name: a.request.name,
         method: 'WS',
         url: a.request.url,
         status: 'WS',
         durationMs: 0,
         request: cloneRequest(a.request),
-      });
-      if (apiState.history.length > 15) apiState.history.length = 15;
+      };
+      apiState.history.unshift(histEntry);
+      if (apiState.history.length > 30) apiState.history.length = 30;
+      callTool('sidekick_api', {
+        action: 'history_add',
+        workspace: getWorkspace() || undefined,
+        request: histEntry.request,
+        status: 'WS',
+        durationMs: 0,
+      }).catch(() => {});
       rerenderSidebar();
       patchWsUi(tab);
 
@@ -998,15 +1205,23 @@ export function createApiController({
         request: a.request,
       });
       a.response = res;
-      apiState.history.unshift({
+      const histEntry = {
         name: a.request.name,
         method: a.request.method,
         url: a.request.url,
         status: res.status,
         durationMs: res.durationMs,
         request: cloneRequest(a.request),
-      });
-      if (apiState.history.length > 15) apiState.history.length = 15;
+      };
+      apiState.history.unshift(histEntry);
+      if (apiState.history.length > 30) apiState.history.length = 30;
+      callTool('sidekick_api', {
+        action: 'history_add',
+        workspace: getWorkspace() || undefined,
+        request: histEntry.request,
+        status: res.status,
+        durationMs: res.durationMs,
+      }).catch(() => {});
     } catch (err) {
       a.error = err.message;
       a.response = null;
@@ -1110,6 +1325,7 @@ export function createApiController({
               <option value="none" ${req.auth.type === 'none' ? 'selected' : ''}>No Auth</option>
               <option value="bearer" ${req.auth.type === 'bearer' ? 'selected' : ''}>Bearer Token</option>
               <option value="basic" ${req.auth.type === 'basic' ? 'selected' : ''}>Basic Auth</option>
+              <option value="apikey" ${req.auth.type === 'apikey' ? 'selected' : ''}>API Key</option>
             </select>
           </div>
           ${
@@ -1131,7 +1347,26 @@ export function createApiController({
               <div class="input-wrap"><input id="apiAuthPass" type="password" placeholder="{{API_PASS}}" value="${esc(req.auth.password)}" autocomplete="new-password" /></div>
             </div>
           </div>`
-                : '<div class="status-muted" style="font-size:12px">This request does not send an Authorization header unless added manually under Headers.</div>'
+                : req.auth.type === 'apikey'
+                  ? `
+          <div class="hosts-field-row" style="grid-template-columns:1fr 1fr 110px">
+            <div class="hosts-field">
+              <label for="apiAuthApiKey">Key</label>
+              <div class="input-wrap"><input id="apiAuthApiKey" type="text" placeholder="X-API-Key" value="${esc(req.auth.key || '')}" autocomplete="off" spellcheck="false" /></div>
+            </div>
+            <div class="hosts-field">
+              <label for="apiAuthApiVal">Value</label>
+              <div class="input-wrap"><input id="apiAuthApiVal" class="sk-sensitive" type="text" placeholder="{{API_KEY}}" value="${esc(req.auth.value || '')}" autocomplete="off" spellcheck="false" /></div>
+            </div>
+            <div class="hosts-field">
+              <label for="apiAuthApiIn">Add to</label>
+              <select id="apiAuthApiIn" class="hosts-select">
+                <option value="header" ${req.auth.in !== 'query' ? 'selected' : ''}>Header</option>
+                <option value="query" ${req.auth.in === 'query' ? 'selected' : ''}>Query</option>
+              </select>
+            </div>
+          </div>`
+                  : '<div class="status-muted" style="font-size:12px">This request does not send an Authorization header unless added manually under Headers.</div>'
           }
         </div>
       `;
@@ -1140,10 +1375,11 @@ export function createApiController({
         <div class="api-body-panel">
           <div class="api-body-toolbar">
             <label for="apiBodyMode" class="status-muted" style="font-size:12px">Mode</label>
-            <select id="apiBodyMode" class="hosts-select" style="width:165px;height:24px;padding:0 6px">
+            <select id="apiBodyMode" class="hosts-select" style="width:185px;height:24px;padding:0 6px">
               <option value="none" ${req.body.mode === 'none' ? 'selected' : ''}>None</option>
               <option value="json" ${req.body.mode === 'json' ? 'selected' : ''}>JSON</option>
               <option value="form" ${req.body.mode === 'form' ? 'selected' : ''}>Form URL-Encoded</option>
+              <option value="multipart" ${req.body.mode === 'multipart' ? 'selected' : ''}>Multipart Form-Data</option>
               <option value="text" ${req.body.mode === 'text' ? 'selected' : ''}>Raw Text</option>
             </select>
             ${
@@ -1157,7 +1393,9 @@ export function createApiController({
               ? '<div class="status-muted" style="font-size:12px">This request has no body.</div>'
               : req.body.mode === 'form'
                 ? renderKvTableHtml('form', req.body.form)
-                : `<textarea id="apiBodyRaw" class="api-body-textarea" placeholder="${req.body.mode === 'json' ? '{\n  "key": "value"\n}' : 'Request body text...'}" spellcheck="false" aria-label="Request Body">${esc(req.body.raw)}</textarea>`
+                : req.body.mode === 'multipart'
+                  ? renderKvTableHtml('multipart', req.body.form)
+                  : `<textarea id="apiBodyRaw" class="api-body-textarea" placeholder="${req.body.mode === 'json' ? '{\n  "key": "value"\n}' : 'Request body text...'}" spellcheck="false" aria-label="Request Body">${esc(req.body.raw)}</textarea>`
           }
         </div>
       `;
@@ -1475,6 +1713,27 @@ export function createApiController({
         a.dirty = true;
       };
     }
+    const authApiKey = document.getElementById('apiAuthApiKey');
+    if (authApiKey) {
+      authApiKey.oninput = () => {
+        req.auth.key = authApiKey.value;
+        a.dirty = true;
+      };
+    }
+    const authApiVal = document.getElementById('apiAuthApiVal');
+    if (authApiVal) {
+      authApiVal.oninput = () => {
+        req.auth.value = authApiVal.value;
+        a.dirty = true;
+      };
+    }
+    const authApiIn = document.getElementById('apiAuthApiIn');
+    if (authApiIn) {
+      authApiIn.onchange = () => {
+        req.auth.in = authApiIn.value;
+        a.dirty = true;
+      };
+    }
 
     // Wire Body controls
     const bodyModeSel = document.getElementById('apiBodyMode');
@@ -1528,6 +1787,8 @@ export function createApiController({
       const idx = Number(row.dataset.kvIdx);
       const list = getListForKind(kind);
       const chk = row.querySelector('[data-kv-enabled]');
+      const ftype = row.querySelector('[data-kv-ftype]');
+      const fpick = row.querySelector('[data-kv-file]');
       const kInp = row.querySelector('[data-kv-key]');
       const vInp = row.querySelector('[data-kv-val]');
       const del = row.querySelector('[data-kv-del]');
@@ -1535,6 +1796,33 @@ export function createApiController({
         chk.onchange = () => {
           list[idx].enabled = chk.checked;
           a.dirty = true;
+        };
+      }
+      if (ftype) {
+        ftype.onchange = () => {
+          list[idx].type = ftype.value === 'file' ? 'file' : 'text';
+          delete list[idx].fileBase64;
+          delete list[idx].fileName;
+          a.dirty = true;
+          rerenderViewer();
+        };
+      }
+      if (fpick) {
+        fpick.onchange = async () => {
+          const f = fpick.files?.[0];
+          if (!f) return;
+          if (f.size > 4 * 1024 * 1024) {
+            showToast('File exceeds 4 MB inline upload limit — enter a workspace-relative path instead.', 'error');
+            return;
+          }
+          const buf = new Uint8Array(await f.arrayBuffer());
+          list[idx].type = 'file';
+          list[idx].fileName = f.name;
+          list[idx].mimeType = f.type || 'application/octet-stream';
+          list[idx].fileBase64 = bytesToBase64(buf);
+          list[idx].value = f.name;
+          a.dirty = true;
+          rerenderViewer();
         };
       }
       if (kInp) {
@@ -1605,10 +1893,11 @@ export function createApiController({
     bindSidebarHeaderActions,
     renderApiSidebarBody,
     renderApiTabBody,
-    hasInlinePanel: () => apiState.importOpen,
+    hasInlinePanel: () => Boolean(apiState.importOpen || apiState.envEditor),
     closeInlinePanel: () => {
       apiState.importOpen = false;
       apiState.importError = null;
+      apiState.envEditor = null;
       rerenderSidebar();
     },
     onWorkspaceChanged: () => {

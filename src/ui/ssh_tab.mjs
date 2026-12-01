@@ -76,6 +76,7 @@ export function createSshTabController({
   onHostsUpdated,
   getSettings,
   openContextMenu,
+  openTerminalMonitor,
 }) {
   let paneSeq = 1;
   let resizeObserver = null;
@@ -694,6 +695,11 @@ export function createSshTabController({
           <div class="ssh-card-actions-left">
             <button type="button" class="btn-sm secondary" data-ssh-close>Close</button>
             ${isFailed && canEdit ? '<button type="button" class="btn-sm secondary" data-ssh-edit>Edit host</button>' : ''}
+            ${
+              isFailed && openTerminalMonitor && /maximum of \d+ terminal sessions/i.test(String(pane.sshError || ''))
+                ? '<button type="button" class="btn-sm secondary" data-ssh-monitor-terms>Monitor Terminals</button>'
+                : ''
+            }
           </div>
           ${
             isFailed || pane.showLogs
@@ -723,6 +729,8 @@ export function createSshTabController({
     if (closeBtn) closeBtn.onclick = () => closePane(tab, pane.id);
     const editBtn = overlay.querySelector('[data-ssh-edit]');
     if (editBtn) editBtn.onclick = () => openEditHost?.(host.id);
+    const monBtn = overlay.querySelector('[data-ssh-monitor-terms]');
+    if (monBtn) monBtn.onclick = () => openTerminalMonitor?.();
     const restartBtn = overlay.querySelector('[data-ssh-restart]');
     if (restartBtn) restartBtn.onclick = () => restartPaneSession(tab, pane);
   }
@@ -887,6 +895,7 @@ export function createSshTabController({
         hostId: latestHost.id || undefined,
         host: !latestHost.id ? latestHost : undefined,
         title: latestHost.label || latestHost.hostname,
+        cwd: pane.initialCwd || undefined,
         cols: pane.term.cols || 100,
         rows: pane.term.rows || 24,
       });
@@ -911,6 +920,13 @@ export function createSshTabController({
       pane.connLogs = [...pane.connLogs, { status: 'error', text: err.message }];
       renderPaneOverlay(tab, pane);
       rerenderChrome?.();
+      if (/maximum of \d+ terminal sessions/i.test(String(err?.message || '')) && openTerminalMonitor) {
+        showToast?.(`Terminal failed: ${err.message}`, {
+          type: 'error',
+          duration: 8000,
+          action: { label: 'Monitor Terminals', onClick: () => openTerminalMonitor() },
+        });
+      }
     }
   }
 
@@ -1168,7 +1184,7 @@ export function createSshTabController({
     rerenderChrome?.();
   }
 
-  async function openSshTab(host, { customName = null } = {}) {
+  async function openSshTab(host, { customName = null, cwd = '' } = {}) {
     const rootEl = document.createElement('div');
     rootEl.className = 'ssh-panes split-v';
     const sshStateObj = {
@@ -1182,6 +1198,7 @@ export function createSshTabController({
     };
     const tab = openSshTabInWorkbench(host, sshStateObj);
     const pane = createPane(tab, host);
+    pane.initialCwd = cwd || '';
     sshStateObj.panes.push(pane);
     sshStateObj.activePaneId = pane.id;
     rootEl.appendChild(pane.el);

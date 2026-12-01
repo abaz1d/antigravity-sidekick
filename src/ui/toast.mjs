@@ -250,6 +250,17 @@ export function createToastManager({
     msgEl.className = 'toast-message';
     msgEl.textContent = text;
     body.appendChild(msgEl);
+    if (optObj.action?.label && typeof optObj.action.onClick === 'function') {
+      const actionBtn = doc.createElement('button');
+      actionBtn.type = 'button';
+      actionBtn.className = 'btn-sm secondary toast-action';
+      actionBtn.textContent = String(optObj.action.label);
+      actionBtn.addEventListener('click', () => {
+        dismiss(id);
+        optObj.action.onClick();
+      });
+      body.appendChild(actionBtn);
+    }
 
     const closeBtn = doc.createElement('button');
     closeBtn.type = 'button';

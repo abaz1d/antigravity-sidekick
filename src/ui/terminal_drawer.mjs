@@ -132,6 +132,10 @@ function isSessionNotFoundError(err) {
   return /terminal session not found/i.test(String(err?.message || err || ''));
 }
 
+function isSessionClosedError(err) {
+  return /terminal session was closed/i.test(String(err?.message || err || ''));
+}
+
 export function createTerminalController({
   callTool,
   getWorkspace,
@@ -143,6 +147,7 @@ export function createTerminalController({
   openContextMenu,
   openExternalUrl,
   openTerminalSettings,
+  openTerminalMonitor,
 }) {
   const $ = (id) => document.getElementById(id);
   const activeWsList = () => {
@@ -178,6 +183,8 @@ export function createTerminalController({
     getActiveTerm: () => findSessionAndGroup(termState.activeSessionId)?.session?.xterm || null,
     focusActiveTerm: () => findSessionAndGroup(termState.activeSessionId)?.session?.xterm?.focus(),
   });
+
+  let warnedOldServer = false;
 
   function allSessions() {
     const out = [];
@@ -436,6 +443,7 @@ export function createTerminalController({
         cols,
         rows,
       }).catch((err) => {
+        if (isSessionClosedError(err)) { session.closedElsewhere = true; detachClientPane(session.id); return; }
         if (isSessionNotFoundError(err)) recoverMissingSession(session);
       });
     }
@@ -455,6 +463,7 @@ export function createTerminalController({
       sessionId: session.id,
       data: payload,
     }).catch((err) => {
+      if (isSessionClosedError(err)) { session.closedElsewhere = true; detachClientPane(session.id); return; }
       if (isSessionNotFoundError(err)) {
         recoverMissingSession(session, { pendingInput: payload });
         return;
@@ -544,6 +553,7 @@ export function createTerminalController({
           return;
         }
       } catch (err) {
+        if (isSessionClosedError(err)) { session.pollTimer = null; session.closedElsewhere = true; detachClientPane(session.id); return; }
         if (isSessionNotFoundError(err)) {
           session.pollTimer = null;
           recoverMissingSession(session);
@@ -688,6 +698,7 @@ export function createTerminalController({
     split = false,
     targetGroupId = null,
     shell,
+    slotKey = '',
   } = {}) {
     if (open) termState.open = true;
     termState.opening = true;
@@ -750,7 +761,10 @@ export function createTerminalController({
         cwd: inheritedCwd,
         projectRoot: effectiveProjectRoot || undefined,
         projectRoots: effectiveRoots.length ? effectiveRoots : undefined,
-        forceNew: Boolean(forceNew || split) || undefined,
+        // An id means "attach to that session": an older server treats forceNew as "spawn another one" even then,
+        // which doubled the terminals of a split whenever another conversation restored it. "split" is only about
+        // where the pane is shown here.
+        forceNew: (!existingSessionId && Boolean(forceNew || split)) || undefined,
         cols: approxCols,
         rows: approxRows,
         hostId: hostId || undefined,
@@ -759,6 +773,7 @@ export function createTerminalController({
         title: title || undefined,
         shell: shell || undefined,
         shellIntegration: getSettings?.()?.terminalShellIntegration !== false,
+        slotKey: slotKey || undefined,
       });
       if (Array.isArray(res.profiles)) shellProfiles = res.profiles;
 
@@ -892,6 +907,8 @@ export function createTerminalController({
         if (vsAction) {
           ev.preventDefault();
           ev.stopPropagation();
+          // Holding the split shortcut fires keydown repeatedly: only the first press may spawn a terminal.
+          if (vsAction === 'split' && ev.repeat) return false;
           runTerminalAction(vsAction, session);
           return false;
         }
@@ -941,7 +958,16 @@ export function createTerminalController({
     } catch (err) {
       termState.opening = false;
       renderDrawerChrome();
-      showToast(`Terminal failed: ${err.message}`);
+      const msg = String(err?.message || err || 'Unknown error');
+      if (/maximum of \d+ terminal sessions/i.test(msg) && openTerminalMonitor) {
+        showToast(`Terminal failed: ${msg}`, {
+          type: 'error',
+          duration: 8000,
+          action: { label: 'Monitor Terminals', onClick: () => openTerminalMonitor() },
+        });
+      } else {
+        showToast(`Terminal failed: ${msg}`);
+      }
       flushQueuedRemoteSync();
       return null;
     }
@@ -989,6 +1015,19 @@ export function createTerminalController({
     if (termState.activeSessionId) scheduleFitActive({ focus: true });
   }
 
+  function moveSessionToGroup(sessionId, groupId) {
+    const found = findSessionAndGroup(sessionId);
+    const target = findGroup(groupId);
+    if (!found || !target || found.group === target) return;
+    found.group.panes.splice(found.idx, 1);
+    if (found.group.panes.length === 0) {
+      termState.groups.splice(termState.groups.indexOf(found.group), 1);
+      if (termState.activeGroupId === found.group.id) termState.activeGroupId = target.id;
+    }
+    target.panes.push(found.session);
+    if (termState.activeSessionId === sessionId) termState.activeGroupId = target.id;
+  }
+
   function closeSession(sessionId) {
     if (!findSessionAndGroup(sessionId)) return;
     detachClientPane(sessionId);
@@ -997,6 +1036,10 @@ export function createTerminalController({
 
   async function recoverMissingSession(session, { pendingInput = '' } = {}) {
     if (!session || session.disposed) return;
+    if (session.closedElsewhere) {
+      detachClientPane(session.id);
+      return;
+    }
     if (session.recovering) {
       if (pendingInput) session.pendingInput = (session.pendingInput || '') + pendingInput;
       return;
@@ -1023,11 +1066,18 @@ export function createTerminalController({
       const rows = session.xterm?.rows || 24;
       const wsRoot = normPath(session.projectRoot || getWorkspace() || session.cwd);
       const wsList = activeWsList();
+      // After a server restart every pane of this workspace is missing. Without forceNew the server hands the
+      // first recovered session to all of them ("reused") and the conflict check below then drops the extras,
+      // so splits and tabs collapsed into a single terminal. Only a lone terminal may reuse the shared session.
+      const keepSeparate = allSessions().filter((s2) => s2.kind === 'local' && !s2.disposed).length > 1;
       const res = await callTool('sidekick_term_open', {
         kind: 'local',
         cwd: session.cwd || wsRoot || undefined,
         projectRoot: wsRoot || undefined,
         projectRoots: wsList.length ? wsList : undefined,
+        forceNew: keepSeparate || undefined,
+        // Every Sidekick view of this project recovers the same lost session: the server maps them to one new PTY
+        slotKey: `recover:${session.id}`,
         cols,
         rows,
         title: session.title || undefined,
@@ -1093,6 +1143,13 @@ export function createTerminalController({
     const prevRestoring = restoringLayout;
     restoringLayout = true;
     const spawnedGroupIds = [];
+    let liveIds = new Set();
+    try {
+      const listed = await callTool('sidekick_term_io', { action: 'list' });
+      liveIds = new Set((listed?.sessions || []).filter((x) => x.alive).map((x) => x.sessionId));
+    } catch {
+      // no list: every pane is started afresh, as before
+    }
     try {
       for (const grp of layout.groups) {
         const panes = Array.isArray(grp?.panes) ? grp.panes : [];
@@ -1105,6 +1162,9 @@ export function createTerminalController({
           }
           const sess = await openTerminal({
             kind: 'local',
+            // The saved layout is shared by every conversation of the project. If its session is still alive
+            // (another conversation runs it) the server attaches it; only a dead one is started afresh.
+            existingSessionId: p.sessionId && liveIds.has(p.sessionId) ? p.sessionId : null,
             cwd: p.cwd,
             projectRoot: p.projectRoot || p.cwd,
             title: p.title || undefined,
@@ -1112,6 +1172,8 @@ export function createTerminalController({
             split: Boolean(groupId),
             targetGroupId: groupId,
             open: true,
+            // Several views of one project restoring the same saved layout must end up with the same PTYs
+            slotKey: p.sessionId ? `restore:${p.sessionId}` : '',
           });
           if (sess && !groupId) {
             groupId = findSessionAndGroup(sess.id)?.group.id || null;
@@ -1183,6 +1245,11 @@ export function createTerminalController({
     try {
       const res = await callTool('sidekick_term_io', { action: 'list' });
       const serverList = Array.isArray(res?.sessions) ? res.sessions : [];
+      const closedIds = new Set(Array.isArray(res?.closedSessionIds) ? res.closedSessionIds : []);
+      if (res && !Array.isArray(res.closedSessionIds) && !warnedOldServer) {
+        warnedOldServer = true;
+        showToast('Sidekick server is older than this UI. Restart the "sidekick_sidekick" MCP server so terminals stop duplicating.', 'error');
+      }
       const serverById = new Map(serverList.map((s) => [s.sessionId, s]));
       const targetRoots = (Array.isArray(workspaces) && workspaces.length ? workspaces : activeWsList())
         .map(normPath)
@@ -1209,17 +1276,25 @@ export function createTerminalController({
           continue;
         }
         const sv = serverById.get(s.id);
+        // A pane missing from the pulled layout is only "removed" if the server session is gone too.
+        // Closing a tab kills its server session, whereas a pane that was split a moment ago can be absent
+        // from a stale snapshot while still alive; detaching it here made the wake sync re-attach it later
+        // as a separate top-level terminal.
+        const liveOnServer = Boolean(sv && sv.alive);
         const remoteRemoved =
           fromRemote &&
           (restoreOpen === false ||
             (restoreLayout &&
-              (restoreLayout.groups?.length === 0 || (hasWantedLiveMatch && !wantedIds.has(s.id)))));
+              (restoreLayout.groups?.length === 0 ||
+                (hasWantedLiveMatch && !wantedIds.has(s.id) && !liveOnServer))));
         if (remoteRemoved) {
           detachClientPane(s.id);
           continue;
         }
         if (!sv) {
-          if (fromRemote || !termState.open || s.recovering) {
+          // closed on purpose (in another conversation): drop the pane. Only a session lost to a server restart
+          // is recovered, otherwise every view would bring back terminals the user just killed.
+          if (fromRemote || !termState.open || s.recovering || closedIds.has(s.id)) {
             detachClientPane(s.id);
           } else {
             await recoverMissingSession(s);
@@ -1259,7 +1334,13 @@ export function createTerminalController({
           }
           for (const p of grp?.panes || []) {
             const sv = p?.sessionId && liveMatchIds.has(p.sessionId) ? serverById.get(p.sessionId) : null;
-            if (!sv || findSessionAndGroup(sv.sessionId)) continue;
+            const mounted = sv ? findSessionAndGroup(sv.sessionId) : null;
+            if (mounted && fromRemote && groupId && mounted.group.id !== groupId) {
+              // the other conversation shows this pane as a split of that group: follow it here too
+              moveSessionToGroup(mounted.session.id, groupId);
+              continue;
+            }
+            if (!sv || mounted) continue;
             const sess = await openTerminal({
               kind: 'local',
               existingSessionId: sv.sessionId,
@@ -1518,6 +1599,9 @@ export function createTerminalController({
           for (const s2 of allSessions()) closeSession(s2.id);
         },
       },
+      ...(openTerminalMonitor
+        ? [{ sep: true }, { label: 'Monitor Terminal Sessions…', onClick: () => openTerminalMonitor() }]
+        : []),
       { sep: true },
       { label: `Connection: ${active ? transport : 'none'}`, disabled: true },
     ];
@@ -1526,13 +1610,17 @@ export function createTerminalController({
   // Daftar semua terminal untuk menu dropdown (dipakai saat sidebar sempit)
   function termListMenuItems() {
     const items = [];
+    // names line up: when any group is split every row gets a connector column, blank for lone terminals
+    const anySplit = termState.groups.some((g) => g.panes.length > 1);
     for (const g of termState.groups) {
       g.panes.forEach((s, i) => {
-        const prefix = splitPrefix(i, g.panes.length);
-        const active = s.id === termState.activeSessionId;
+        const cwdHint = s.subLabel || shortPathName(s.cwd);
         items.push({
-          label: `${active ? '● ' : ''}${prefix ? `${prefix} ` : ''}${terminalLabel(s)}`,
-          hint: s.alive ? s.cwd || '' : `Exited ${s.exitCode ?? 0}`,
+          label: terminalLabel(s),
+          prefix: anySplit ? splitPrefix(i, g.panes.length) || '' : undefined,
+          checked: s.id === termState.activeSessionId,
+          hint: s.alive ? cwdHint : `Exited ${s.exitCode ?? 0}`,
+          title: `${terminalLabel(s)}${s.cwd ? ` — ${s.cwd}` : ''}${s.alive ? '' : ` (Exited ${s.exitCode ?? 0})`}`,
           onClick: () => selectSession(s.id),
         });
       });
@@ -1690,6 +1778,8 @@ export function createTerminalController({
     mount,
     openTerminal,
     closeSession,
+    selectSession,
+    hasSession: (id) => Boolean(findSessionAndGroup(id)),
     toggleDrawer,
     sendToActive,
     syncTheme,

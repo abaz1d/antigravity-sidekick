@@ -17,6 +17,6 @@ When the user invokes `/sk` or `/sidekick`, or asks to open Sidekick for any sup
 Only when the user asks you in chat to write a commit message for Sidekick: call `sidekick_commit_context` with the repository path, write the message following the rules it returns, then call `sidekick_set_commit_message`. Never run `git commit`, stage or edit files for this request; the user reviews and commits from Sidekick.
 
 ## Safety Guardrails for Sidekick MCP Tools
-- Use `sidekick_db_inspect`, `sidekick_api_client`, `sidekick_vpn_status`, and `sidekick_ssh_list` instead of asking the user to paste credentials already stored in `.env`, `~/.ssh/config`, or Sidekick's OS credential store.
+- Use `sidekick_db_inspect`, `sidekick_api_client`, `sidekick_vpn_status`, `sidekick_ssh_list`, and `sidekick_services_inspect` instead of asking the user to paste credentials or raw service diagnostics already available in Sidekick.
 - Never print database passwords, API tokens, SSH private keys, or raw WireGuard `.conf` contents in chat.
 - Ask for user confirmation before sending mutating HTTP requests (`POST`/`PUT`/`PATCH`/`DELETE`) to non-local or production hosts.

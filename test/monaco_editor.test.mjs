@@ -147,3 +147,12 @@ test('code_editor reuses Monaco slot, skips 0x0 layout/saveViewState while hidde
   assert.match(appSrc, /codeEditorCtrl\.saveViewState\(\)/);
   assert.match(appSrc, /codeEditorCtrl\.relayout\(\{ forceRedraw: true \}\)/);
 });
+
+test('db query Monaco host stays bounded inside .db-sql-editor-slot and attaches before create', () => {
+  const styles = readFileSync(join(ROOT, 'src/ui/styles.css'), 'utf-8');
+  assert.match(styles, /\.db-sql-editor-slot\s*\{[^}]*position:\s*relative;/);
+  const dbSrc = readFileSync(join(ROOT, 'src/ui/db_view.mjs'), 'utf-8');
+  const attachIdx = dbSrc.indexOf('slot.appendChild(host)');
+  const createIdx = dbSrc.indexOf('monaco.editor.create(host');
+  assert.ok(attachIdx > 0 && createIdx > attachIdx, 'host is attached to slot before monaco.editor.create');
+});

@@ -6,6 +6,7 @@ import {
 import { z } from 'zod';
 import { esc, highlightLine } from '../highlight.mjs';
 import { createTerminalController } from './terminal_drawer.mjs';
+import { createTerminalMonitorController } from './terminal_monitor.mjs';
 import { createHostsAndSftpController } from './hosts_sftp.mjs';
 import { createVpnController } from './vpn_view.mjs';
 import { createApiController } from './api_view.mjs';
@@ -41,6 +42,11 @@ import { installClipboardBridge, isTerminalFindShortcut } from './terminal_copy.
 import { ci } from './codicons.mjs';
 import { fileIconFor, folderIconFor } from './file_icons.mjs';
 import { createToastManager } from './toast.mjs';
+import {
+  buildCommandPaletteItems,
+  filterCommandItems,
+  isCommandPaletteShortcut,
+} from './command_palette.mjs';
 
 const $ = (id) => document.getElementById(id);
 const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || '');
@@ -433,6 +439,7 @@ const settingsCtrl = createSettingsController({
   onSettingsChange: (s) => applySettingsToUi(s),
   persistSettings: (s) => callTool('sidekick_settings', { action: 'save', settings: s }).catch(() => {}),
   onReloadPlugin: () => reloadPlugin({ rebuild: true, restartServer: true }),
+  isReloading: () => reloadingPlugin,
   getUpdateState: () => updateState,
   onCheckUpdate: () => checkForUpdates({ force: true, silent: false }),
   onUpdatePlugin: () => updatePlugin(),
@@ -451,9 +458,13 @@ const terminalCtrl = createTerminalController({
   openContextMenu,
   openExternalUrl: (url) => openExternalUrl(url),
   openTerminalSettings: () => settingsCtrl.openSettingsTab(),
+  openTerminalMonitor: () => termMonitorCtrl.openTerminalMonitorTab(),
   onStateChange: (info) => {
     renderStatusBar();
     scheduleUiSessionSave();
+    if (state.activeTabKey === 'terminals' && typeof termMonitorCtrl !== 'undefined') {
+      termMonitorCtrl.refresh({ silent: true });
+    }
     const nextLive = info?.liveCount || 0;
     if (
       nextLive !== lastLiveTermCount &&
@@ -475,13 +486,35 @@ const hostsCtrl = createHostsAndSftpController({
   fileIconSvg,
   getWorkspace: () => state.workspace,
   showToast,
-  openSshTerminal: async (host) => {
+  openSshTerminal: async (host, opts = {}) => {
     if (state.isNarrow) {
       state.narrowMode = 'viewer';
       updateResponsiveClass();
     }
-    await sshTabCtrl.openSshTab(host);
+    await sshTabCtrl.openSshTab(host, opts);
   },
+  openLocalTerminal: async (cwd) => {
+    try {
+      await terminalCtrl.openTerminal({ kind: 'local', cwd, forceNew: true });
+    } catch (err) {
+      showToast(`Could not open terminal: ${err.message}`);
+    }
+  },
+  openContextMenu: (anchor, items) => openContextMenu(anchor, items),
+  openLocalFile: async (absPath) => {
+    const clean = String(absPath || '').replace(/\\/g, '/');
+    const ws = state.workspaces.find((w) => {
+      const norm = w.replace(/\\/g, '/').replace(/\/+$/, '');
+      return clean.startsWith(`${norm}/`);
+    });
+    if (ws) {
+      const norm = ws.replace(/\\/g, '/').replace(/\/+$/, '');
+      await openFileTab(clean.slice(norm.length + 1), null, ws);
+    } else {
+      await openWithSystemApp(absPath);
+    }
+  },
+  revealLocalPath: (absPath) => revealInFinder(absPath),
   sendSnippetToTerminal: async (command, opts = {}) => {
     if (opts.all) {
       const sshSent = sshTabCtrl.sendSnippet(command, { run: opts.run !== false, all: true });
@@ -562,6 +595,29 @@ const sshTabCtrl = createSshTabController({
   onHostsUpdated: () => hostsCtrl.loadHosts({ silent: true }),
   getSettings: () => settingsCtrl.getSettings(),
   openContextMenu,
+  openTerminalMonitor: () => termMonitorCtrl.openTerminalMonitorTab(),
+});
+
+const termMonitorCtrl = createTerminalMonitorController({
+  state,
+  callTool,
+  renderAll,
+  renderViewer,
+  showToast,
+  isLocalDrawerSession: (sid) => terminalCtrl.hasSession(sid),
+  focusLocalDrawerSession: (sid) => terminalCtrl.selectSession(sid),
+  closeLocalDrawerSession: (sid) => terminalCtrl.closeSession(sid),
+  findSshTabBySession: (sid) =>
+    state.tabs.find((t) => t.kind === 'ssh' && t.ssh?.panes?.some((p) => p.sessionId === sid)) || null,
+  focusSshTab: (tab, sid) => {
+    if (!tab) return;
+    const pane = tab.ssh?.panes?.find((p) => p.sessionId === sid);
+    if (pane && tab.ssh) tab.ssh.activePaneId = pane.id;
+    state.activeTabKey = tab.key;
+    if (state.isNarrow) state.narrowMode = 'viewer';
+    renderAll();
+    pane?.term?.focus?.();
+  },
 });
 
 function openVpnTabInWorkbench(tunnel) {
@@ -713,15 +769,16 @@ function openDbTableTabInWorkbench(conn, tableObj) {
 function dbQueryTabTitle(conn, mode, driver) {
   if (mode === 'monitor') return { relPath: `${conn.label} · Monitor`, name: `Monitor: ${conn.label}` };
   if (mode === 'info') return { relPath: `${conn.label} · Server Info`, name: `Info: ${conn.label}` };
+  if (mode === 'erd') return { relPath: `${conn.label} · ER Diagram`, name: `ERD: ${conn.label}` };
   if (driver === 'mongodb') return { relPath: `${conn.label} · Shell`, name: `Shell: ${conn.label}` };
   if (driver === 'redis') return { relPath: `${conn.label} · CLI`, name: `CLI: ${conn.label}` };
   return { relPath: `${conn.label} · SQL`, name: `SQL: ${conn.label}` };
 }
 
 function openDbQueryTabInWorkbench(conn, initialSql = '', opts = {}) {
-  const mode = opts?.mode === 'monitor' ? 'monitor' : opts?.mode === 'info' ? 'info' : 'query';
-  if (mode === 'info') {
-    const existing = state.tabs.find((t) => t.kind === 'db-query' && t.dbQuery?.connId === conn.id && t.dbQuery?.mode === 'info');
+  const mode = opts?.mode === 'monitor' ? 'monitor' : opts?.mode === 'info' ? 'info' : opts?.mode === 'erd' ? 'erd' : 'query';
+  if (mode === 'info' || mode === 'erd') {
+    const existing = state.tabs.find((t) => t.kind === 'db-query' && t.dbQuery?.connId === conn.id && t.dbQuery?.mode === mode);
     if (existing) {
       state.activeTabKey = existing.key;
       renderAll();
@@ -780,6 +837,7 @@ const dbCtrl = createDbController({
   openDbTableTabInWorkbench,
   openDbQueryTabInWorkbench,
   closeDbTabsForConnection,
+  getSshHosts: () => hostsCtrl.getHosts(),
   rerenderSidebar: () => {
     if (state.activeView === 'db') renderSidebar();
   },
@@ -822,6 +880,7 @@ const servicesCtrl = createServicesController({
   },
   openExternalUrl,
   showToast,
+  openTerminalMonitor: () => termMonitorCtrl.openTerminalMonitorTab(),
   rerenderSidebar: () => {
     if (state.activeView === 'services') renderSidebar();
   },
@@ -838,18 +897,36 @@ const RELOAD_WS_STORAGE_KEY = 'sidekick:reloadWorkspaces';
 // window.name survives document.open()/reload of the same frame and works in opaque (srcdoc) origins,
 // where sessionStorage throws.
 const RELOAD_WS_WINDOW_NAME_PREFIX = 'sidekick-reload:';
-function saveReloadWorkspacesHint(workspaces) {
+function normalizeReloadHint(raw) {
+  if (!raw) return null;
+  if (Array.isArray(raw)) {
+    const workspaces = raw.filter((p) => typeof p === 'string' && p);
+    return workspaces.length ? { workspaces } : null;
+  }
+  if (typeof raw === 'object') {
+    const workspaces = Array.isArray(raw.workspaces)
+      ? raw.workspaces.filter((p) => typeof p === 'string' && p)
+      : [];
+    const notice = typeof raw.notice === 'string' ? raw.notice : '';
+    const noticeType = typeof raw.noticeType === 'string' ? raw.noticeType : 'success';
+    const openSettings = Boolean(raw.openSettings);
+    if (workspaces.length || notice || openSettings) {
+      return { workspaces, notice, noticeType, openSettings };
+    }
+  }
+  return null;
+}
+
+function saveReloadHint(workspacesOrHint) {
+  const hint = normalizeReloadHint(workspacesOrHint);
   try {
-    window.name =
-      Array.isArray(workspaces) && workspaces.length > 0
-        ? RELOAD_WS_WINDOW_NAME_PREFIX + JSON.stringify(workspaces)
-        : '';
+    window.name = hint ? RELOAD_WS_WINDOW_NAME_PREFIX + JSON.stringify(hint) : '';
   } catch {
     // ignore
   }
   try {
-    if (Array.isArray(workspaces) && workspaces.length > 0) {
-      sessionStorage.setItem(RELOAD_WS_STORAGE_KEY, JSON.stringify(workspaces));
+    if (hint) {
+      sessionStorage.setItem(RELOAD_WS_STORAGE_KEY, JSON.stringify(hint));
     } else {
       sessionStorage.removeItem(RELOAD_WS_STORAGE_KEY);
     }
@@ -858,7 +935,7 @@ function saveReloadWorkspacesHint(workspaces) {
   }
 }
 
-function consumeReloadWorkspacesHint() {
+function consumeReloadHint() {
   try {
     const name = String(window.name || '');
     if (name.startsWith(RELOAD_WS_WINDOW_NAME_PREFIX)) {
@@ -868,10 +945,7 @@ function consumeReloadWorkspacesHint() {
       } catch {
         // ignore
       }
-      const parsed = JSON.parse(name.slice(RELOAD_WS_WINDOW_NAME_PREFIX.length));
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.filter((p) => typeof p === 'string' && p);
-      }
+      return normalizeReloadHint(JSON.parse(name.slice(RELOAD_WS_WINDOW_NAME_PREFIX.length)));
     }
   } catch {
     // fall through to sessionStorage
@@ -880,10 +954,7 @@ function consumeReloadWorkspacesHint() {
     const raw = sessionStorage.getItem(RELOAD_WS_STORAGE_KEY);
     sessionStorage.removeItem(RELOAD_WS_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) && parsed.length > 0
-      ? parsed.filter((p) => typeof p === 'string' && p)
-      : null;
+    return normalizeReloadHint(JSON.parse(raw));
   } catch {
     return null;
   }
@@ -1416,6 +1487,7 @@ function buildRestoredTab(entry, nextWorkspaces) {
     selEnd: null,
     ...(hasDraft ? { _pendingDraft: entry.draft, _remoteDraft: true } : {}),
     ...(typeof entry.previewMode === 'boolean' ? { previewMode: entry.previewMode } : {}),
+    ...(typeof entry.splitPreview === 'boolean' ? { splitPreview: entry.splitPreview } : {}),
     ...(entry.cursorLine > 1 ? { cursorLine: entry.cursorLine } : {}),
     ...(entry.cursorCol > 1 ? { cursorCol: entry.cursorCol } : {}),
     loading: false,
@@ -1471,6 +1543,7 @@ function serializeTabForSession(t) {
       relPath: t.relPath,
       ...(draft !== undefined ? { draft } : {}),
       ...(typeof t.previewMode === 'boolean' ? { previewMode: t.previewMode } : {}),
+      ...(typeof t.splitPreview === 'boolean' ? { splitPreview: t.splitPreview } : {}),
       ...(cursorLine ? { cursorLine } : {}),
       ...(cursorCol ? { cursorCol } : {}),
       ...(pinned ? { pinned: true } : {}),
@@ -2301,28 +2374,45 @@ function renderUpdateIndicator() {
   }
 }
 
-async function applyPluginRefreshFlow(res, { verb = 'Reloaded' } = {}) {
+async function applyPluginRefreshFlow(res, { verb = 'Reloaded', restartRequested = true } = {}) {
   state.gitLogByWs.clear();
 
   if (res?.restartScheduled) {
-    showToast('Restarting Sidekick server…');
-    // Calls issued before the restart will never be answered by the old process.
-    await sleep(500);
+    showToast(res.restartMode === 'in-process' ? 'Reloading Sidekick server…' : 'Restarting Sidekick server…');
+    // Calls issued before the restart will never be answered by the old server instance.
+    await sleep(res.restartMode === 'in-process' ? 120 : 500);
     abortPendingToolCalls();
     await waitForSidekickServer({ previousInstanceId: res.instanceId || null });
   }
+
+  let postNotice = verb;
+  let postNoticeType = 'success';
+  if (res?.depsInstalled && res?.restartMode === 'in-process') {
+    postNotice = `${verb} (dependencies changed — restart Antigravity if native modules fail)`;
+    postNoticeType = 'warning';
+  } else if (restartRequested && !res?.restartScheduled) {
+    postNotice = 'UI refreshed, but MCP server did not restart — restart Sidekick in MCP Servers for backend changes';
+    postNoticeType = 'warning';
+  }
+
+  const reloadHint = {
+    workspaces: state.userPinned || state.isGlobalView ? state.workspaces : [],
+    notice: postNotice,
+    noticeType: postNoticeType,
+    openSettings: state.activeTabKey === 'settings',
+  };
 
   if (res?.rebuilt || res?.restartScheduled) {
     showToast('Loading new UI…');
     const html = await fetchFreshUiHtml();
     if (html) {
-      hotSwapDocument(html);
+      hotSwapDocument(html, reloadHint);
       return true;
     }
     const canHttpReload =
       window.location.protocol === 'http:' || window.location.protocol === 'https:';
     if (canHttpReload) {
-      saveReloadWorkspacesHint(state.userPinned || state.isGlobalView ? state.workspaces : []);
+      saveReloadHint(reloadHint);
       window.location.reload();
       return true;
     }
@@ -2344,9 +2434,9 @@ async function applyPluginRefreshFlow(res, { verb = 'Reloaded' } = {}) {
   else if (state.activeView === 'db') dbCtrl.refresh?.({ silent: true });
   showToast(
     res?.rebuilt || res?.restartScheduled
-      ? `${verb} — reopen Sidekick to load the new UI`
-      : verb,
-    'success',
+      ? `${postNotice} — reopen Sidekick to load the new UI`
+      : postNotice,
+    postNoticeType,
   );
   return false;
 }
@@ -2471,8 +2561,13 @@ async function fetchFreshUiHtml() {
 }
 
 /** Replace this view's document with a freshly built bundle without the host remounting the iframe. */
-function hotSwapDocument(html) {
-  saveReloadWorkspacesHint(state.userPinned || state.isGlobalView ? state.workspaces : []);
+function hotSwapDocument(html, reloadHint = null) {
+  saveReloadHint(
+    reloadHint || {
+      workspaces: state.userPinned || state.isGlobalView ? state.workspaces : [],
+      openSettings: state.activeTabKey === 'settings',
+    },
+  );
   abortPendingToolCalls('Sidekick view reloaded');
   try {
     windowAbort.abort();
@@ -2499,12 +2594,23 @@ function hotSwapDocument(html) {
   document.close();
 }
 
+function syncReloadButtonsUi() {
+  const btn = $('btnReloadPlugin');
+  if (btn) {
+    btn.classList.toggle('is-reloading', reloadingPlugin);
+    btn.disabled = reloadingPlugin;
+  }
+  const settingsBtn = $('btnSettingsReloadPlugin');
+  if (settingsBtn) {
+    settingsBtn.disabled = reloadingPlugin || Boolean(updateState.updating);
+    settingsBtn.textContent = reloadingPlugin ? 'Reloading…' : 'Reload Plugin';
+  }
+}
+
 async function reloadPlugin({ rebuild = true, restartServer = true } = {}) {
   if (reloadingPlugin || updateState.updating) return;
   reloadingPlugin = true;
-  const btn = $('btnReloadPlugin');
-  btn?.classList.add('is-reloading');
-  if (btn) btn.disabled = true;
+  syncReloadButtonsUi();
   let swapped = false;
   try {
     showToast(rebuild ? 'Rebuilding Sidekick…' : 'Reloading Sidekick…');
@@ -2519,15 +2625,17 @@ async function reloadPlugin({ rebuild = true, restartServer = true } = {}) {
       },
       { priority: true, timeoutMs: 90000 },
     );
-    swapped = await applyPluginRefreshFlow(res, { verb: 'Plugin reloaded' });
+    swapped = await applyPluginRefreshFlow(res, {
+      verb: 'Plugin reloaded',
+      restartRequested: restartServer,
+    });
   } catch (err) {
     showToast(`Reload failed: ${err.message}`, 'error');
     if (/build failed/i.test(err.message)) console.error(err.message);
   } finally {
     if (!swapped) {
       reloadingPlugin = false;
-      btn?.classList.remove('is-reloading');
-      if (btn) btn.disabled = false;
+      syncReloadButtonsUi();
     }
   }
 }
@@ -2558,7 +2666,15 @@ function openContextMenu(anchorEl, items) {
     btn.className = `sk-menu-item${item.danger ? ' danger' : ''}`;
     btn.setAttribute('role', 'menuitem');
     btn.disabled = Boolean(item.disabled);
-    btn.innerHTML = `<span>${esc(item.label)}</span>${item.hint ? `<span style="opacity:0.65;font-size:11px;margin-left:16px">${esc(item.hint)}</span>` : ''}`;
+    if (item.title) btn.title = item.title;
+    if (typeof item.checked === 'boolean') {
+      btn.setAttribute('role', 'menuitemcheckbox');
+      btn.setAttribute('aria-checked', String(item.checked));
+    }
+    const checkMark = item.checked ? '<span class="sk-menu-check codicon codicon-check" aria-hidden="true"></span>' : '';
+    // `prefix` is a muted fixed-width column before the label (tree connectors); a blank one keeps names aligned
+    const prefixCol = typeof item.prefix === 'string' ? `<span class="sk-menu-prefix" aria-hidden="true">${esc(item.prefix)}</span>` : '';
+    btn.innerHTML = `${checkMark}<span class="sk-menu-label">${prefixCol}${esc(item.label)}</span>${item.hint ? `<span class="sk-menu-hint">${esc(item.hint)}</span>` : ''}`;
     btn.onclick = (e) => {
       e.stopPropagation();
       closeContextMenu();
@@ -2759,7 +2875,7 @@ async function loadCompareSpec(spec) {
 }
 
 function reloadTabData(tab) {
-  if (!tab || tab.untitled || tab.kind === 'settings' || tab.kind === 'sftp' || tab.kind === 'ssh' || tab.kind === 'vpn' || tab.kind === 'db-query') return Promise.resolve();
+  if (!tab || tab.untitled || tab.kind === 'settings' || tab.kind === 'terminals' || tab.kind === 'sftp' || tab.kind === 'ssh' || tab.kind === 'vpn' || tab.kind === 'db-query') return Promise.resolve();
   if (tab._reloadPromise) return tab._reloadPromise;
   const run = (async () => {
     touchTab(tab);
@@ -3649,7 +3765,11 @@ const codeEditorCtrl = createCodeEditorController({
   onWordWrapChange: (wrap) => settingsCtrl.updateSetting('wordWrap', wrap),
   openWithSystemApp,
   getSelectedExplorerTargetDir: () => explorerCtrl.getTargetDir(),
-  onDraftChange: () => scheduleUiSessionSave(),
+  onDraftChange: () => {
+    scheduleUiSessionSave();
+    scheduleSplitPreviewRefresh();
+  },
+  onOpenCommandPalette: () => openCommandPalette(),
 });
 
 async function openVirtualDiffTab({ key, name, workspace = null, relPath = '', badge = 'COMPARE', tooltip = '', compareSpec = null, load = null }) {
@@ -3965,7 +4085,7 @@ async function runCloneRepository(url, parentDir) {
 
 async function closeWorkspace() {
   try {
-    saveReloadWorkspacesHint([]);
+    saveReloadHint([]);
     state.userPinned = true;
     state.userClearedWorkspace = true;
     const snap = await callTool('sidekick_set_workspace', {
@@ -3998,7 +4118,7 @@ async function modifyWorkspaceRoots(targetPath, mode = 'replace') {
     closePalette();
     if (snap?.empty) {
       state.userClearedWorkspace = true;
-      saveReloadWorkspacesHint([]);
+      saveReloadHint([]);
     }
     applyWorkspaceSnapshot(snap, { preserveTabs: mode !== 'replace' && !snap?.empty });
     showToast(
@@ -4958,7 +5078,9 @@ function renderTabs() {
                       ? ci('database')
                       : t.kind === 'settings'
                         ? ci('settings-gear')
-                        : fileIconSvg(t.relPath || t.name, ext);
+                        : t.kind === 'terminals'
+                          ? ci('terminal')
+                          : fileIconSvg(t.relPath || t.name, ext);
         const badgeHtml =
           t.kind === 'search-editor'
             ? '<span class="tab-badge">SEARCH</span>'
@@ -4979,7 +5101,7 @@ function renderTabs() {
                       : t.kind === 'db-table'
                         ? `<span class="tab-badge">${t.db?.driver === 'redis' ? 'KEY' : t.db?.driver === 'mongodb' ? 'COL' : 'DB'}</span>${t.db?.pending?.size ? '<span class="tab-dirty-dot" title="Unsaved table changes"></span>' : ''}`
                         : t.kind === 'db-query'
-                          ? `<span class="tab-badge">${t.dbQuery?.mode === 'monitor' ? 'MON' : t.dbQuery?.mode === 'info' ? 'INFO' : t.dbQuery?.driver === 'redis' ? 'CLI' : t.dbQuery?.driver === 'mongodb' ? 'MONGO' : 'SQL'}</span>`
+                          ? `<span class="tab-badge">${t.dbQuery?.mode === 'monitor' ? 'MON' : t.dbQuery?.mode === 'info' ? 'INFO' : t.dbQuery?.mode === 'erd' ? 'ERD' : t.dbQuery?.driver === 'redis' ? 'CLI' : t.dbQuery?.driver === 'mongodb' ? 'MONGO' : 'SQL'}</span>`
                           : '';
         const tabTip =
           t.kind === 'search-editor'
@@ -4988,12 +5110,14 @@ function renderTabs() {
             ? t.tooltip || t.name
             : t.kind === 'settings'
             ? 'Sidekick Settings'
+            : t.kind === 'terminals'
+            ? 'Terminal Sessions Monitor'
             : t.kind === 'ssh'
             ? `SSH · ${t.name} (${t.relPath}) · Right-click for Duplicate / Split / Rename`
             : t.kind === 'db-table'
             ? `${t.db?.driver === 'redis' ? 'Redis Key' : t.db?.driver === 'mongodb' ? 'MongoDB Collection' : 'Database'} · ${t.db?.connLabel || ''} · ${t.db?.driver === 'redis' ? `${t.db?.schema || 'db0'} › ${t.db?.table || t.name}` : t.relPath}`
             : t.kind === 'db-query'
-              ? `${t.dbQuery?.mode === 'monitor' ? 'Redis Monitor' : t.dbQuery?.mode === 'info' ? 'Redis Server Info' : t.dbQuery?.driver === 'redis' ? 'Redis CLI' : t.dbQuery?.driver === 'mongodb' ? 'Mongo Shell' : 'SQL Runner'} · ${t.dbQuery?.connLabel || ''}`
+              ? `${t.dbQuery?.mode === 'monitor' ? 'Redis Monitor' : t.dbQuery?.mode === 'info' ? 'Redis Server Info' : t.dbQuery?.mode === 'erd' ? 'ER Diagram' : t.dbQuery?.driver === 'redis' ? 'Redis CLI' : t.dbQuery?.driver === 'mongodb' ? 'Mongo Shell' : 'SQL Runner'} · ${t.dbQuery?.connLabel || ''}`
               : t.kind === 'api'
             ? `API · ${apiMethod} ${t.name}`
             : t.kind === 'vpn'
@@ -5095,6 +5219,8 @@ function renderBreadcrumbs(activeTab) {
   const segments =
     activeTab.kind === 'settings'
       ? ['Sidekick', 'Settings']
+      : activeTab.kind === 'terminals'
+      ? ['Sidekick', 'Terminal Sessions']
       : activeTab.kind === 'ssh'
       ? ['SSH', activeTab.name, activeTab.relPath]
       : activeTab.kind === 'db-table'
@@ -5132,6 +5258,7 @@ function renderBreadcrumbs(activeTab) {
   const actions = [];
   if (
     activeTab.kind === 'settings' ||
+    activeTab.kind === 'terminals' ||
     activeTab.kind === 'vpn' ||
     activeTab.kind === 'api' ||
     activeTab.kind === 'db-table' ||
@@ -5206,7 +5333,8 @@ function renderBreadcrumbs(activeTab) {
     $('breadcrumbActions').innerHTML = actions.join('');
     const btnSftpSsh = $('btnSftpOpenSsh');
     if (btnSftpSsh && activeTab.sftp?.host) {
-      btnSftpSsh.onclick = () => sshTabCtrl.openSshTab(activeTab.sftp.host);
+      btnSftpSsh.onclick = () =>
+        sshTabCtrl.openSshTab(activeTab.sftp.host, { cwd: activeTab.sftp.remotePath || undefined });
     }
     return;
   }
@@ -5228,10 +5356,14 @@ function renderBreadcrumbs(activeTab) {
     }
   }
   const previewKind = activeTab.kind === 'file' && !activeTab.untitled ? getPreviewKind(activeTab.relPath, activeTab.data) : null;
-  if (previewKind && previewKind !== 'image' && previewKind !== 'audio' && previewKind !== 'video') {
+  if (previewKind && !['image', 'audio', 'video', 'pdf'].includes(previewKind)) {
     const isPreviewing = Boolean(activeTab.previewMode);
+    const isSplitPreview = Boolean(activeTab.splitPreview);
     actions.push(
-      `<button type="button" class="action-chip editor-action" id="btnTogglePreview" title="${isPreviewing ? 'Show Source (⇧⌘V)' : 'Open Preview (⇧⌘V)'}" aria-label="${isPreviewing ? 'Show Source' : 'Open Preview'}">${ci(isPreviewing ? 'go-to-file' : 'open-preview')}</button>`,
+      `<button type="button" class="action-chip editor-action ${isPreviewing ? 'is-checked' : ''}" id="btnTogglePreview" title="${isPreviewing ? 'Show Source (⇧⌘V)' : 'Open Preview (⇧⌘V)'}" aria-label="${isPreviewing ? 'Show Source' : 'Open Preview'}">${ci(isPreviewing ? 'go-to-file' : 'open-preview')}</button>`,
+    );
+    actions.push(
+      `<button type="button" class="action-chip editor-action ${isSplitPreview ? 'is-checked' : ''}" id="btnSplitPreview" title="${isSplitPreview ? 'Close Split Preview' : 'Open Preview to the Side'}" aria-label="Open Preview to the Side" aria-pressed="${isSplitPreview}">${ci('split-horizontal')}</button>`,
     );
   }
   if (activeTab.kind === 'file' && !activeTab.data?.binary && !activeTab.previewMode) {
@@ -5264,9 +5396,21 @@ function renderBreadcrumbs(activeTab) {
   if (btnTogglePreview) {
     btnTogglePreview.onclick = () => {
       activeTab.previewMode = !activeTab.previewMode;
+      if (activeTab.previewMode) activeTab.splitPreview = false;
       renderViewer();
       renderStatusBar();
       scheduleUiSessionSave();
+    };
+  }
+  const btnSplitPreview = $('btnSplitPreview');
+  if (btnSplitPreview) {
+    btnSplitPreview.onclick = () => {
+      activeTab.splitPreview = !activeTab.splitPreview;
+      if (activeTab.splitPreview) activeTab.previewMode = false;
+      renderViewer();
+      renderStatusBar();
+      scheduleUiSessionSave();
+      codeEditorCtrl.relayout({ forceRedraw: true });
     };
   }
   const btnWrap = $('btnToggleWordWrap');
@@ -5307,7 +5451,9 @@ function renderBreadcrumbs(activeTab) {
       const textToCopy =
         activeTab.kind === 'commit'
           ? activeTab.commitHash
-          : `${activeTab.workspace || state.workspace}/${activeTab.relPath}`;
+          : activeTab.remote
+            ? activeTab.remote.remotePath
+            : `${activeTab.workspace || state.workspace}/${activeTab.relPath}`;
       try {
         await navigator.clipboard.writeText(textToCopy);
         showToast(activeTab.kind === 'commit' ? 'Copied commit hash' : 'Copied absolute path');
@@ -5365,6 +5511,48 @@ function updateLineSelectionDom(activeTab, body) {
     btnAttach.setAttribute(btnAttach.hasAttribute('data-tooltip') ? 'data-tooltip' : 'title', `${label} (⇧⌘A)`);
     btnAttach.setAttribute('aria-label', label);
   }
+}
+
+let splitPreviewTimer = null;
+
+function resolveTabRelativePath(baseRelPath, rawTarget) {
+  const clean = String(rawTarget || '').split('#')[0].split('?')[0].trim();
+  if (!clean) return null;
+  const parts = String(baseRelPath || '').split('/');
+  parts.pop();
+  for (const seg of clean.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (!parts.length) return null;
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return parts.length ? parts.join('/') : null;
+}
+
+function previewRenderOpts(activeTab) {
+  return {
+    openExternalUrl,
+    openWithSystemApp,
+    openRelativeLink: (rel) => {
+      if (!activeTab?.workspace) return;
+      const target = resolveTabRelativePath(activeTab.relPath, rel);
+      if (target) openFileTab(target, null, activeTab.workspace);
+    },
+  };
+}
+
+function scheduleSplitPreviewRefresh() {
+  if (splitPreviewTimer) clearTimeout(splitPreviewTimer);
+  splitPreviewTimer = setTimeout(() => {
+    splitPreviewTimer = null;
+    const activeTab = state.tabs.find((t) => t.key === state.activeTabKey);
+    const rightHost = document.getElementById('skSplitPreviewHost');
+    if (!activeTab?.splitPreview || !rightHost?.isConnected) return;
+    renderRichPreviewBody(activeTab, rightHost, previewRenderOpts(activeTab));
+  }, 180);
 }
 
 function renderCodeBody(activeTab, body, notice) {
@@ -5521,6 +5709,10 @@ function renderViewer() {
     settingsCtrl.renderSettingsTabBody(activeTab, body);
     return;
   }
+  if (activeTab.kind === 'terminals') {
+    termMonitorCtrl.renderTerminalMonitorBody(activeTab, body);
+    return;
+  }
   if (activeTab.kind === 'sftp') {
     hostsCtrl.renderSftpTabBody(activeTab, body);
     return;
@@ -5567,9 +5759,29 @@ function renderViewer() {
     if (previewKind && activeTab.previewMode === undefined) {
       activeTab.previewMode = shouldDefaultToPreview(previewKind);
     }
-    if (previewKind && (previewKind === 'image' || previewKind === 'audio' || previewKind === 'video' || activeTab.previewMode)) {
+    const mediaOnlyPreview = previewKind === 'image' || previewKind === 'audio' || previewKind === 'video' || previewKind === 'pdf';
+    if (previewKind && (mediaOnlyPreview || activeTab.previewMode)) {
       body.classList.add('scroller'); // restore after renderEditableCodeBody removes it
-      renderRichPreviewBody(activeTab, body, { openExternalUrl, openWithSystemApp });
+      renderRichPreviewBody(activeTab, body, previewRenderOpts(activeTab));
+    } else if (previewKind && activeTab.splitPreview && !activeTab.data?.binary) {
+      body.classList.remove('scroller');
+      let leftHost = body.firstElementChild?.classList?.contains('sk-split-preview')
+        ? body.querySelector('#skSplitEditorHost')
+        : null;
+      let rightHost = leftHost ? body.querySelector('#skSplitPreviewHost') : null;
+      if (!leftHost || !rightHost) {
+        body.innerHTML = `
+          <div class="sk-split-preview">
+            <div id="skSplitEditorHost" class="sk-split-pane-left"></div>
+            <div id="skSplitPreviewHost" class="sk-split-pane-right scroller"></div>
+          </div>
+        `;
+        leftHost = body.querySelector('#skSplitEditorHost');
+        rightHost = body.querySelector('#skSplitPreviewHost');
+      }
+      renderCodeBody(activeTab, leftHost, notice);
+      renderRichPreviewBody(activeTab, rightHost, previewRenderOpts(activeTab));
+      codeEditorCtrl.relayout({ forceRedraw: false });
     } else {
       renderCodeBody(activeTab, body, notice);
     }
@@ -5774,6 +5986,189 @@ function renderPickList() {
   };
 }
 
+function activateSidebarView(targetView, { toggleIfActive = false } = {}) {
+  if (targetView === 'vpn') {
+    const v = vpnCtrl.getState();
+    if (v.loaded && !v.supported) return;
+  }
+  if (state.isNarrow) {
+    if (!toggleIfActive || state.narrowMode === 'viewer' || state.activeView !== targetView) {
+      state.activeView = targetView;
+      state.sidebarCollapsed = false;
+      state.narrowMode = 'sidebar';
+    } else if (state.tabs.length > 0) {
+      state.narrowMode = 'viewer';
+    }
+  } else if (toggleIfActive && state.activeView === targetView && !state.sidebarCollapsed) {
+    state.sidebarCollapsed = true;
+  } else {
+    state.activeView = targetView;
+    state.sidebarCollapsed = false;
+  }
+  renderAll();
+  if (state.activeView === 'vpn' && !state.sidebarCollapsed) {
+    vpnCtrl.refresh({ silent: true, ensureMenuBar: true });
+  } else if (state.activeView === 'search' && !state.sidebarCollapsed && state.searchQuery.trim() && !state.searchResult && !state.searchLoading) {
+    searchCtrl.run({ addHistory: false });
+  } else if (state.activeView === 'git' && !state.sidebarCollapsed && state.gitGraphOpen && state.gitGraphWs && !state.gitLogByWs.has(state.gitGraphWs)) {
+    loadGitLog(state.gitGraphWs);
+  }
+}
+
+function openCommandPalette(initialQuery = '') {
+  const activeTab = state.tabs.find((t) => t.key === state.activeTabKey) || null;
+  const isTextEditorTab = Boolean(activeTab?.kind === 'file' && !activeTab.data?.binary && !activeTab.previewMode);
+  const pk = activeTab?.kind === 'file' ? getPreviewKind(activeTab.relPath, activeTab.data) : null;
+  const vpnState = vpnCtrl.getState();
+  const primaryRepo = getGitRepoRoots()[0] || null;
+  const gitWs = state.git?.isRepo ? state.workspace : primaryRepo?.workspace || '';
+  const items = buildCommandPaletteItems({
+    isMac: IS_MAC,
+    hasWorkspaces: state.workspaces.length > 0,
+    hasTabs: state.tabs.length > 0,
+    tabCount: state.tabs.length,
+    activeTab,
+    canToggleSidebar: !state.isNarrow || state.tabs.length > 0,
+    hasDirtyTabs: codeEditorCtrl.hasAnyDirtyTab(),
+    hasGitRepo: Boolean(gitWs),
+    vpnSupported: !(vpnState.loaded && !vpnState.supported),
+    canSaveActiveTab: Boolean(
+      activeTab &&
+        ((activeTab.kind === 'file' && !activeTab.data?.binary) || activeTab.kind === 'api'),
+    ),
+    canRevealActiveTab: Boolean(activeTab?.workspace && activeTab?.relPath),
+    canTogglePreview: Boolean(pk && !['image', 'audio', 'video', 'pdf'].includes(pk)),
+    isTextEditorTab,
+    actions: {
+      showView: (view) => activateSidebarView(view),
+      toggleSidebar: () => {
+        if (state.isNarrow) {
+          if (state.tabs.length > 0) {
+            state.narrowMode = state.narrowMode === 'sidebar' ? 'viewer' : 'sidebar';
+          }
+        } else {
+          state.sidebarCollapsed = !state.sidebarCollapsed;
+        }
+        renderAll();
+      },
+      toggleTerminal: () => terminalCtrl.toggleDrawer(),
+      togglePrivacy: () => togglePrivacyMode(),
+      quickOpen: () => openQuickOpen(),
+      newUntitledFile: () => codeEditorCtrl.openUntitledTab(),
+      saveActiveTab: () => codeEditorCtrl.saveActiveTab(),
+      saveAllTabs: () => codeEditorCtrl.saveAllDirtyTabs(),
+      openFolder: () => openNativeFolder('replace'),
+      switchFolder: () => openFolderPicker(null, 'folderPicker'),
+      addFolderToWorkspace: () => openFolderPicker(null, 'folderAdder'),
+      revealActiveFile: () => {
+        if (activeTab?.workspace && activeTab?.relPath) {
+          revealInFinder(`${activeTab.workspace}/${activeTab.relPath}`);
+        }
+      },
+      closeActiveTab: () => activeTab && closeTab(activeTab.key),
+      closeOtherTabs: () => {
+        if (!activeTab) return;
+        closeTabsBatch(selectTabKeysToClose(state.tabs, 'others', activeTab.key, (t) => codeEditorCtrl.isTabDirty(t)));
+      },
+      closeAllTabs: () => {
+        closeTabsBatch(selectTabKeysToClose(state.tabs, 'all', state.activeTabKey, (t) => codeEditorCtrl.isTabDirty(t)));
+      },
+      toggleWordWrap: () => codeEditorCtrl.toggleWordWrap(),
+      findInFile: () => codeEditorCtrl.openFindInEditor({ withReplace: false }),
+      replaceInFile: () => codeEditorCtrl.openFindInEditor({ withReplace: true }),
+      goToLine: () => codeEditorCtrl.openGoToLineInEditor(),
+      formatDocument: () => codeEditorCtrl.runEditorAction('editor.action.formatDocument'),
+      togglePreview: () => {
+        if (!activeTab || !pk || ['image', 'audio', 'video', 'pdf'].includes(pk)) return;
+        activeTab.previewMode = !activeTab.previewMode;
+        if (activeTab.previewMode) activeTab.splitPreview = false;
+        renderViewer();
+        renderStatusBar();
+        scheduleUiSessionSave();
+      },
+      toggleSplitPreview: () => {
+        if (!activeTab || !pk || ['image', 'audio', 'video', 'pdf'].includes(pk)) return;
+        activeTab.splitPreview = !activeTab.splitPreview;
+        if (activeTab.splitPreview) activeTab.previewMode = false;
+        renderViewer();
+        renderStatusBar();
+        scheduleUiSessionSave();
+        codeEditorCtrl.relayout({ forceRedraw: true });
+      },
+      attachToChat: () => attachActiveTabToChat(),
+      searchInFiles: (replace) => searchCtrl.focusSearch({ replace: Boolean(replace) }),
+      refreshWorkspace: () => {
+        state.gitLogByWs.clear();
+        refreshWorkspace();
+      },
+      openBranchPicker: () => gitWs && openBranchPicker(gitWs),
+      cloneRepo: () => openCloneRepoPalette(),
+      newApiRequest: () => {
+        activateSidebarView('api');
+        apiCtrl.openNewRequestTab();
+      },
+      newApiWs: () => {
+        activateSidebarView('api');
+        apiCtrl.openNewWsTab();
+      },
+      refreshDb: () => {
+        activateSidebarView('db');
+        dbCtrl.refresh({ silent: false });
+      },
+      refreshServices: () => {
+        activateSidebarView('services');
+        servicesCtrl.refresh({ silent: false });
+      },
+      newTerminal: () => terminalCtrl.openTerminal({ kind: 'local', forceNew: true }),
+      monitorTerminals: () => termMonitorCtrl.openTerminalMonitorTab(),
+      openSettings: () => settingsCtrl.openSettingsTab(),
+      setTheme: (theme) => settingsCtrl.updateSetting('theme', theme),
+      checkUpdates: () => checkForUpdates({ force: true, silent: false }),
+      reloadPlugin: () => reloadPlugin({ rebuild: true, restartServer: true }),
+    },
+  });
+
+  state.paletteMode = 'commands';
+  state.paletteCommands = { items, shown: [] };
+  state.paletteActiveIndex = 0;
+  showPaletteBackdrop();
+  const input = $('paletteInput');
+  input.value = initialQuery;
+  input.placeholder = 'Type a command…';
+  renderCommandPaletteList();
+  input.focus();
+}
+
+function renderCommandPaletteList() {
+  const cmdState = state.paletteCommands;
+  if (!cmdState) return;
+  const shown = filterCommandItems(cmdState.items, $('paletteInput').value);
+  cmdState.shown = shown;
+  if (state.paletteActiveIndex >= shown.length) state.paletteActiveIndex = 0;
+  const listEl = $('paletteList');
+  listEl.innerHTML = shown.length
+    ? shown
+        .map(
+          (it, i) =>
+            `<button type="button" class="palette-row ${i === state.paletteActiveIndex ? 'active' : ''}" data-cmd-idx="${i}"><span><span class="status-muted">${esc(it.category)}:</span> ${esc(it.label)}</span>${it.shortcut ? `<span class="palette-sub">${esc(it.shortcut)}</span>` : ''}</button>`,
+        )
+        .join('')
+    : '<div class="sidebar-empty">No matching commands.</div>';
+  listEl.querySelector('.palette-row.active')?.scrollIntoView({ block: 'nearest' });
+  listEl.onclick = (e) => {
+    const row = e.target.closest('[data-cmd-idx]');
+    if (row) chooseCommandPaletteItem(Number(row.dataset.cmdIdx));
+  };
+}
+
+function chooseCommandPaletteItem(idx) {
+  const cmd = state.paletteCommands?.shown?.[idx];
+  if (!cmd) return;
+  closePalette();
+  state.paletteCommands = null;
+  cmd.run?.();
+}
+
 function choosePick(idx) {
   const pick = state.palettePick;
   const it = pick?.shown?.[idx];
@@ -5803,7 +6198,7 @@ async function openQuickOpen() {
   showPaletteBackdrop();
   const input = $('paletteInput');
   input.value = '';
-  input.placeholder = 'Search files by name…';
+  input.placeholder = 'Search files by name (type > for commands)…';
   $('paletteList').innerHTML = '<div class="sidebar-empty">Indexing project files…</div>';
   input.focus();
 
@@ -5824,7 +6219,12 @@ async function openQuickOpen() {
 }
 
 function renderQuickOpenList() {
-  const q = $('paletteInput').value.trim().toLowerCase();
+  const raw = $('paletteInput').value;
+  if (raw.trimStart().startsWith('>')) {
+    openCommandPalette(raw.replace(/^\s*>+/, ''));
+    return;
+  }
+  const q = raw.trim().toLowerCase();
   const files = state.quickFilesCache || [];
   const filtered = q
     ? files.filter((f) => f.relPath.toLowerCase().includes(q) || (f.dir && f.dir.toLowerCase().includes(q))).slice(0, 60)
@@ -6154,31 +6554,7 @@ function wireEvents() {
   window.addEventListener('blur', () => closeContextMenu(), { signal: windowAbort.signal });
 
   document.querySelectorAll('.activity-btn[data-view]').forEach((btn) => {
-    btn.onclick = () => {
-      const targetView = btn.dataset.view;
-      if (state.isNarrow) {
-        if (state.narrowMode === 'viewer' || state.activeView !== targetView) {
-          state.activeView = targetView;
-          state.sidebarCollapsed = false;
-          state.narrowMode = 'sidebar';
-        } else if (state.tabs.length > 0) {
-          state.narrowMode = 'viewer';
-        }
-      } else if (state.activeView === targetView && !state.sidebarCollapsed) {
-        state.sidebarCollapsed = true;
-      } else {
-        state.activeView = targetView;
-        state.sidebarCollapsed = false;
-      }
-      renderAll();
-      if (state.activeView === 'vpn' && !state.sidebarCollapsed) {
-        vpnCtrl.refresh({ silent: true, ensureMenuBar: true });
-      } else if (state.activeView === 'search' && !state.sidebarCollapsed && state.searchQuery.trim() && !state.searchResult && !state.searchLoading) {
-        searchCtrl.run({ addHistory: false });
-      } else if (state.activeView === 'git' && !state.sidebarCollapsed && state.gitGraphOpen && state.gitGraphWs && !state.gitLogByWs.has(state.gitGraphWs)) {
-        loadGitLog(state.gitGraphWs);
-      }
-    };
+    btn.onclick = () => activateSidebarView(btn.dataset.view, { toggleIfActive: true });
   });
 
   terminalCtrl.mount();
@@ -6263,7 +6639,10 @@ function wireEvents() {
         items.push({
           label: 'Hard Reload View Frame',
           onClick: () => {
-            saveReloadWorkspacesHint(state.userPinned || state.isGlobalView ? state.workspaces : []);
+            saveReloadHint({
+              workspaces: state.userPinned || state.isGlobalView ? state.workspaces : [],
+              openSettings: state.activeTabKey === 'settings',
+            });
             window.location.reload();
           },
         });
@@ -6347,7 +6726,10 @@ function wireEvents() {
     if (e.target === $('paletteBackdrop')) closePalette();
   };
   $('paletteInput').oninput = () => {
-    if (state.paletteMode === 'pick') {
+    if (state.paletteMode === 'commands') {
+      state.paletteActiveIndex = 0;
+      renderCommandPaletteList();
+    } else if (state.paletteMode === 'pick') {
       state.paletteActiveIndex = 0;
       renderPickList();
     } else if (state.paletteMode === 'quickOpen') {
@@ -6368,6 +6750,22 @@ function wireEvents() {
   $('paletteInput').onkeydown = async (e) => {
     if (e.key === 'Escape') {
       closePalette();
+      return;
+    }
+    if (state.paletteMode === 'commands') {
+      const n = state.paletteCommands?.shown?.length || 0;
+      if (e.key === 'ArrowDown' && n) {
+        e.preventDefault();
+        state.paletteActiveIndex = (state.paletteActiveIndex + 1) % n;
+        renderCommandPaletteList();
+      } else if (e.key === 'ArrowUp' && n) {
+        e.preventDefault();
+        state.paletteActiveIndex = (state.paletteActiveIndex - 1 + n) % n;
+        renderCommandPaletteList();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        chooseCommandPaletteItem(state.paletteActiveIndex);
+      }
       return;
     }
     if (state.paletteMode === 'pick') {
@@ -6471,6 +6869,17 @@ function wireEvents() {
   window.addEventListener('keydown', (e) => {
     const mod = e.metaKey || e.ctrlKey;
     const key = e.key.toLowerCase();
+    const inTerminal = Boolean(
+      e.target?.closest?.('#terminalDrawer, .ssh-term-host') ||
+        document.activeElement?.closest?.('#terminalDrawer, .ssh-term-host'),
+    );
+    if (isCommandPaletteShortcut(e, { inTerminal })) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (state.paletteMode === 'commands') closePalette();
+      else openCommandPalette();
+      return;
+    }
     // Terminal Find (Cmd+F on macOS, Ctrl+F on Windows/Linux)
     if (isTerminalFindShortcut(e, IS_MAC)) {
       const inDrawer = Boolean(
@@ -6661,9 +7070,10 @@ function wireEvents() {
     } else if (mod && e.shiftKey && key === 'v') {
       const activeTab = state.tabs.find((t) => t.key === state.activeTabKey);
       const pk = activeTab?.kind === 'file' ? getPreviewKind(activeTab.relPath, activeTab.data) : null;
-      if (pk && pk !== 'image') {
+      if (pk && !['image', 'audio', 'video', 'pdf'].includes(pk)) {
         e.preventDefault();
         activeTab.previewMode = !activeTab.previewMode;
+        if (activeTab.previewMode) activeTab.splitPreview = false;
         renderViewer();
         renderStatusBar();
         scheduleUiSessionSave();
@@ -6781,7 +7191,8 @@ function wireTooltips() {
 wireEvents();
 
 let appConnected = false;
-let pendingReloadWorkspaces = consumeReloadWorkspacesHint();
+const initialReloadHint = consumeReloadHint();
+let pendingReloadWorkspaces = initialReloadHint?.workspaces?.length ? initialReloadHint.workspaces : null;
 
 async function restoreReloadedWorkspacesIfNeeded() {
   if (!pendingReloadWorkspaces?.length || state.workspaces.length > 0) return false;
@@ -6906,6 +7317,12 @@ async function boot() {
     renderAll();
     clearTimeout(fallbackReveal);
     revealWorkbench();
+    if (initialReloadHint?.openSettings && state.activeTabKey !== 'settings') {
+      settingsCtrl.openSettingsTab();
+    }
+    if (initialReloadHint?.notice) {
+      showToast(initialReloadHint.notice, initialReloadHint.noticeType || 'success');
+    }
     vpnCtrl.refresh({
       silent: true,
       ensureMenuBar: state.activeView === 'vpn' && !state.sidebarCollapsed,
@@ -6981,10 +7398,14 @@ async function boot() {
     };
     scheduleUiPull();
     // Switching back to a conversation: the pointer entering this panel is the earliest signal
-    document.documentElement.addEventListener('pointerenter', () => {
-      pullUiSession({ minIntervalMs: 500 });
-      gitUi.checkPending();
-    });
+    document.documentElement.addEventListener(
+      'pointerenter',
+      () => {
+        pullUiSession({ minIntervalMs: 500 });
+        gitUi.checkPending();
+      },
+      { signal: windowAbort.signal },
+    );
     window.addEventListener('blur', flushUiSessionSave, { signal: windowAbort.signal });
     window.addEventListener('pagehide', flushUiSessionSave, { signal: windowAbort.signal });
     document.addEventListener('visibilitychange', () => {

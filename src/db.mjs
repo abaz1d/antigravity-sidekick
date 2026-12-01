@@ -1,7 +1,12 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
+import { userInfo } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { createHostVerifier } from './known_hosts.mjs';
+import { buildAuthConfig } from './sftp.mjs';
+import { validateHostFields } from './ssh_hosts.mjs';
 import {
   SAFE_KEYCHAIN_ID_RE,
   deleteKeychainSecret,
@@ -1011,7 +1016,83 @@ export function sanitizeConnection(conn) {
     hasPassword: Boolean(conn.hasPassword),
     readOnly: Boolean(conn.readOnly),
     envTag: conn.envTag || '',
+    sshHostId: conn.sshHostId || '',
   };
+}
+
+export function parseSqlImportData(format, rawText, maxRows = 2000) {
+  const raw = String(rawText || '').replace(/^\uFEFF/, '');
+  if (!raw.trim()) throw new Error('Import content is empty.');
+  if (format === 'json') {
+    const trimmed = raw.trim();
+    let docs;
+    if (trimmed.startsWith('[')) {
+      const parsed = JSON.parse(trimmed);
+      if (!Array.isArray(parsed)) throw new Error('JSON import must be an array of row objects.');
+      docs = parsed;
+    } else if (trimmed.startsWith('{') && !trimmed.includes('\n{')) {
+      docs = [JSON.parse(trimmed)];
+    } else {
+      docs = trimmed
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+    }
+    const rows = docs.filter((d) => d && typeof d === 'object' && !Array.isArray(d));
+    if (!rows.length) throw new Error('No valid JSON objects found.');
+    if (rows.length > maxRows) throw new Error(`Import capped at ${maxRows} rows per batch.`);
+    const colSet = new Set();
+    for (const r of rows) for (const k of Object.keys(r)) colSet.add(k);
+    return { columns: [...colSet], rows };
+  }
+
+  // CSV / TSV / semicolon-delimited
+  const firstLine = raw.split(/\r?\n/, 1)[0] || '';
+  const delim = firstLine.includes('\t') ? '\t' : !firstLine.includes(',') && firstLine.includes(';') ? ';' : ',';
+  const grid = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (raw[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else inQuotes = false;
+      } else cell += ch;
+      continue;
+    }
+    if (ch === '"') inQuotes = true;
+    else if (ch === delim) {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && raw[i + 1] === '\n') i++;
+      row.push(cell);
+      cell = '';
+      if (row.length > 1 || row[0] !== '') grid.push(row);
+      row = [];
+      if (grid.length > maxRows + 1) throw new Error(`Import capped at ${maxRows} rows per batch.`);
+    } else cell += ch;
+  }
+  if (cell !== '' || row.length > 0) {
+    row.push(cell);
+    if (row.length > 1 || row[0] !== '') grid.push(row);
+  }
+  if (grid.length < 2) throw new Error('CSV must include a header row and at least one data row.');
+  const headers = grid[0].map((h) => String(h || '').trim());
+  if (!headers.some(Boolean)) throw new Error('CSV header row has no column names.');
+  const rows = grid.slice(1).map((r) => {
+    const obj = {};
+    for (let c = 0; c < headers.length; c++) {
+      if (headers[c]) obj[headers[c]] = r[c] ?? '';
+    }
+    return obj;
+  });
+  return { columns: headers.filter(Boolean), rows };
 }
 
 // ---- Import parsers (pgAdmin servers.json, DBeaver data-sources.json, URI lines) ----
@@ -1286,6 +1367,9 @@ export class DbConnectionStore {
       sslRejectUnauthorized: Boolean(spec.sslRejectUnauthorized),
       filePath: spec.filePath,
       ...(spec.driver === 'mongodb' ? { srv: Boolean(spec.srv), options: spec.options || '' } : {}),
+      ...(spec.driver !== 'sqlite' && input.sshHostId && SAFE_ID_RE.test(String(input.sshHostId))
+        ? { sshHostId: String(input.sshHostId) }
+        : {}),
       hasPassword,
     };
 
@@ -1611,8 +1695,10 @@ export function splitMongoScript(text) {
 }
 
 export class DbManager {
-  constructor(store) {
+  constructor(store, { hostStore = null, knownHostsFile = null } = {}) {
     this.store = store;
+    this.hostStore = hostStore;
+    this.knownHostsFile = knownHostsFile;
     this.envCache = new Map(); // id -> full discovered connection (with sourceFile)
     this.activeClients = new Map(); // id -> { driver, client, timer, connectedAt }
     this._connecting = new Map(); // id -> in-flight connect promise
@@ -1729,9 +1815,124 @@ export class DbManager {
     entry.timer.unref?.();
   }
 
+  async _openSshTunnel(conn) {
+    if (!conn.sshHostId) return null;
+    if (conn.driver === 'sqlite') throw new Error('SSH tunnels are not applicable to SQLite files.');
+    if (conn.driver === 'mongodb' && conn.srv) {
+      throw new Error('SSH tunnel cannot be used with MongoDB +srv DNS seed lists. Use a direct host:port instead.');
+    }
+    const host = this.hostStore?.findById?.(conn.sshHostId);
+    if (!host) throw new Error(`SSH tunnel host "${conn.sshHostId}" was not found.`);
+    const clean = validateHostFields({ ...host, proxyJump: '' });
+    const defaultPort = conn.driver === 'mysql' ? 3306 : conn.driver === 'redis' ? 6379 : conn.driver === 'mongodb' ? 27017 : 5432;
+    const rawHost = String(conn.host || '127.0.0.1').split(',')[0].trim();
+    const hostPortMatch = rawHost.match(/^(.+):(\d+)$/);
+    const targetHost = hostPortMatch ? hostPortMatch[1] : rawHost || '127.0.0.1';
+    const targetPort = Number(conn.port) || (hostPortMatch ? Number(hostPortMatch[2]) : defaultPort);
+
+    const { Client } = await import('ssh2');
+    const check = createHostVerifier(
+      clean.hostname,
+      clean.port,
+      this.knownHostsFile ? { file: this.knownHostsFile } : {},
+    );
+    const sshCfg = {
+      host: clean.hostname,
+      port: clean.port,
+      username: clean.username || userInfo().username,
+      readyTimeout: PG_CONNECT_TIMEOUT_MS,
+      hostVerifier: check.verifier,
+      ...buildAuthConfig(clean, host),
+    };
+    const ssh = new Client();
+    await new Promise((resolvePromise, reject) => {
+      const onErr = (err) => {
+        const msg =
+          check.result.message && check.result.status !== 'known' && check.result.status !== 'added'
+            ? check.result.message
+            : err.message;
+        reject(new Error(`SSH tunnel ${clean.hostname}:${clean.port}: ${msg}`));
+      };
+      ssh.once('ready', () => {
+        ssh.off('error', onErr);
+        ssh.on('error', () => {});
+        resolvePromise();
+      });
+      ssh.once('error', onErr);
+      ssh.connect(sshCfg);
+    });
+
+    const sockets = new Set();
+    const server = net.createServer((sock) => {
+      sockets.add(sock);
+      sock.once('close', () => sockets.delete(sock));
+      sock.on('error', () => {});
+      ssh.forwardOut('127.0.0.1', 0, targetHost, targetPort, (err, stream) => {
+        if (err) {
+          sock.destroy();
+          return;
+        }
+        stream.on('error', () => sock.destroy());
+        sock.pipe(stream).pipe(sock);
+      });
+    });
+
+    try {
+      await new Promise((resolvePromise, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          server.off('error', reject);
+          resolvePromise();
+        });
+      });
+    } catch (err) {
+      try {
+        ssh.end();
+      } catch {}
+      throw err;
+    }
+
+    const addr = server.address();
+    const localPort = typeof addr === 'object' && addr ? addr.port : 0;
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      for (const s of sockets) {
+        try {
+          s.destroy();
+        } catch {}
+      }
+      sockets.clear();
+      try {
+        server.close();
+      } catch {}
+      try {
+        ssh.end();
+      } catch {}
+    };
+    ssh.once('close', close);
+    return {
+      host: '127.0.0.1',
+      port: localPort,
+      closed: () => closed,
+      close,
+    };
+  }
+
+  _tunneledConn(conn, tunnel) {
+    if (!tunnel) return conn;
+    return {
+      ...conn,
+      host: tunnel.host,
+      port: tunnel.port,
+      ...(conn.driver === 'mongodb' ? { srv: false } : {}),
+    };
+  }
+
   async _connectDedup(connId, driver, isAlive, openFn) {
     const existing = this.activeClients.get(connId);
-    if (existing && existing.driver === driver && isAlive(existing)) {
+    if (existing && existing.driver === driver && (!existing.tunnel || !existing.tunnel.closed()) && isAlive(existing)) {
       this._touchIdleTimer(connId);
       return existing.client;
     }
@@ -1778,17 +1979,26 @@ export class DbManager {
 
   async _getPgClient(conn) {
     return this._connectDedup(conn.id, 'postgres', (e) => !e.broken, async () => {
-      const client = await this._openPgClient(conn);
-      const entry = { driver: 'postgres', client, timer: null, broken: false, connectedAt: Date.now() };
+      const tunnel = await this._openSshTunnel(conn);
+      let client;
+      try {
+        client = await this._openPgClient(this._tunneledConn(conn, tunnel));
+      } catch (err) {
+        tunnel?.close();
+        throw err;
+      }
+      const entry = { driver: 'postgres', client, tunnel, timer: null, broken: false, connectedAt: Date.now() };
       client.on('error', () => {
         entry.broken = true;
         if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
         if (entry.timer) clearTimeout(entry.timer);
+        tunnel?.close();
       });
       client.on('end', () => {
         entry.broken = true;
         if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
         if (entry.timer) clearTimeout(entry.timer);
+        tunnel?.close();
       });
       return entry;
     });
@@ -1849,17 +2059,26 @@ export class DbManager {
 
   async _getMysqlClient(conn) {
     return this._connectDedup(conn.id, 'mysql', (e) => !e.broken, async () => {
-      const client = await this._openMysqlClient(conn, { multipleStatements: true });
-      const entry = { driver: 'mysql', client, timer: null, broken: false, connectedAt: Date.now() };
+      const tunnel = await this._openSshTunnel(conn);
+      let client;
+      try {
+        client = await this._openMysqlClient(this._tunneledConn(conn, tunnel), { multipleStatements: true });
+      } catch (err) {
+        tunnel?.close();
+        throw err;
+      }
+      const entry = { driver: 'mysql', client, tunnel, timer: null, broken: false, connectedAt: Date.now() };
       client.on('error', () => {
         entry.broken = true;
         if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
         if (entry.timer) clearTimeout(entry.timer);
+        tunnel?.close();
       });
       client.on('end', () => {
         entry.broken = true;
         if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
         if (entry.timer) clearTimeout(entry.timer);
+        tunnel?.close();
       });
       return entry;
     });
@@ -1867,23 +2086,31 @@ export class DbManager {
 
   async _getRedisClient(conn) {
     return this._connectDedup(conn.id, 'redis', (e) => !e.broken && !e.client.closed, async () => {
+      const tunnel = await this._openSshTunnel(conn);
+      const target = this._tunneledConn(conn, tunnel);
       const client = new RedisClient({
-        host: conn.host || '127.0.0.1',
-        port: conn.port || 6379,
-        username: conn.username || '',
-        password: conn.password ?? '',
-        database: conn.database || '0',
-        tls: Boolean(conn.ssl),
-        rejectUnauthorized: Boolean(conn.sslRejectUnauthorized),
+        host: target.host || '127.0.0.1',
+        port: target.port || 6379,
+        username: target.username || '',
+        password: target.password ?? '',
+        database: target.database || '0',
+        tls: Boolean(target.ssl),
+        rejectUnauthorized: Boolean(target.sslRejectUnauthorized),
         timeoutMs: PG_CONNECT_TIMEOUT_MS,
       });
-      const entry = { driver: 'redis', client, timer: null, broken: false, connectedAt: Date.now() };
+      const entry = { driver: 'redis', client, tunnel, timer: null, broken: false, connectedAt: Date.now() };
       client.onError = () => {
         entry.broken = true;
         if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
         if (entry.timer) clearTimeout(entry.timer);
+        tunnel?.close();
       };
-      await client.connect();
+      try {
+        await client.connect();
+      } catch (err) {
+        tunnel?.close();
+        throw err;
+      }
       return entry;
     });
   }
@@ -1891,25 +2118,30 @@ export class DbManager {
   async _getMongoClient(conn) {
     const mongo = await loadMongoModule();
     const client = await this._connectDedup(conn.id, 'mongodb', (e) => !e.broken, async () => {
+      const tunnel = await this._openSshTunnel(conn);
+      const target = this._tunneledConn(conn, tunnel);
       const opts = {
         serverSelectionTimeoutMS: PG_CONNECT_TIMEOUT_MS,
         connectTimeoutMS: PG_CONNECT_TIMEOUT_MS,
         appName: 'sidekick',
         maxPoolSize: 4,
         ignoreUndefined: true,
+        ...(tunnel ? { directConnection: true } : {}),
       };
-      if (conn.ssl && conn.sslRejectUnauthorized === false) opts.tlsAllowInvalidCertificates = true;
-      const c = new mongo.MongoClient(buildMongoUri(conn), opts);
+      if (target.ssl && target.sslRejectUnauthorized === false) opts.tlsAllowInvalidCertificates = true;
+      const c = new mongo.MongoClient(buildMongoUri(target), opts);
       try {
         await c.connect();
       } catch (err) {
         await c.close().catch(() => {});
+        tunnel?.close();
         throw new Error(friendlyMongoError(err));
       }
-      const entry = { driver: 'mongodb', client: c, timer: null, broken: false, connectedAt: Date.now() };
+      const entry = { driver: 'mongodb', client: c, tunnel, timer: null, broken: false, connectedAt: Date.now() };
       c.on?.('topologyClosed', () => {
         entry.broken = true;
         if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
+        tunnel?.close();
       });
       return entry;
     });
@@ -1935,6 +2167,10 @@ export class DbManager {
       else if (entry.driver === 'sqlite' || entry.driver === 'redis') entry.client.close();
     } catch {
       // Ignore close errors
+    } finally {
+      try {
+        entry.tunnel?.close();
+      } catch {}
     }
     return { disconnected: true };
   }
@@ -1951,20 +2187,23 @@ export class DbManager {
     const conn = this._resolveConnection(connId, workspaces);
     if (conn.driver !== 'redis') throw new Error('MONITOR is only supported for Redis connections.');
     const sessionId = `rmon_${this._monitorSeq++}_${Date.now().toString(36)}`;
+    const tunnel = await this._openSshTunnel(conn);
+    const target = this._tunneledConn(conn, tunnel);
     const client = new RedisClient({
-      host: conn.host || '127.0.0.1',
-      port: conn.port || 6379,
-      username: conn.username || '',
-      password: conn.password ?? '',
+      host: target.host || '127.0.0.1',
+      port: target.port || 6379,
+      username: target.username || '',
+      password: target.password ?? '',
       database: '0',
-      tls: Boolean(conn.ssl),
-      rejectUnauthorized: Boolean(conn.sslRejectUnauthorized),
+      tls: Boolean(target.ssl),
+      rejectUnauthorized: Boolean(target.sslRejectUnauthorized),
       timeoutMs: PG_CONNECT_TIMEOUT_MS,
     });
     const session = {
       id: sessionId,
       connId: conn.id,
       client,
+      tunnel,
       status: 'running',
       error: null,
       events: [],
@@ -1979,6 +2218,9 @@ export class DbManager {
         try {
           session.client?.close();
         } catch {}
+        try {
+          session.tunnel?.close();
+        } catch {}
       }, 60_000);
       session.idleTimer.unref?.();
     };
@@ -1989,6 +2231,9 @@ export class DbManager {
         session.status = 'stopped';
         session.error = err?.message || 'Redis monitor connection closed.';
       }
+      try {
+        session.tunnel?.close();
+      } catch {}
     };
     client.onMonitorLine = (line) => {
       const parsed = parseMonitorLine(line);
@@ -2005,6 +2250,9 @@ export class DbManager {
     } catch (err) {
       try {
         client.close();
+      } catch {}
+      try {
+        tunnel?.close();
       } catch {}
       throw err;
     }
@@ -2038,6 +2286,9 @@ export class DbManager {
     session.status = 'stopped';
     try {
       session.client?.close();
+    } catch {}
+    try {
+      session.tunnel?.close();
     } catch {}
     this._redisMonitors.delete(sessionId);
     return { sessionId, status: 'stopped' };
@@ -3129,8 +3380,13 @@ export class DbManager {
     }
 
     if (conn.driver === 'mysql') {
+      let roTunnel = null;
+      if (readOnly && conn.sshHostId) roTunnel = await this._openSshTunnel(conn);
       const client = readOnly
-        ? await this._openMysqlClient(conn, { multipleStatements: false })
+        ? await this._openMysqlClient(this._tunneledConn(conn, roTunnel), { multipleStatements: false }).catch((err) => {
+            roTunnel?.close();
+            throw err;
+          })
         : await this._getMysqlClient(conn);
       const stmts = splitSqlStatements(trimmed);
       let queryText = trimmed;
@@ -3154,7 +3410,10 @@ export class DbManager {
           ? await this._inReadOnlyTxn('mysql', client, runMysql)
           : await runMysql();
       } finally {
-        if (readOnly) await client.end().catch(() => {});
+        if (readOnly) {
+          await client.end().catch(() => {});
+          roTunnel?.close();
+        }
       }
       const isResultSet = Array.isArray(rawRows) && (Array.isArray(rawFields) || rawRows.length === 0 || Array.isArray(rawRows[0]));
       if (isResultSet && Array.isArray(rawFields) && rawFields.length > 0 && !Array.isArray(rawFields[0])) {
@@ -3200,7 +3459,14 @@ export class DbManager {
     }
 
     if (conn.driver === 'postgres') {
-      const client = readOnly ? await this._openPgClient(conn) : await this._getPgClient(conn);
+      let roTunnel = null;
+      if (readOnly && conn.sshHostId) roTunnel = await this._openSshTunnel(conn);
+      const client = readOnly
+        ? await this._openPgClient(this._tunneledConn(conn, roTunnel)).catch((err) => {
+            roTunnel?.close();
+            throw err;
+          })
+        : await this._getPgClient(conn);
       const stmts = splitSqlStatements(trimmed);
       let queryText = trimmed;
       let wrappedLimit = false;
@@ -3222,7 +3488,10 @@ export class DbManager {
           client.query(readOnly ? { text: queryText, values: [], rowMode: 'array' } : { text: queryText, rowMode: 'array' });
         raw = readOnly ? await this._inReadOnlyTxn('postgres', client, runPg) : await runPg();
       } finally {
-        if (readOnly) await client.end().catch(() => {});
+        if (readOnly) {
+          await client.end().catch(() => {});
+          roTunnel?.close();
+        }
       }
       // Multi-statement queries return an array of Result objects; show the last one
       const res = Array.isArray(raw) ? raw[raw.length - 1] : raw;
@@ -4166,6 +4435,132 @@ export class DbManager {
       limit: safeLimit,
       truncated: false,
       truncatedReason: null,
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  async importTableRows(connId, { schema = 'public', table, format = 'csv', rawText = '' }, workspaces = []) {
+    if (!table) throw new Error('Table name is required.');
+    const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver === 'redis' || conn.driver === 'mongodb') {
+      throw new Error('SQL CSV/JSON import is only supported for SQL tables.');
+    }
+    this._assertWritable(conn, 'import rows');
+    const parsed = parseSqlImportData(format, rawText);
+    const ctx = { ...(await this._getEditContext(conn, { schema, table })), table };
+    const colByLower = new Map(ctx.schemaRes.columns.map((c) => [c.name.toLowerCase(), c]));
+    const matchedCols = [];
+    for (const srcCol of parsed.columns) {
+      const target = colByLower.get(String(srcCol).toLowerCase());
+      if (target && !matchedCols.some((m) => m.col.name === target.name)) {
+        matchedCols.push({ srcCol, col: target });
+      }
+    }
+    if (!matchedCols.length) {
+      throw new Error(`None of the input columns (${parsed.columns.join(', ')}) match "${table}".`);
+    }
+
+    const t0 = Date.now();
+    const inserted = await this._inTxn(conn, async () => {
+      let count = 0;
+      for (const rowObj of parsed.rows) {
+        const ph = makePlaceholder(conn.driver);
+        const colNames = [];
+        const params = [];
+        for (const { srcCol, col } of matchedCols) {
+          if (!(srcCol in rowObj)) continue;
+          const rawVal = rowObj[srcCol];
+          colNames.push(ctx.q(col.name));
+          params.push(
+            rawVal === null || rawVal === undefined || (rawVal === '' && col.nullable)
+              ? null
+              : coerceValueForColumn(col, rawVal, conn.driver),
+          );
+        }
+        if (!colNames.length) continue;
+        const placeholders = colNames.map(() => ph.next()).join(', ');
+        const sql = `INSERT INTO ${ctx.qualified} (${colNames.join(', ')}) VALUES (${placeholders})`;
+        await this._execWrite(conn, sql, params, { returning: false });
+        count += 1;
+      }
+      return count;
+    });
+
+    return {
+      connId: conn.id,
+      driver: conn.driver,
+      schema: ctx.targetSchema,
+      table,
+      inserted,
+      matchedColumns: matchedCols.map((m) => m.col.name),
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  async getSchemaDiagram(connId, { schema = '', maxTables = 40 } = {}, workspaces = []) {
+    const conn = this._resolveConnection(connId, workspaces);
+    if (conn.driver === 'redis' || conn.driver === 'mongodb') {
+      throw new Error('ER Diagram is only supported for SQL databases (PostgreSQL, MySQL, SQLite).');
+    }
+    const t0 = Date.now();
+    const cap = Math.max(5, Math.min(Number(maxTables) || 40, 80));
+    const listRes = await this.listTables(conn.id, workspaces);
+    let tables = (listRes.tables || []).filter((t) => t.type !== 'view');
+    if (schema) tables = tables.filter((t) => (t.schema || 'public') === schema);
+    tables = tables.slice(0, cap);
+
+    const nodes = [];
+    const relations = [];
+    const cleanIdent = (s) => String(s || '').replace(/[^A-Za-z0-9_.-]/g, '_');
+
+    for (const t of tables) {
+      const tblSchema = t.schema || (conn.driver === 'sqlite' ? 'main' : 'public');
+      const [colRes, structRes] = await Promise.all([
+        this.getTableSchema(conn.id, { schema: tblSchema, table: t.name }, workspaces),
+        this.getTableStructure(conn.id, { schema: tblSchema, table: t.name }, workspaces).catch(() => ({ foreignKeys: [] })),
+      ]);
+      nodes.push({
+        schema: tblSchema,
+        name: t.name,
+        columns: (colRes.columns || []).map((c) => ({ name: c.name, type: c.type, pk: Boolean(c.pk) })),
+      });
+      for (const fk of structRes.foreignKeys || []) {
+        relations.push({
+          from: t.name,
+          to: fk.refTable,
+          label: (fk.columns || []).join(', ') || 'fk',
+        });
+      }
+    }
+
+    const lines = ['erDiagram'];
+    const nameSet = new Set(nodes.map((n) => n.name));
+    for (const r of relations) {
+      if (nameSet.has(r.from) && nameSet.has(r.to)) {
+        lines.push(`  ${cleanIdent(r.to)} ||--o{ ${cleanIdent(r.from)} : "${String(r.label || 'fk').replace(/"/g, "'")}"`);
+      }
+    }
+    for (const n of nodes) {
+      const fkCols = new Set(
+        relations.filter((r) => r.from === n.name).flatMap((r) => String(r.label || '').split(',').map((x) => x.trim())),
+      );
+      lines.push(`  ${cleanIdent(n.name)} {`);
+      for (const c of n.columns.slice(0, 12)) {
+        const typeTok = String(c.type || 'text').split(/\s+/)[0].replace(/[^A-Za-z0-9_()]/g, '') || 'text';
+        const keyTag = c.pk ? ' PK' : fkCols.has(c.name) ? ' FK' : '';
+        lines.push(`    ${typeTok} ${cleanIdent(c.name)}${keyTag}`);
+      }
+      lines.push('  }');
+    }
+
+    return {
+      connId: conn.id,
+      driver: conn.driver,
+      tableCount: nodes.length,
+      relationCount: relations.length,
+      tables: nodes,
+      relations,
+      mermaid: lines.join('\n'),
       durationMs: Date.now() - t0,
     };
   }

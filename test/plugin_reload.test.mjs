@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
@@ -126,7 +126,7 @@ test('MCP stdio server serves sidekick_reload_plugin and refreshes snapshot clea
   const rpc = (method, params = {}) =>
     new Promise((resolveMsg, reject) => {
       const id = nextId++;
-      const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method}`)), 10000);
+      const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method}${stderrBuf ? `\nstderr:\n${stderrBuf}` : ''}`)), 10000);
       pending.set(id, (msg) => {
         clearTimeout(timer);
         resolveMsg(msg);
@@ -148,16 +148,49 @@ test('MCP stdio server serves sidekick_reload_plugin and refreshes snapshot clea
         currentWorkspace: proj,
         currentWorkspaces: [proj],
         rebuild: false,
-        restartServer: true,
+        restartServer: false,
         uiSession: { activeView: 'explorer', openFiles: [{ workspace: proj, relPath: 'hello.txt' }] },
       },
     });
     assert.ok(!res.result.isError);
     assert.equal(res.result.structuredContent.rebuilt, false);
-    assert.equal(res.result.structuredContent.restartSupported, false);
+    assert.equal(res.result.structuredContent.restartSupported, true);
     assert.equal(res.result.structuredContent.restartScheduled, false);
     assert.equal(res.result.structuredContent.snapshot.workspace, proj);
     assert.equal(res.result.structuredContent.snapshot.uiSession.activeView, 'explorer');
+
+    // Triggering restartServer: true performs an in-process reload even without ANTIGRAVITY_CSRF_TOKEN
+    const restartRes = await rpc('tools/call', {
+      name: 'sidekick_reload_plugin',
+      arguments: {
+        currentWorkspace: proj,
+        currentWorkspaces: [proj],
+        rebuild: false,
+        restartServer: true,
+      },
+    });
+    assert.ok(!restartRes.result.isError);
+    assert.equal(restartRes.result.structuredContent.restartSupported, true);
+    assert.equal(restartRes.result.structuredContent.restartScheduled, true);
+    assert.equal(restartRes.result.structuredContent.restartMode, 'in-process');
+    const prevInstanceId = restartRes.result.structuredContent.instanceId;
+    assert.ok(prevInstanceId);
+
+    let nextInstanceId = null;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const settingsRes = await rpc('tools/call', {
+        name: 'sidekick_settings',
+        arguments: { action: 'get' },
+      });
+      const id = settingsRes?.result?.structuredContent?.instanceId;
+      if (id && id !== prevInstanceId) {
+        nextInstanceId = id;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(nextInstanceId && nextInstanceId !== prevInstanceId, 'in-process reload must swap to a new server instanceId');
 
     // Record proj in recentWorkspaces, then verify global left-bar open_sidekick({}) starts empty
     await rpc('tools/call', {
@@ -322,5 +355,120 @@ test('checkPluginUpdate and applyPluginUpdate detect remote commits, guard dirty
   } finally {
     clearUpdateCheckCache();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('in-process reload picks up edited backend code on disk and survives syntax errors safely', async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'sk-hotreload-'));
+  const dataDir = join(sandbox, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  cpSync(join(PROJECT_ROOT, 'src'), join(sandbox, 'src'), { recursive: true });
+  mkdirSync(join(sandbox, 'dist'), { recursive: true });
+  writeFileSync(join(sandbox, 'dist', 'app.html'), '<html><body>v1</body></html>\n', 'utf-8');
+  writeFileSync(join(sandbox, 'package.json'), readFileSync(join(PROJECT_ROOT, 'package.json'), 'utf-8'));
+  symlinkSync(join(PROJECT_ROOT, 'node_modules'), join(sandbox, 'node_modules'));
+
+  const child = spawn(process.execPath, [join(sandbox, 'src/server.mjs'), '--data-dir', dataDir], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, ANTIGRAVITY_CSRF_TOKEN: '' },
+  });
+  let stderrBuf = '';
+  child.stderr.on('data', (d) => {
+    stderrBuf += d.toString('utf-8');
+  });
+
+  const pending = new Map();
+  let buf = '';
+  child.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf-8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+
+  let nextId = 1;
+  const rpc = (method, params = {}) =>
+    new Promise((resolveMsg, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method}${stderrBuf ? `\nstderr:\n${stderrBuf}` : ''}`)), 10000);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolveMsg(msg);
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'hotreload-test', version: '0.1.0' },
+    });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+    const beforeUi = await rpc('tools/call', { name: 'sidekick_ui_bundle', arguments: {} });
+    assert.match(beforeUi.result.structuredContent.html, /v1/);
+    const id1 = beforeUi.result.structuredContent.instanceId;
+
+    // Modify backend code (server.mjs) AND UI bundle on disk while server stays running
+    const serverPath = join(sandbox, 'src', 'server.mjs');
+    const origServer = readFileSync(serverPath, 'utf-8');
+    writeFileSync(
+      serverPath,
+      origServer.replace('Sidekick UI bundle (${html.length} chars)', 'Reloaded UI v2 (${html.length} chars)'),
+      'utf-8',
+    );
+    writeFileSync(join(sandbox, 'dist', 'app.html'), '<html><body>v2</body></html>\n', 'utf-8');
+
+    const reloadRes = await rpc('tools/call', {
+      name: 'sidekick_reload_plugin',
+      arguments: { rebuild: false, restartServer: true },
+    });
+    assert.equal(reloadRes.result.structuredContent.restartMode, 'in-process');
+
+    let reloadedUi = null;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const candidate = await rpc('tools/call', { name: 'sidekick_ui_bundle', arguments: {} });
+      if (candidate?.result?.structuredContent?.instanceId !== id1) {
+        reloadedUi = candidate;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(reloadedUi, 'server must swap to newly loaded module');
+    assert.match(reloadedUi.result.content[0].text, /^Reloaded UI v2/);
+    assert.match(reloadedUi.result.structuredContent.html, /v2/);
+
+    // Syntax error in edited file must fail reload cleanly without crashing running server
+    writeFileSync(serverPath, 'export function broken( { }\n', 'utf-8');
+    const badReload = await rpc('tools/call', {
+      name: 'sidekick_reload_plugin',
+      arguments: { rebuild: false, restartServer: true },
+    });
+    assert.equal(badReload.result.isError, true);
+
+    const stillAlive = await rpc('tools/call', {
+      name: 'sidekick_settings',
+      arguments: { action: 'get' },
+    });
+    assert.ok(!stillAlive.result.isError);
+    assert.equal(stillAlive.result.structuredContent.instanceId, reloadedUi.result.structuredContent.instanceId);
+  } finally {
+    await new Promise((r) => {
+      if (child.exitCode !== null || child.signalCode !== null) return r();
+      child.once('exit', r);
+      child.kill();
+      setTimeout(r, 1000);
+    });
+    rmSync(sandbox, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });

@@ -170,6 +170,7 @@ test('terminal drawer does not restore all old panes when closed, ignores double
     const wsA = '/proj/app-a';
     const wsB = '/proj/app-b';
 
+    let menuItems = null;
     const ctrl = createTerminalController({
       callTool: async (name, args) => {
         if (name === 'sidekick_term_io') {
@@ -214,6 +215,9 @@ test('terminal drawer does not restore all old panes when closed, ignores double
       getSettings: () => ({}),
       showToast: () => {},
       onStateChange: () => {},
+      openContextMenu: (_anchor, items) => {
+        menuItems = items;
+      },
     });
     ctrl.mount();
 
@@ -267,6 +271,21 @@ test('terminal drawer does not restore all old panes when closed, ignores double
     assert.equal(openCalls, 2);
     assert.equal(ctrl.getCounts().total, 2);
     assert.equal(ctrl.getCounts().groups, 1);
+
+    // Compact terminal dropdown keeps hints short (folder name) with full cwd in title tooltip
+    const compactTabs = document.getElementById('termCompactTabs');
+    const toggleBtn = compactTabs.querySelector('[data-term-list-toggle]');
+    compactTabs.onclick({ target: toggleBtn, stopPropagation() {} });
+    assert.equal(menuItems[0].hint, 'app-a');
+    assert.equal(menuItems[0].title, `zsh — ${wsA}`);
+    // the connector and the active marker are their own columns, not characters inside the label
+    assert.equal(menuItems[0].label, 'zsh');
+    assert.equal(menuItems[0].prefix, '┌');
+    assert.equal(menuItems[0].checked, false);
+    assert.equal(menuItems[1].label, 'zsh');
+    assert.equal(menuItems[1].prefix, '└');
+    assert.equal(menuItems[1].checked, true);
+    assert.equal(menuItems[1].hint, 'app-a');
 
     // Remote sync with empty groups (from another panel closing tabs) detaches local panes
     // and never spawns duplicate sessions from fromRemote

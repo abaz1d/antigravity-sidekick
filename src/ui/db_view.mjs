@@ -15,6 +15,7 @@ import {
   statementAtOffset,
 } from './db_sql_tools.mjs';
 import { createMongoView } from './mongo_view.mjs';
+import { renderMermaidSvg } from './rich_preview.mjs';
 
 const DB_ICONS = {
   add: ci('add'),
@@ -433,6 +434,7 @@ export function createDbController({
   rerenderStatus,
   openContextMenu = null,
   onSessionChange = null,
+  getSshHosts = null,
 }) {
   function openMenu(anchor, items) {
     if (typeof openContextMenu === 'function') {
@@ -672,6 +674,7 @@ export function createDbController({
       options: '',
       readOnly: false,
       envTag: '',
+      sshHostId: '',
       hasPassword: false,
       clearPassword: false,
     };
@@ -700,6 +703,7 @@ export function createDbController({
       options: conn.options || '',
       readOnly: Boolean(conn.readOnly),
       envTag: conn.envTag || '',
+      sshHostId: conn.sshHostId || '',
       hasPassword: Boolean(conn.hasPassword),
       clearPassword: false,
     };
@@ -835,6 +839,7 @@ export function createDbController({
         options: d.driver === 'mongodb' ? String(d.options || '').trim() : undefined,
         readOnly: Boolean(d.readOnly),
         envTag: d.envTag || '',
+        sshHostId: d.driver !== 'sqlite' ? d.sshHostId || '' : '',
         database: d.database.trim(),
         username: d.username.trim(),
         password: d.password || undefined,
@@ -1225,8 +1230,8 @@ export function createDbController({
   }
 
   // ---- Table data editing (pgAdmin-style CRUD) ----
-  function pkFilterForRow(res, ri) {
-    const pkCols = (res?.schemaColumns || []).filter((c) => c.isPk);
+  function pkFilterForRow(res, ri, schemaCols = res?.schemaColumns) {
+    const pkCols = (schemaCols || []).filter((c) => c.isPk);
     if (!pkCols.length) throw new Error('Table has no primary key; rows cannot be edited or deleted from the grid.');
     const row = res.rows[ri];
     if (!row) throw new Error('Row is no longer in view. Refresh and try again.');
@@ -1383,49 +1388,119 @@ export function createDbController({
     return [];
   }
 
-  function requestDeleteRows(tab) {
-    const db = tab.db;
-    const idxs = rowsTargetedForDelete(db);
-    if (!idxs.length || !db.data || blockedByPending(db)) return;
+  function renderConfirmDeleteBarHtml(tableName, confirmDelete) {
+    if (!confirmDelete) return '';
+    const n = confirmDelete.pkFilters.length;
+    const preview = confirmDelete.pkFilters.slice(0, 3).map(describePkFilter).join('; ');
+    return `
+      <div class="db-confirm-bar" role="alertdialog" aria-label="Confirm delete">
+        <span class="db-confirm-icon">${codicon('warning')}</span>
+        <span class="db-confirm-text">Delete ${n} row${n === 1 ? '' : 's'} from <code>${esc(tableName)}</code>?
+          <span class="db-confirm-sub">${esc(preview)}${n > 3 ? ` and ${n - 3} more` : ''}. This action cannot be undone.</span></span>
+        <span class="db-confirm-actions">
+          <button type="button" class="btn-sm primary" id="btnDbConfirmDelete" ${confirmDelete.busy ? 'disabled' : ''}>${confirmDelete.busy ? 'Deleting…' : 'Delete'}</button>
+          <button type="button" class="btn-sm secondary" id="btnDbCancelDelete" ${confirmDelete.busy ? 'disabled' : ''}>Cancel</button>
+        </span>
+      </div>`;
+  }
+
+  function requestRowsDelete({ holder, res, schemaCols }) {
+    const idxs = rowsTargetedForDelete(holder);
+    if (!idxs.length || !res) return false;
     try {
-      const pkFilters = idxs.map((ri) => pkFilterForRow(db.data, ri));
-      db.confirmDelete = { rows: idxs, pkFilters, busy: false };
-      db.editingCell = null;
+      const pkFilters = idxs.map((ri) => pkFilterForRow(res, ri, schemaCols));
+      holder.confirmDelete = { rows: idxs, pkFilters, busy: false };
+      holder.editingCell = null;
       rerenderViewer();
+      return true;
     } catch (err) {
       showToast(err.message, 'error');
+      return false;
     }
   }
 
-  async function performDeleteRows(tab) {
-    const db = tab.db;
-    const pending = db?.confirmDelete;
+  async function performRowsDelete({ holder, connId, schema, table, onSuccess }) {
+    const pending = holder?.confirmDelete;
     if (!pending || pending.busy) return;
     pending.busy = true;
     rerenderViewer();
     try {
       const result = await callTool('sidekick_db', {
         action: 'delete_rows',
-        connId: db.connId,
-        schema: db.schema,
-        table: db.table,
+        connId,
+        schema,
+        table,
         pkFilters: pending.pkFilters,
         workspaces: getWorkspaceList(),
       });
       const n = Number(result?.affected ?? 0);
       const asked = pending.pkFilters.length;
-      db.confirmDelete = null;
-      if (db.rowForm?.mode === 'edit' && pending.rows.includes(db.rowForm.rowIndex)) db.rowForm = null;
-      showToast(n === asked ? `Deleted ${n} row(s) from ${db.table}` : `Deleted ${n} of ${asked} row(s) (others were already gone)`);
-      if (db.data && pending.rows.length >= db.data.rows.length && db.offset > 0) {
-        db.offset = Math.max(0, db.offset - db.limit);
-      }
-      await loadTableTabData(tab);
+      holder.confirmDelete = null;
+      showToast(n === asked ? `Deleted ${n} row(s) from ${table}` : `Deleted ${n} of ${asked} row(s) (others were already gone)`);
+      await onSuccess(pending, result);
     } catch (err) {
       pending.busy = false;
       showToast(`Delete failed: ${err.message}`);
       rerenderViewer();
     }
+  }
+
+  function handleGridRowSelection(e, holder, rows, { onRowDoubleClick } = {}) {
+    if (e.target.closest('[data-row-select-all]')) {
+      if (holder.selectedRows.size === rows.length) holder.selectedRows.clear();
+      else holder.selectedRows = new Set(rows.map((_, i) => i));
+      holder.selectedCell = null;
+      holder.editingCell = null;
+      rerenderViewer();
+      return true;
+    }
+    const rowHead = e.target.closest('[data-row-select]');
+    if (!rowHead) return false;
+    const ri = Number(rowHead.dataset.rowSelect);
+    if (!e.shiftKey && !e.metaKey && !e.ctrlKey && onRowDoubleClick && isDoubleClick(`r:${ri}`)) {
+      onRowDoubleClick(ri);
+      return true;
+    }
+    if (e.shiftKey && holder.rowAnchor != null) {
+      const [a, b] = holder.rowAnchor < ri ? [holder.rowAnchor, ri] : [ri, holder.rowAnchor];
+      if (!(e.metaKey || e.ctrlKey)) holder.selectedRows.clear();
+      for (let i = a; i <= b; i++) holder.selectedRows.add(i);
+    } else if (e.metaKey || e.ctrlKey) {
+      if (holder.selectedRows.has(ri)) holder.selectedRows.delete(ri);
+      else holder.selectedRows.add(ri);
+      holder.rowAnchor = ri;
+    } else {
+      const only = holder.selectedRows.size === 1 && holder.selectedRows.has(ri);
+      holder.selectedRows = only ? new Set() : new Set([ri]);
+      holder.rowAnchor = ri;
+    }
+    holder.selectedCell = null;
+    holder.editingCell = null;
+    rerenderViewer();
+    return true;
+  }
+
+  function requestDeleteRows(tab) {
+    const db = tab.db;
+    if (!db?.data || blockedByPending(db)) return;
+    requestRowsDelete({ holder: db, res: db.data, schemaCols: db.data.schemaColumns });
+  }
+
+  function performDeleteRows(tab) {
+    const db = tab.db;
+    return performRowsDelete({
+      holder: db,
+      connId: db.connId,
+      schema: db.schema,
+      table: db.table,
+      onSuccess: async (pending) => {
+        if (db.rowForm?.mode === 'edit' && pending.rows.includes(db.rowForm.rowIndex)) db.rowForm = null;
+        if (db.data && pending.rows.length >= db.data.rows.length && db.offset > 0) {
+          db.offset = Math.max(0, db.offset - db.limit);
+        }
+        await loadTableTabData(tab);
+      },
+    });
   }
 
   function applyFilters(tab, filters) {
@@ -1509,6 +1584,9 @@ export function createDbController({
           const uri = monaco.Uri.parse(`sidekick-db://query/${encodeURIComponent(tab.key)}.${lang === 'sql' ? 'sql' : 'js'}`);
           const model = monaco.editor.getModel(uri) || monaco.editor.createModel(q.sql || '', lang, uri);
           if (model.getValue() !== (q.sql || '')) model.setValue(q.sql || '');
+          // Attach before creating Monaco so ElementSizeObserver sees live slot geometry.
+          slot.innerHTML = '';
+          slot.appendChild(host);
           const ed = monaco.editor.create(host, {
             model,
             automaticLayout: true,
@@ -1556,8 +1634,10 @@ export function createDbController({
         q.__onRun = onRun;
         q.__onRunAll = onRunAll;
         q.__onFormat = onFormat;
-        slot.innerHTML = '';
-        slot.appendChild(q.__edHost);
+        if (q.__edHost.parentElement !== slot) {
+          slot.innerHTML = '';
+          slot.appendChild(q.__edHost);
+        }
         q.__ed.layout?.();
         return;
       }
@@ -1946,6 +2026,9 @@ export function createDbController({
     q.running = true;
     q.error = null;
     q.selectedCell = null;
+    q.selectedRows = new Set();
+    q.confirmDelete = null;
+    q.rowAnchor = null;
     q.runScope = scope;
     rerenderViewer();
     try {
@@ -2361,6 +2444,23 @@ export function createDbController({
           </label>
           <label class="db-checkbox db-checkbox-inline"><input type="checkbox" id="dbFieldReadOnly" ${d.readOnly ? 'checked' : ''} /> Read-only (block writes)</label>
         </div>
+
+        ${
+          d.driver !== 'sqlite'
+            ? `<label class="hosts-field">
+            <span>SSH Tunnel (optional)</span>
+            <select id="dbFieldSshHost" class="hosts-select">
+              <option value="">Direct (no SSH tunnel)</option>
+              ${(getSshHosts?.() || [])
+                .map(
+                  (h) =>
+                    `<option value="${esc(h.id)}" ${d.sshHostId === h.id ? 'selected' : ''}>${esc(h.label || h.hostname)} (${esc(h.username ? `${h.username}@${h.hostname}` : h.hostname)})</option>`,
+                )
+                .join('')}
+            </select>
+          </label>`
+            : ''
+        }
 
         ${dbState.formError ? `<div class="hosts-error" role="alert">${esc(dbState.formError)}</div>` : ''}
         <div class="hosts-form-actions">
@@ -2792,6 +2892,7 @@ export function createDbController({
     const items = [
       { label: dbState.expandedConns.has(conn.id) ? 'Refresh' : 'Connect', onClick: () => (dbState.expandedConns.has(conn.id) ? loadTablesForConnection(conn.id, { force: true }) : toggleConnection(conn.id)) },
       { label: isRedis ? 'Open Redis CLI' : isMongo ? 'Open Mongo Shell' : 'New SQL Query', onClick: () => openQueryRunner(conn) },
+      ...(!isRedis && !isMongo ? [{ label: 'ER Diagram', onClick: () => openSchemaDiagram(conn) }] : []),
       ...(isRedis
         ? [
             { label: 'Server Info', onClick: () => openRedisInfo(conn) },
@@ -2983,6 +3084,57 @@ export function createDbController({
   function openRedisInfo(conn) {
     const tab = openDbQueryTabInWorkbench(conn, '', { mode: 'info' });
     if (tab?.dbQuery) loadRedisInfoTab(tab);
+  }
+
+  function openSchemaDiagram(conn) {
+    const tab = openDbQueryTabInWorkbench(conn, '', { mode: 'erd' });
+    if (tab?.dbQuery) loadSchemaDiagramTab(tab);
+  }
+
+  async function loadSchemaDiagramTab(tab) {
+    const q = tab.dbQuery;
+    q.running = true;
+    q.error = null;
+    rerenderViewer();
+    try {
+      q.erd = await callTool('sidekick_db', { action: 'schema_diagram', connId: q.connId, workspaces: getWorkspaceList() });
+    } catch (err) {
+      q.error = err.message;
+    } finally {
+      q.running = false;
+      rerenderViewer();
+    }
+  }
+
+  function renderErdTabBody(tab, body, q) {
+    body.classList.add('db-mode');
+    const erd = q.erd;
+    if (!erd) {
+      if (!q.running && !q.error) queueMicrotask(() => loadSchemaDiagramTab(tab));
+      body.innerHTML = q.error
+        ? `<div class="sidebar-empty"><div class="db-err-text">${esc(q.error)}</div><button type="button" class="btn-sm secondary" id="btnDbErdRetry">Retry</button></div>`
+        : '<div class="sidebar-empty">Generating ER diagram…</div>';
+      const retry = body.querySelector('#btnDbErdRetry');
+      if (retry) retry.onclick = () => loadSchemaDiagramTab(tab);
+      return;
+    }
+    const rendered = renderMermaidSvg(erd.mermaid || '');
+    body.innerHTML = `
+      <div class="db-toolbar">
+        <div class="db-toolbar-group">
+          <strong class="db-toolbar-title">${esc(q.connLabel || '')}</strong>
+          <span class="db-page-meta">${erd.tableCount || 0} tables · ${erd.relationCount || 0} relations · ${erd.durationMs ?? 0} ms</span>
+        </div>
+        <div class="db-toolbar-spacer"></div>
+        <div class="db-actionbar">
+          <button type="button" class="btn-sm secondary" id="btnDbErdCopy">Copy Mermaid</button>
+          ${actionBtn({ id: 'btnDbErdRefresh', icon: 'refresh', title: q.running ? 'Loading…' : 'Refresh', disabled: q.running, extraClass: q.running ? 'is-spinning' : '' })}
+        </div>
+      </div>
+      <div class="rich-doc-shell scroller"><div class="md-doc">${rendered.html}</div></div>
+    `;
+    body.querySelector('#btnDbErdRefresh').onclick = () => loadSchemaDiagramTab(tab);
+    body.querySelector('#btnDbErdCopy').onclick = () => copyText(erd.mermaid || '', 'Copied Mermaid erDiagram');
   }
 
   async function loadRedisInfoTab(tab) {
@@ -3323,6 +3475,8 @@ export function createDbController({
       if (envEl) envEl.onchange = () => { d.envTag = envEl.value; };
       const roEl = form.querySelector('#dbFieldReadOnly');
       if (roEl) roEl.onchange = () => { d.readOnly = roEl.checked; };
+      const sshEl = form.querySelector('#dbFieldSshHost');
+      if (sshEl) sshEl.onchange = () => { d.sshHostId = sshEl.value; };
 
       const drv = form.querySelector('#dbFieldDriver');
       if (drv) {
@@ -5014,30 +5168,37 @@ export function createDbController({
           ${actionBtn({ id: 'btnDbTableRefresh', icon: 'refresh', title: tab.loading ? 'Loading…' : 'Refresh', disabled: tab.loading, extraClass: tab.loading ? 'is-spinning' : '' })}
           ${lockedRo ? `<span class="db-ro-badge" title="Read-only connection: editing is disabled">${DB_ICONS.lock}</span>` : ''}
           ${actionBtn({ id: 'btnDbTableOpenSql', icon: 'terminal', title: 'Open in SQL Query' })}
+          ${canInsert && mode === 'data' ? actionBtn({ id: 'btnDbImportRows', icon: 'add', title: 'Import CSV / JSON Rows…', active: Boolean(db.importRowsOpen) }) : ''}
           ${mode === 'data' && res.rows.length > 0 ? actionBtn({ id: 'btnDbExport', icon: 'export', title: 'Export…' }) : ''}
         </div>
       </div>
       ${tab.error ? `<div class="db-banner-error" role="alert">${esc(tab.error)}</div>` : ''}
       ${res.truncatedReason ? `<div class="notice-banner">${esc(res.truncatedReason)}</div>` : ''}
       ${pendingHtml}
+      ${
+        db.importRowsOpen && mode === 'data'
+          ? `
+        <form id="dbSqlImportForm" class="db-confirm-bar" style="flex-direction:column;align-items:stretch;gap:6px" novalidate>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong>Import into ${esc(db.table)}</strong>
+            <select id="selDbSqlImportFmt" class="db-select">
+              <option value="csv" ${(db.importRowsFmt || 'csv') === 'csv' ? 'selected' : ''}>CSV / TSV</option>
+              <option value="json" ${db.importRowsFmt === 'json' ? 'selected' : ''}>JSON / NDJSON</option>
+            </select>
+            <input id="inpDbSqlImportFile" type="file" accept=".csv,.tsv,.json,.ndjson,.txt" />
+            <div style="margin-left:auto;display:flex;gap:6px">
+              <button type="submit" class="btn-sm primary" ${db.importRowsBusy ? 'disabled' : ''}>${db.importRowsBusy ? 'Importing…' : 'Import Rows'}</button>
+              <button type="button" class="btn-sm secondary" id="btnDbSqlImportCancel">Cancel</button>
+            </div>
+          </div>
+          <textarea id="txtDbSqlImport" class="hosts-textarea" rows="4" placeholder="${db.importRowsFmt === 'json' ? '[{"name":"Alice","email":"a@example.com"}]' : 'name,email\nAlice,a@example.com'}" spellcheck="false">${esc(db.importRowsText || '')}</textarea>
+          ${db.importRowsErr ? `<div class="hosts-error" role="alert">${esc(db.importRowsErr)}</div>` : ''}
+        </form>`
+          : ''
+      }
     `;
 
-    let confirmHtml = '';
-    if (mode === 'data' && db.confirmDelete) {
-      const c = db.confirmDelete;
-      const n = c.pkFilters.length;
-      const preview = c.pkFilters.slice(0, 3).map(describePkFilter).join('; ');
-      confirmHtml = `
-        <div class="db-confirm-bar" role="alertdialog" aria-label="Confirm delete">
-          <span class="db-confirm-icon">${codicon('warning')}</span>
-          <span class="db-confirm-text">Delete ${n} row${n === 1 ? '' : 's'} from <code>${esc(db.table)}</code>?
-            <span class="db-confirm-sub">${esc(preview)}${n > 3 ? ` and ${n - 3} more` : ''}. This action cannot be undone.</span></span>
-          <span class="db-confirm-actions">
-            <button type="button" class="btn-sm primary" id="btnDbConfirmDelete" ${c.busy ? 'disabled' : ''}>${c.busy ? 'Deleting…' : 'Delete'}</button>
-            <button type="button" class="btn-sm secondary" id="btnDbCancelDelete" ${c.busy ? 'disabled' : ''}>Cancel</button>
-          </span>
-        </div>`;
-    }
+    const confirmHtml = mode === 'data' ? renderConfirmDeleteBarHtml(db.table, db.confirmDelete) : '';
     const filterHtml =
       mode === 'data' && canFilter && (db.showFilters || activeFilters.length) ? renderFilterBarHtml(db, res) : '';
 
@@ -5174,6 +5335,62 @@ export function createDbController({
     const exportBtn = body.querySelector('#btnDbExport');
     const colTypes = Object.fromEntries((res.schemaColumns || []).map((c) => [c.name, c.type]));
     if (exportBtn) exportBtn.onclick = () => openExportMenu(exportBtn, res.columns, res.rows, db.table, { driver: db.driver, target: sqlTargetFor(db), colTypes });
+
+    const impBtn = body.querySelector('#btnDbImportRows');
+    if (impBtn) {
+      impBtn.onclick = () => {
+        db.importRowsOpen = !db.importRowsOpen;
+        db.importRowsErr = null;
+        rerenderViewer();
+      };
+    }
+    const impForm = body.querySelector('#dbSqlImportForm');
+    if (impForm) {
+      const fmtSel = impForm.querySelector('#selDbSqlImportFmt');
+      const txtEl = impForm.querySelector('#txtDbSqlImport');
+      const fileEl = impForm.querySelector('#inpDbSqlImportFile');
+      const cancelBtn = impForm.querySelector('#btnDbSqlImportCancel');
+      if (fmtSel) fmtSel.onchange = () => { db.importRowsFmt = fmtSel.value; rerenderViewer(); };
+      if (txtEl) txtEl.oninput = () => { db.importRowsText = txtEl.value; };
+      if (fileEl) {
+        fileEl.onchange = async () => {
+          const f = fileEl.files?.[0];
+          if (!f) return;
+          db.importRowsText = await f.text();
+          if (/\.json|\.ndjson/i.test(f.name)) db.importRowsFmt = 'json';
+          else db.importRowsFmt = 'csv';
+          rerenderViewer();
+        };
+      }
+      if (cancelBtn) cancelBtn.onclick = () => { db.importRowsOpen = false; db.importRowsErr = null; rerenderViewer(); };
+      impForm.onsubmit = async (e) => {
+        e.preventDefault();
+        if (db.importRowsBusy) return;
+        db.importRowsBusy = true;
+        db.importRowsErr = null;
+        rerenderViewer();
+        try {
+          const r = await callTool('sidekick_db', {
+            action: 'import_rows',
+            connId: db.connId,
+            schema: db.schema,
+            table: db.table,
+            format: db.importRowsFmt || 'csv',
+            rawText: db.importRowsText || '',
+            workspaces: getWorkspaceList(),
+          });
+          db.importRowsOpen = false;
+          db.importRowsText = '';
+          showToast(`Imported ${r.inserted} row(s) into ${db.table}`, 'success');
+          await loadTableTabData(tab);
+        } catch (err) {
+          db.importRowsErr = err.message;
+          rerenderViewer();
+        } finally {
+          db.importRowsBusy = false;
+        }
+      };
+    }
 
     // ---- Structure view ----
     body.querySelectorAll('[data-db-struct-tab]').forEach((b) => {
@@ -5459,41 +5676,18 @@ export function createDbController({
         loadTableTabData(tab);
         return;
       }
-      if (e.target.closest('[data-row-select-all]')) {
-        if (db.selectedRows.size === res.rows.length) db.selectedRows.clear();
-        else db.selectedRows = new Set(res.rows.map((_, i) => i));
-        db.selectedCell = null;
-        db.editingCell = null;
-        rerenderViewer();
-        return;
-      }
-      const rowHead = e.target.closest('[data-row-select]');
-      if (rowHead) {
-        const ri = Number(rowHead.dataset.rowSelect);
-        if (!e.shiftKey && !e.metaKey && !e.ctrlKey && isDoubleClick(`r:${ri}`)) {
-          if (canRowOps && !isRedis) {
-            db.selectedRows = new Set([ri]);
-            db.rowAnchor = ri;
-            openRowForm(tab, 'edit', ri);
-          }
-          return;
-        }
-        if (e.shiftKey && db.rowAnchor != null) {
-          const [a, b] = db.rowAnchor < ri ? [db.rowAnchor, ri] : [ri, db.rowAnchor];
-          if (!(e.metaKey || e.ctrlKey)) db.selectedRows.clear();
-          for (let i = a; i <= b; i++) db.selectedRows.add(i);
-        } else if (e.metaKey || e.ctrlKey) {
-          if (db.selectedRows.has(ri)) db.selectedRows.delete(ri);
-          else db.selectedRows.add(ri);
-          db.rowAnchor = ri;
-        } else {
-          const only = db.selectedRows.size === 1 && db.selectedRows.has(ri);
-          db.selectedRows = only ? new Set() : new Set([ri]);
-          db.rowAnchor = ri;
-        }
-        db.selectedCell = null;
-        db.editingCell = null;
-        rerenderViewer();
+      if (
+        handleGridRowSelection(e, db, res.rows, {
+          onRowDoubleClick:
+            canRowOps && !isRedis
+              ? (ri) => {
+                  db.selectedRows = new Set([ri]);
+                  db.rowAnchor = ri;
+                  openRowForm(tab, 'edit', ri);
+                }
+              : null,
+        })
+      ) {
         return;
       }
       if (e.target.closest('#btnDbEditCell')) {
@@ -6133,6 +6327,10 @@ export function createDbController({
       renderRedisInfoTabBody(tab, body, q);
       return;
     }
+    if (q.mode === 'erd') {
+      renderErdTabBody(tab, body, q);
+      return;
+    }
     if (q.driver === 'redis') {
       renderRedisCliTabBody(tab, body, q);
       return;
@@ -6142,6 +6340,7 @@ export function createDbController({
       return;
     }
     const res = q.result;
+    if (!(q.selectedRows instanceof Set)) q.selectedRows = new Set();
 
     const editTarget = res?.columns?.length ? detectSingleTableSelect(q.resultSql, q.driver) : null;
     const qEdit = editTarget && q.edit && q.edit.table === editTarget.table ? q.edit : null;
@@ -6149,6 +6348,9 @@ export function createDbController({
     const canEditResult = Boolean(qEdit?.pkOk) && !conn?.readOnly;
     const qSchemaCols = qEdit?.columns || [];
     const qClipped = clippedKeySet(res);
+    const rowSelectable = canEditResult && Boolean(res?.rows?.length);
+    const targetRows = rowSelectable ? rowsTargetedForDelete(q) : [];
+    const deleteDisabledReason = qEdit?.reason || (conn?.readOnly ? 'Read-only connection' : 'Primary key required to delete');
     const readOnlyHtml = editTarget
       ? `${
           qEdit && !qEdit.loading && qEdit.reason
@@ -6167,10 +6369,11 @@ export function createDbController({
       : q.error
         ? ''
         : res
-          ? `${res.explain ? 'EXPLAIN' : res.command || 'SQL'} · ${res.columns?.length ? `${res.rows.length} row(s)` : `${res.rowCount ?? 0} affected`} · ${res.durationMs ?? 0} ms${canEditResult ? ` · editable: double-click a cell to edit ${editTarget.table}` : ''}`
+          ? `${res.explain ? 'EXPLAIN' : res.command || 'SQL'} · ${res.columns?.length ? `${res.rows.length} row(s)` : `${res.rowCount ?? 0} affected`} · ${res.durationMs ?? 0} ms${canEditResult ? ` · editable: double-click cell to edit, select row (#) to delete (${editTarget.table})` : ''}`
           : '⌘↵ runs the statement at the cursor (or the selection) · ⇧⌘↵ runs everything · ⇧⌥F formats';
 
     const prevGrid = body.querySelector('.db-grid-wrap');
+    const gridHadFocus = Boolean(prevGrid && prevGrid.contains(document.activeElement));
     const sameResult = body.__skDbQueryKey === tab.key && body.__skDbQueryRes === res;
     const gridScroll = sameResult && prevGrid ? { top: prevGrid.scrollTop, left: prevGrid.scrollLeft } : null;
     const edHeight = q.editorHeight || 170;
@@ -6211,6 +6414,21 @@ export function createDbController({
               ? `<button type="button" class="btn-sm secondary db-btn-icon-text" id="btnDbEditInTableTop" title="Open ${esc(editTarget.table)} in the editable table view">${codicon('edit')}<span>Edit ${esc(editTarget.table)}</span></button>`
               : ''
           }
+          ${
+            editTarget && res?.rows?.length
+              ? actionBtn({
+                  id: 'btnDbQueryDeleteRows',
+                  icon: 'trash',
+                  title: canEditResult
+                    ? targetRows.length
+                      ? 'Delete Selected Rows (Delete)'
+                      : 'Select a row (# or cell) to delete'
+                    : deleteDisabledReason,
+                  disabled: !(canEditResult && targetRows.length && !q.running && !q.confirmDelete?.busy),
+                  badge: targetRows.length > 1 ? targetRows.length : '',
+                })
+              : ''
+          }
           ${res?.rows?.length ? actionBtn({ id: 'btnDbQueryExport', icon: 'export', title: 'Export…' }) : ''}
         </div>
       </div>
@@ -6224,6 +6442,7 @@ export function createDbController({
           </div>
           ${resultTabsHtml}
           ${res?.truncatedReason ? `<div class="notice-banner">${esc(res.truncatedReason)}</div>` : ''}
+          ${canEditResult ? renderConfirmDeleteBarHtml(qEdit.table, q.confirmDelete) : ''}
           <div class="db-query-result-pane">
             ${
               res
@@ -6236,6 +6455,8 @@ export function createDbController({
                     editingCell: canEditResult ? q.editingCell : null,
                     canEdit: canEditResult,
                     schemaColumns: qSchemaCols,
+                    selectedRows: q.selectedRows,
+                    rowSelectable,
                     clippedSet: qClipped,
                     readOnlyHtml,
                   })
@@ -6255,6 +6476,9 @@ export function createDbController({
     if (gridScroll && newGrid) {
       newGrid.scrollTop = gridScroll.top;
       newGrid.scrollLeft = gridScroll.left;
+    }
+    if (gridHadFocus && newGrid && !q.editingCell && !q.confirmDelete) {
+      newGrid.focus({ preventScroll: true });
     }
 
     const doFormat = () => {
@@ -6312,6 +6536,9 @@ export function createDbController({
         q.resultSql = cur?.statement || '';
         q.error = cur?.error ? `Statement ${i + 1}: ${cur.error}` : null;
         q.selectedCell = null;
+        q.selectedRows = new Set();
+        q.confirmDelete = null;
+        q.rowAnchor = null;
         q.editingCell = null;
         q.edit = null;
         rerenderViewer();
@@ -6328,8 +6555,57 @@ export function createDbController({
       q.results = null;
       q.error = null;
       q.selectedCell = null;
+      q.selectedRows = new Set();
+      q.confirmDelete = null;
+      q.rowAnchor = null;
       rerenderViewer();
     };
+
+    const requestQueryDelete = () => {
+      if (!canEditResult || !res?.rows?.length) return;
+      requestRowsDelete({ holder: q, res, schemaCols: qSchemaCols });
+    };
+    const performQueryDelete = () => {
+      if (!canEditResult || !qEdit) return;
+      performRowsDelete({
+        holder: q,
+        connId: q.connId,
+        schema: qEdit.schema,
+        table: qEdit.table,
+        onSuccess: (pending) => {
+          const removed = new Set(pending.rows);
+          if (q.result?.rows) {
+            q.result.rows = q.result.rows.filter((_, idx) => !removed.has(idx));
+            if (typeof q.result.rowCount === 'number') q.result.rowCount = q.result.rows.length;
+          }
+          const cur = q.results?.[q.activeResult];
+          if (cur && cur !== q.result && cur.rows) {
+            cur.rows = cur.rows.filter((_, idx) => !removed.has(idx));
+            if (typeof cur.rowCount === 'number') cur.rowCount = cur.rows.length;
+          }
+          q.selectedRows.clear();
+          q.selectedCell = null;
+          q.editingCell = null;
+          q.rowAnchor = null;
+          rerenderViewer();
+        },
+      });
+    };
+
+    const qDelBtn = body.querySelector('#btnDbQueryDeleteRows');
+    if (qDelBtn) qDelBtn.onclick = requestQueryDelete;
+    const confirmDelBtn = body.querySelector('#btnDbConfirmDelete');
+    if (confirmDelBtn) {
+      confirmDelBtn.onclick = performQueryDelete;
+      if (!q.confirmDelete?.busy) confirmDelBtn.focus({ preventScroll: true });
+    }
+    const cancelDelBtn = body.querySelector('#btnDbCancelDelete');
+    if (cancelDelBtn) {
+      cancelDelBtn.onclick = () => {
+        q.confirmDelete = null;
+        rerenderViewer();
+      };
+    }
 
     const qExportBtn = body.querySelector('#btnDbQueryExport');
     if (qExportBtn && res) {
@@ -6342,20 +6618,42 @@ export function createDbController({
 
     body.oncontextmenu = (e) => {
       const cellEl = e.target.closest('td[data-cell-r]');
-      if (!cellEl || !res) return;
+      const rowEl = e.target.closest('[data-row-select]');
+      if ((!cellEl && !rowEl) || !res) return;
       e.preventDefault();
-      const ri = Number(cellEl.dataset.cellR);
-      const ci = Number(cellEl.dataset.cellC);
-      q.selectedCell = { row: ri, col: ci };
+      const ri = Number(cellEl ? cellEl.dataset.cellR : rowEl.dataset.rowSelect);
+      const ci = cellEl ? Number(cellEl.dataset.cellC) : null;
+      if (cellEl) {
+        if (!(q.selectedRows.has(ri) && q.selectedRows.size > 1)) q.selectedRows.clear();
+        q.selectedCell = { row: ri, col: ci };
+      } else if (!q.selectedRows.has(ri)) {
+        q.selectedRows = new Set([ri]);
+        q.selectedCell = null;
+      }
       q.editingCell = null;
       rerenderViewer();
-      const raw = res.rows[ri]?.[ci];
-      openMenu({ clientX: e.clientX, clientY: e.clientY }, [
-        { label: 'Edit Cell', hint: 'Enter', disabled: !canEditResult, onClick: () => startQueryCellEdit(ri, ci) },
-        { sep: true },
-        { label: 'Copy Value', onClick: () => copyText(raw === null || raw === undefined ? 'NULL' : String(raw), 'Copied value') },
+      const raw = ci !== null ? res.rows[ri]?.[ci] : undefined;
+      const nDel = rowsTargetedForDelete(q).length;
+      const items = [];
+      if (ci !== null) {
+        items.push(
+          { label: 'Edit Cell', hint: 'Enter', disabled: !canEditResult, onClick: () => startQueryCellEdit(ri, ci) },
+          { sep: true },
+          { label: 'Copy Value', onClick: () => copyText(raw === null || raw === undefined ? 'NULL' : String(raw), 'Copied value') },
+        );
+      }
+      items.push(
         { label: 'Copy Row as JSON', onClick: () => copyText(JSON.stringify(rowAsObject(res, ri), null, 2), 'Copied row as JSON') },
-      ]);
+        { sep: true },
+        {
+          label: nDel > 1 ? `Delete ${nDel} Rows` : 'Delete Row',
+          hint: 'Del',
+          danger: true,
+          disabled: !canEditResult,
+          onClick: requestQueryDelete,
+        },
+      );
+      openMenu({ clientX: e.clientX, clientY: e.clientY }, items);
     };
 
     const openEditTarget = () => {
@@ -6438,6 +6736,9 @@ export function createDbController({
         }
         return;
       }
+      if (rowSelectable && res?.rows && handleGridRowSelection(e, q, res.rows)) {
+        return;
+      }
       const cell = e.target.closest('td[data-cell-r]');
       if (cell) {
         const ri = Number(cell.dataset.cellR);
@@ -6452,6 +6753,7 @@ export function createDbController({
           startQueryCellEdit(ri, ci);
           return;
         }
+        q.selectedRows.clear();
         q.selectedCell = { row: ri, col: ci };
         rerenderViewer();
         return;
@@ -6495,10 +6797,29 @@ export function createDbController({
         }
       };
     }
+    body.onkeydown = (e) => {
+      if (e.target.closest?.('.db-confirm-bar') && e.key === 'Escape') {
+        e.preventDefault();
+        q.confirmDelete = null;
+        rerenderViewer();
+      }
+    };
     const resultPane = body.querySelector('.db-query-result-pane');
     if (resultPane) {
       resultPane.onkeydown = (e) => {
         if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') return;
+        if ((e.key === 'Delete' || e.key === 'Backspace') && canEditResult && targetRows.length && !q.confirmDelete) {
+          e.preventDefault();
+          requestQueryDelete();
+          return;
+        }
+        if (e.key === 'Escape' && (q.selectedRows.size || q.selectedCell)) {
+          e.preventDefault();
+          q.selectedRows.clear();
+          q.selectedCell = null;
+          rerenderViewer();
+          return;
+        }
         if ((e.key === 'Enter' || e.key === 'F2') && q.selectedCell && !q.editingCell && canEditResult) {
           e.preventDefault();
           startQueryCellEdit(q.selectedCell.row, q.selectedCell.col);

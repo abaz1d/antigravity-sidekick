@@ -10,9 +10,13 @@ import {
 } from 'node:fs';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { resolveInsideWorkspace, resolveWorkspaceRoot } from './workspace.mjs';
-import { parseDotEnv } from './shared.mjs';
+import { parseDotEnv, writeJsonAtomic } from './shared.mjs';
 
 export { parseDotEnv };
+
+const SENSITIVE_UPLOAD_RE =
+  /(?:^|[/\\])(?:\.env(?:\.[^/\\]*)?|\.npmrc|\.netrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*(?:secret|credential|private[_-]?key).*)$|\.(?:pem|key|p12|pfx|jks|keystore|ovpn)$/i;
+const MAX_UPLOAD_BASE64_BYTES = 4 * 1024 * 1024;
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 const REQUEST_METHODS = new Set([...HTTP_METHODS, 'WS']);
@@ -46,17 +50,26 @@ function sanitizeSlug(name, fallback = 'request') {
 export function normalizeRequest(raw = {}) {
   const method = String(raw.method || 'GET').toUpperCase();
   const safeMethod = REQUEST_METHODS.has(method) ? method : 'GET';
-  const normPairs = (arr) =>
+  const normPairs = (arr, allowType = false) =>
     (Array.isArray(arr) ? arr : [])
       .filter((x) => x && typeof x === 'object')
-      .map((x) => ({
-        key: String(x.key ?? ''),
-        value: String(x.value ?? ''),
-        enabled: x.enabled !== false,
-      }));
+      .map((x) => {
+        const base = {
+          key: String(x.key ?? ''),
+          value: String(x.value ?? ''),
+          enabled: x.enabled !== false,
+        };
+        if (allowType) {
+          base.type = x.type === 'file' ? 'file' : 'text';
+          if (x.fileName) base.fileName = String(x.fileName);
+          if (x.mimeType) base.mimeType = String(x.mimeType);
+          if (x.fileBase64) base.fileBase64 = String(x.fileBase64);
+        }
+        return base;
+      });
 
-  const authType = ['none', 'bearer', 'basic'].includes(raw.auth?.type) ? raw.auth.type : 'none';
-  const bodyMode = ['none', 'json', 'form', 'text'].includes(raw.body?.mode)
+  const authType = ['none', 'bearer', 'basic', 'apikey'].includes(raw.auth?.type) ? raw.auth.type : 'none';
+  const bodyMode = ['none', 'json', 'form', 'multipart', 'text'].includes(raw.body?.mode)
     ? raw.body.mode
     : 'none';
 
@@ -71,11 +84,14 @@ export function normalizeRequest(raw = {}) {
       token: String(raw.auth?.token ?? ''),
       username: String(raw.auth?.username ?? ''),
       password: String(raw.auth?.password ?? ''),
+      key: String(raw.auth?.key ?? ''),
+      value: String(raw.auth?.value ?? ''),
+      in: raw.auth?.in === 'query' ? 'query' : 'header',
     },
     body: {
       mode: bodyMode,
       raw: String(raw.body?.raw ?? ''),
-      form: normPairs(raw.body?.form),
+      form: normPairs(raw.body?.form, true),
     },
     relPath: raw.relPath ? String(raw.relPath) : null,
     seq: Number.isInteger(raw.seq) ? raw.seq : 1,
@@ -233,15 +249,32 @@ export function parseBru(text, fallbackName = 'Request') {
         if (kv.key === 'username') req.auth.username = kv.value;
         else if (kv.key === 'password') req.auth.password = kv.value;
       }
+    } else if (b.name === 'auth:apikey') {
+      req.auth.type = 'apikey';
+      for (const kv of parseBruKeyValues(b.lines)) {
+        if (kv.key === 'key') req.auth.key = kv.value;
+        else if (kv.key === 'value') req.auth.value = kv.value;
+        else if (kv.key === 'placement') req.auth.in = kv.value === 'queryparams' || kv.value === 'query' ? 'query' : 'header';
+      }
     } else if (b.name === 'body:json') {
       req.body.mode = 'json';
       req.body.raw = unindentBlock(b.lines);
     } else if (b.name === 'body:text' || b.name === 'body:xml' || b.name === 'body:graphql') {
       req.body.mode = 'text';
       req.body.raw = unindentBlock(b.lines);
-    } else if (b.name === 'body:form-urlencoded' || b.name === 'body:multipart-form') {
+    } else if (b.name === 'body:form-urlencoded') {
       req.body.mode = 'form';
-      req.body.form.push(...parseBruKeyValues(b.lines));
+      req.body.form.push(...parseBruKeyValues(b.lines).map((f) => ({ ...f, type: 'text' })));
+    } else if (b.name === 'body:multipart-form') {
+      req.body.mode = 'multipart';
+      for (const kv of parseBruKeyValues(b.lines)) {
+        const fileMatch = kv.value.match(/^@file\((.+)\)$/);
+        req.body.form.push(
+          fileMatch
+            ? { key: kv.key, value: fileMatch[1].trim(), enabled: kv.enabled, type: 'file' }
+            : { key: kv.key, value: kv.value, enabled: kv.enabled, type: 'text' },
+        );
+      }
     }
   }
 
@@ -255,9 +288,11 @@ export function serializeBru(rawReq) {
       ? 'json'
       : req.body.mode === 'form'
         ? 'formUrlEncoded'
-        : req.body.mode === 'text'
-          ? 'text'
-          : 'none';
+        : req.body.mode === 'multipart'
+          ? 'multipartForm'
+          : req.body.mode === 'text'
+            ? 'text'
+            : 'none';
   const authTag = req.auth.type !== 'none' ? req.auth.type : 'none';
 
   const parts = [];
@@ -289,6 +324,10 @@ export function serializeBru(rawReq) {
     parts.push(
       `auth:basic {\n  username: ${req.auth.username}\n  password: ${req.auth.password}\n}`,
     );
+  } else if (req.auth.type === 'apikey') {
+    parts.push(
+      `auth:apikey {\n  key: ${req.auth.key}\n  value: ${req.auth.value}\n  placement: ${req.auth.in === 'query' ? 'queryparams' : 'header'}\n}`,
+    );
   }
 
   if (req.body.mode === 'json' && req.body.raw.trim()) {
@@ -312,6 +351,15 @@ export function serializeBru(rawReq) {
         (f) => `  ${f.enabled ? '' : '~'}${f.key.trim()}: ${f.value}`,
       );
       parts.push(`body:form-urlencoded {\n${lines.join('\n')}\n}`);
+    }
+  } else if (req.body.mode === 'multipart') {
+    const validForm = req.body.form.filter((f) => f.key.trim());
+    if (validForm.length > 0) {
+      const lines = validForm.map((f) => {
+        const val = f.type === 'file' ? `@file(${f.value || f.fileName || ''})` : f.value;
+        return `  ${f.enabled ? '' : '~'}${f.key.trim()}: ${val}`;
+      });
+      parts.push(`body:multipart-form {\n${lines.join('\n')}\n}`);
     }
   }
 
@@ -464,7 +512,13 @@ export function parseCurl(curlText) {
       const rawF = tokens[i + 1] || '';
       const eq = rawF.indexOf('=');
       if (eq > 0) {
-        formParts.push({ key: rawF.slice(0, eq), value: rawF.slice(eq + 1), enabled: true });
+        const key = rawF.slice(0, eq);
+        const val = rawF.slice(eq + 1);
+        if (val.startsWith('@')) {
+          formParts.push({ key, value: val.slice(1).split(';')[0].trim(), enabled: true, type: 'file' });
+        } else {
+          formParts.push({ key, value: val, enabled: true, type: 'text' });
+        }
       }
       i += 2;
     } else if (t.startsWith('--') && t.includes('=')) {
@@ -516,7 +570,7 @@ export function parseCurl(curlText) {
     }
   } else if (formParts.length > 0) {
     if (!method) method = 'POST';
-    body = { mode: 'form', raw: '', form: formParts };
+    body = { mode: 'multipart', raw: '', form: formParts };
   } else if (dataParts.length > 0) {
     if (!method) method = 'POST';
     const joined = dataParts.join('&');
@@ -581,6 +635,13 @@ export function toCurl(rawReq) {
     parts.push(`-H ${sq(`Authorization: Bearer ${req.auth.token}`)}`);
   } else if (req.auth.type === 'basic' && (req.auth.username || req.auth.password)) {
     parts.push(`-u ${sq(`${req.auth.username}:${req.auth.password}`)}`);
+  } else if (req.auth.type === 'apikey' && req.auth.key) {
+    if (req.auth.in === 'query') {
+      const sepChar = fullUrl.includes('?') ? '&' : '?';
+      parts[1] = sq(`${fullUrl}${sepChar}${encodeURIComponent(req.auth.key)}=${encodeURIComponent(req.auth.value)}`);
+    } else {
+      parts.push(`-H ${sq(`${req.auth.key}: ${req.auth.value}`)}`);
+    }
   }
 
   for (const h of req.headers) {
@@ -599,6 +660,12 @@ export function toCurl(rawReq) {
     for (const f of req.body.form) {
       if (!f.enabled || !f.key.trim()) continue;
       parts.push(`--data-urlencode ${sq(`${f.key.trim()}=${f.value}`)}`);
+    }
+  } else if (req.body.mode === 'multipart') {
+    for (const f of req.body.form) {
+      if (!f.enabled || !f.key.trim()) continue;
+      const val = f.type === 'file' ? `@${f.value || f.fileName || ''}` : f.value;
+      parts.push(`-F ${sq(`${f.key.trim()}=${val}`)}`);
     }
   }
 
@@ -628,6 +695,18 @@ function extractPostmanAuth(authObj) {
   if (authObj.type === 'basic') {
     const m = toMap(authObj.basic);
     return { type: 'basic', token: '', username: m.username || '', password: m.password || '' };
+  }
+  if (authObj.type === 'apikey') {
+    const m = toMap(authObj.apikey);
+    return {
+      type: 'apikey',
+      token: '',
+      username: '',
+      password: '',
+      key: m.key || '',
+      value: m.value || '',
+      in: m.in === 'query' ? 'query' : 'header',
+    };
   }
   return { type: 'none', token: '', username: '', password: '' };
 }
@@ -725,11 +804,16 @@ export function parsePostmanCollection(jsonText) {
           };
         } else if (r.body.mode === 'formdata' && Array.isArray(r.body.formdata)) {
           body = {
-            mode: 'form',
+            mode: 'multipart',
             raw: '',
             form: r.body.formdata
-              .filter((f) => f?.key && f.type !== 'file')
-              .map((f) => ({ key: String(f.key), value: String(f.value ?? ''), enabled: !f.disabled })),
+              .filter((f) => f?.key)
+              .map((f) => ({
+                key: String(f.key),
+                value: f.type === 'file' ? String(f.src ?? '') : String(f.value ?? ''),
+                enabled: !f.disabled,
+                type: f.type === 'file' ? 'file' : 'text',
+              })),
           };
         }
       }
@@ -977,6 +1061,83 @@ export function deleteRequestFromWorkspace(workspaceRoot, relPath) {
   return { deleted: relPath };
 }
 
+export function serializeBruEnv({ vars = {}, secretKeys = [] } = {}) {
+  const lines = [];
+  const entries = Object.entries(vars || {}).filter(([k]) => String(k || '').trim());
+  lines.push('vars {');
+  for (const [k, v] of entries) {
+    lines.push(`  ${String(k).trim()}: ${String(v ?? '')}`);
+  }
+  lines.push('}');
+  const secrets = (Array.isArray(secretKeys) ? secretKeys : [])
+    .map((k) => String(k || '').trim())
+    .filter(Boolean);
+  if (secrets.length > 0) {
+    lines.push('', 'vars:secret [');
+    for (const s of secrets) lines.push(`  ${s}`);
+    lines.push(']');
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function getWorkspaceEnvironment(workspaceRoot, envId) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  if (!envId || !String(envId).startsWith('bru:')) {
+    throw new Error('Only .bru environment files can be edited here.');
+  }
+  const relPath = String(envId).slice('bru:'.length);
+  const absPath = resolveInsideWorkspace(root, relPath);
+  if (!absPath.endsWith('.bru') || !statSync(absPath).isFile()) {
+    throw new Error('Environment file not found.');
+  }
+  const parsed = parseBruEnv(readFileSync(absPath, 'utf-8'));
+  return {
+    id: `bru:${relative(root, absPath).split(sep).join('/')}`,
+    name: basename(absPath, '.bru'),
+    vars: parsed.vars,
+    secretKeys: parsed.secretKeys,
+  };
+}
+
+export function saveWorkspaceEnvironment(workspaceRoot, { id = '', name = '', vars = {}, secretKeys = [] } = {}) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  let absPath;
+  if (id && String(id).startsWith('bru:')) {
+    const relPath = String(id).slice('bru:'.length);
+    absPath = resolveInsideWorkspace(root, relPath, { allowMissing: true });
+    if (!absPath.endsWith('.bru')) throw new Error('Environment files must use .bru.');
+  } else {
+    const slug = sanitizeSlug(name, '');
+    if (!slug) throw new Error('Environment name is required.');
+    const colRoots = findCollectionRoots(root);
+    const baseDir = colRoots[0]?.absDir || join(root, '.sidekick', 'api');
+    absPath = resolveInsideWorkspace(root, join(relative(root, baseDir), 'environments', `${slug}.bru`), {
+      allowMissing: true,
+    });
+  }
+  mkdirSync(dirname(absPath), { recursive: true });
+  writeFileSync(absPath, serializeBruEnv({ vars, secretKeys }), 'utf-8');
+  const rel = relative(root, absPath).split(sep).join('/');
+  return {
+    id: `bru:${rel}`,
+    name: basename(absPath, '.bru'),
+    relPath: rel,
+  };
+}
+
+export function deleteWorkspaceEnvironment(workspaceRoot, envId) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  if (!envId || !String(envId).startsWith('bru:')) {
+    throw new Error('Only .bru environment files can be deleted.');
+  }
+  const absPath = resolveInsideWorkspace(root, String(envId).slice('bru:'.length));
+  if (!absPath.endsWith('.bru') || !statSync(absPath).isFile()) {
+    throw new Error('Environment file not found.');
+  }
+  rmSync(absPath);
+  return { deleted: envId };
+}
+
 export function importIntoWorkspace(workspaceRoot, { format, rawText, fileName = '', markAgentCreated = false }) {
   const root = resolveWorkspaceRoot(workspaceRoot);
   const text = String(rawText || '').trim();
@@ -1094,6 +1255,8 @@ function requestTemplateText(req) {
     req.auth?.token,
     req.auth?.username,
     req.auth?.password,
+    req.auth?.key,
+    req.auth?.value,
     req.body?.raw,
     ...(req.body?.form || []).flatMap((f) => [f.key, f.value]),
   ]
@@ -1186,6 +1349,11 @@ function resolveRequestConnection(
     const u = interpolateVars(req.auth.username, vars);
     const p = interpolateVars(req.auth.password, vars);
     headers.set('Authorization', `Basic ${Buffer.from(`${u}:${p}`, 'utf-8').toString('base64')}`);
+  } else if (req.auth.type === 'apikey' && req.auth.key.trim()) {
+    const k = interpolateVars(req.auth.key.trim(), vars);
+    const v = interpolateVars(req.auth.value, vars);
+    if (req.auth.in === 'query') urlObj.searchParams.append(k, v);
+    else headers.set(k, v);
   }
 
   return { req, vars, urlObj, headers, secretValues };
@@ -1223,6 +1391,42 @@ export async function executeApiRequest(
       headers.set('Content-Type', 'application/x-www-form-urlencoded');
     }
     body = formParams.toString();
+  } else if (allowsBody && req.body.mode === 'multipart') {
+    const fd = new FormData();
+    const wsRoot = workspace ? resolveWorkspaceRoot(workspace) : null;
+    for (const f of req.body.form) {
+      if (!f.enabled || !f.key.trim()) continue;
+      const k = interpolateVars(f.key.trim(), vars);
+      if (f.type === 'file') {
+        if (f.fileBase64) {
+          const buf = Buffer.from(f.fileBase64, 'base64');
+          if (buf.byteLength > MAX_UPLOAD_BASE64_BYTES) {
+            throw new Error(`Uploaded file "${f.fileName || k}" exceeds 4 MB inline limit.`);
+          }
+          const blob = new Blob([buf], { type: f.mimeType || 'application/octet-stream' });
+          fd.append(k, blob, f.fileName || basename(f.value || 'upload.bin'));
+        } else {
+          const rawPath = interpolateVars(f.value, vars).trim();
+          if (!rawPath) throw new Error(`File path is required for multipart field "${k}".`);
+          if (!wsRoot) throw new Error('Workspace path is required to attach workspace files.');
+          const absFile = resolveInsideWorkspace(wsRoot, rawPath);
+          if (restrictSecretsToKnownHosts && SENSITIVE_UPLOAD_RE.test(relative(wsRoot, absFile))) {
+            throw new Error(`Refusing to upload sensitive file "${rawPath}" from agent request.`);
+          }
+          const st = statSync(absFile);
+          if (!st.isFile()) throw new Error(`Multipart attachment is not a file: ${rawPath}`);
+          if (st.size > 20 * 1024 * 1024) throw new Error(`Multipart file "${rawPath}" exceeds 20 MB limit.`);
+          const blob = new Blob([readFileSync(absFile)]);
+          fd.append(k, blob, basename(absFile));
+        }
+      } else {
+        fd.append(k, interpolateVars(f.value, vars));
+      }
+    }
+    if ((headers.get('content-type') || '').toLowerCase().includes('multipart/form-data')) {
+      headers.delete('content-type'); // Let fetch attach the generated boundary
+    }
+    body = fd;
   }
 
   const safeTimeout = Math.max(1000, Math.min(60000, Number(timeoutMs) || 30000));
@@ -1572,5 +1776,73 @@ export class WsClientManager {
     for (const id of [...this.sessions.keys()]) {
       this.disconnect(id);
     }
+  }
+}
+
+export class ApiHistoryStore {
+  constructor(dataDir, { maxPerWorkspace = 30 } = {}) {
+    this.filePath = join(dataDir, 'api_history.json');
+    this.maxPerWorkspace = maxPerWorkspace;
+    this._cache = null;
+  }
+
+  _load() {
+    if (this._cache) return this._cache;
+    try {
+      if (existsSync(this.filePath)) {
+        const parsed = JSON.parse(readFileSync(this.filePath, 'utf-8'));
+        if (parsed && typeof parsed.byWorkspace === 'object' && parsed.byWorkspace) {
+          this._cache = parsed.byWorkspace;
+          return this._cache;
+        }
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+    this._cache = {};
+    return this._cache;
+  }
+
+  _save() {
+    writeJsonAtomic(this.filePath, { version: 1, byWorkspace: this._load() }, { mode: 0o600, dirMode: 0o700 });
+  }
+
+  _key(ws) {
+    return ws ? resolve(String(ws)) : '__global__';
+  }
+
+  list(workspace = '') {
+    const all = this._load();
+    return { history: [...(all[this._key(workspace)] || [])] };
+  }
+
+  add(workspace = '', entry = {}) {
+    const all = this._load();
+    const key = this._key(workspace);
+    const req = normalizeRequest(entry.request || {});
+    if (Array.isArray(req.body?.form)) {
+      req.body.form = req.body.form.map(({ fileBase64: _b, mimeType: _m, ...rest }) => rest);
+    }
+    const rec = {
+      id: randomUUID(),
+      at: Date.now(),
+      name: String(entry.name || req.name || req.url || 'Request'),
+      method: String(entry.method || req.method || 'GET'),
+      url: String(entry.url || req.url || ''),
+      status: entry.status ?? null,
+      durationMs: Number(entry.durationMs) || 0,
+      request: req,
+    };
+    const prev = Array.isArray(all[key]) ? all[key] : [];
+    all[key] = [rec, ...prev].slice(0, this.maxPerWorkspace);
+    this._save();
+    return { history: [...all[key]] };
+  }
+
+  clear(workspace = '') {
+    const all = this._load();
+    delete all[this._key(workspace)];
+    this._save();
+    return { history: [] };
   }
 }

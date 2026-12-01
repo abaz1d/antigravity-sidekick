@@ -49,7 +49,7 @@ test('zsh gets a private ZDOTDIR with VS Code shell integration, like VS Code in
 
 test('bash gets --init-file; unknown shells, extra args and Windows get no injection', () => {
   const bash = shellIntegrationInjection('/bin/bash', ['-l'], { platform: 'linux', existsFn: () => true, scriptsDir: '/s' });
-  assert.deepEqual(bash.args, ['--init-file', '/s/shellIntegration-bash.sh']);
+  assert.deepEqual(bash.args, ['--init-file', join('/s', 'shellIntegration-bash.sh')]);
   assert.equal(bash.env.VSCODE_SHELL_LOGIN, '1');
   assert.equal(shellIntegrationInjection('/bin/sh', ['-l'], { platform: 'linux', existsFn: () => true }), null);
   assert.equal(shellIntegrationInjection('/bin/zsh', ['-c', 'ls'], { platform: 'darwin', existsFn: () => true }), null);

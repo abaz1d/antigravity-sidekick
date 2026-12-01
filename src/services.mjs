@@ -161,6 +161,182 @@ export function parseMiseTasks(rawToml) {
   return tasks;
 }
 
+export function parsePyprojectTasks(rawToml, runner = '') {
+  const lines = String(rawToml || '').split(/\r?\n/);
+  const tasks = [];
+  const seen = new Set();
+  let sectionName = '';
+
+  for (const raw of lines) {
+    const line = stripTomlComment(raw);
+    if (!line) continue;
+    const sec = line.match(/^\[([^\]]+)\]$/);
+    if (sec) {
+      sectionName = sec[1].trim();
+      continue;
+    }
+    const isScriptSec = sectionName === 'project.scripts' || sectionName === 'tool.poetry.scripts';
+    const isPoeSec = sectionName === 'tool.poe.tasks';
+    if (!isScriptSec && !isPoeSec) continue;
+
+    const kv = line.match(/^([a-zA-Z0-9_.-]+)\s*=\s*(.+)$/);
+    if (!kv) continue;
+    const name = kv[1].trim();
+    const val = kv[2].trim().replace(/^["']|["']$/g, '');
+    if (!name || name.startsWith('-') || CONTROL_CHAR_RE.test(name) || seen.has(name)) continue;
+    seen.add(name);
+    const arg = formatShellTaskArg(name);
+    const command = isPoeSec
+      ? runner
+        ? `${runner} poe ${arg}`
+        : `poe ${arg}`
+      : runner
+        ? `${runner} ${arg}`
+        : arg;
+    tasks.push({
+      id: `py:${name}`,
+      source: 'pyproject.toml',
+      name,
+      command,
+      detail: val,
+    });
+  }
+  return tasks;
+}
+
+export function parseCargoTasks(rawToml) {
+  const text = String(rawToml || '');
+  const hasPkg = /^\s*\[package\]/m.test(text);
+  const hasWs = /^\s*\[workspace\]/m.test(text);
+  if (!hasPkg && !hasWs) return [];
+  const list = [
+    { name: 'build', command: 'cargo build', detail: 'Compile crate(s)' },
+    { name: 'test', command: 'cargo test', detail: 'Run Cargo tests' },
+    { name: 'check', command: 'cargo check', detail: 'Type-check without codegen' },
+    { name: 'clippy', command: 'cargo clippy', detail: 'Run Clippy lints' },
+  ];
+  if (hasPkg || /^\s*\[\[bin\]\]/m.test(text)) {
+    list.unshift({ name: 'run', command: 'cargo run', detail: 'Build and run binary' });
+  }
+  return list.map((t) => ({ id: `cargo:${t.name}`, source: 'Cargo.toml', ...t }));
+}
+
+export function parseJustfileTargets(rawText) {
+  const lines = String(rawText || '').split(/\r?\n/);
+  const seen = new Set();
+  const tasks = [];
+  for (const line of lines) {
+    if (!line || /^\s/.test(line) || line.startsWith('#') || line.startsWith('@')) continue;
+    if (/^[a-zA-Z0-9_-]+\s*:=/.test(line)) continue;
+    const m = line.match(/^([a-zA-Z0-9][a-zA-Z0-9_-]*)(?:\s+[^:]*)?:(?!=)/);
+    if (!m) continue;
+    const target = m[1];
+    if (seen.has(target)) continue;
+    seen.add(target);
+    tasks.push({
+      id: `just:${target}`,
+      source: 'Justfile',
+      name: target,
+      command: `just ${formatShellTaskArg(target)}`,
+      detail: line.slice(m[0].length).trim(),
+    });
+  }
+  return tasks;
+}
+
+export function parseTaskfileTargets(rawYaml) {
+  const lines = String(rawYaml || '').split(/\r?\n/);
+  const seen = new Set();
+  const tasks = [];
+  let inTasks = false;
+  let indent = -1;
+  for (const raw of lines) {
+    if (!raw.trim() || raw.trim().startsWith('#')) continue;
+    if (!inTasks) {
+      if (/^tasks:\s*(?:#.*)?$/.test(raw.trim())) inTasks = true;
+      continue;
+    }
+    const leading = raw.match(/^(\s*)/)[1].length;
+    if (leading === 0) {
+      inTasks = false;
+      continue;
+    }
+    if (indent === -1) indent = leading;
+    if (leading !== indent) continue;
+    const m = raw.trim().match(/^([a-zA-Z0-9][a-zA-Z0-9_:-]*)\s*:\s*(?:#.*)?$/);
+    if (!m) continue;
+    const name = m[1];
+    if (seen.has(name)) continue;
+    seen.add(name);
+    tasks.push({
+      id: `task:${name}`,
+      source: 'Taskfile.yml',
+      name,
+      command: `task ${formatShellTaskArg(name)}`,
+      detail: '',
+    });
+  }
+  return tasks;
+}
+
+export function parseComposerScripts(rawJson) {
+  let pkg;
+  try {
+    pkg = JSON.parse(rawJson);
+  } catch {
+    return [];
+  }
+  if (!pkg || typeof pkg.scripts !== 'object' || !pkg.scripts) return [];
+  const tasks = [];
+  for (const [rawName, script] of Object.entries(pkg.scripts)) {
+    const name = rawName.trim();
+    if (!name || name.startsWith('-') || CONTROL_CHAR_RE.test(name)) continue;
+    const detail = Array.isArray(script) ? script.join(' && ') : typeof script === 'string' ? script.trim() : '';
+    if (!detail) continue;
+    tasks.push({
+      id: `composer:${name}`,
+      source: 'composer.json',
+      name,
+      command: `composer run-script ${formatShellTaskArg(name)}`,
+      detail,
+    });
+  }
+  return tasks;
+}
+
+export function listComposeFiles(workspaces = []) {
+  const list = Array.isArray(workspaces) ? workspaces : [workspaces];
+  const files = [];
+  for (const wsRaw of list) {
+    if (!wsRaw || !existsSync(wsRaw)) continue;
+    let ws;
+    try {
+      if (!statSync(wsRaw).isDirectory()) continue;
+      ws = resolve(wsRaw);
+    } catch {
+      continue;
+    }
+    const workspaceName = basename(ws) || ws;
+    for (const relPath of ['compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml']) {
+      const full = join(ws, relPath);
+      if (!existsSync(full)) continue;
+      try {
+        if (!statSync(full).isFile()) continue;
+      } catch {
+        continue;
+      }
+      files.push({
+        id: `${ws}::${relPath}`,
+        workspace: ws,
+        workspaceName,
+        relPath,
+        file: full,
+      });
+    }
+  }
+  return { files };
+}
+
 export function listWorkspaceTasks(workspaces = []) {
   const list = Array.isArray(workspaces) ? workspaces : [workspaces];
   const groups = [];
@@ -206,6 +382,62 @@ export function listWorkspaceTasks(workspaces = []) {
           // Ignore unreadable mise.toml
         }
         break;
+      }
+    }
+
+    const pyPath = join(ws, 'pyproject.toml');
+    if (existsSync(pyPath)) {
+      try {
+        const runner = existsSync(join(ws, 'uv.lock'))
+          ? 'uv run'
+          : existsSync(join(ws, 'poetry.lock'))
+            ? 'poetry run'
+            : '';
+        tasks.push(...parsePyprojectTasks(readFileSync(pyPath, 'utf-8'), runner));
+      } catch {
+        // Ignore unreadable pyproject.toml
+      }
+    }
+
+    const cargoPath = join(ws, 'Cargo.toml');
+    if (existsSync(cargoPath)) {
+      try {
+        tasks.push(...parseCargoTasks(readFileSync(cargoPath, 'utf-8')));
+      } catch {
+        // Ignore unreadable Cargo.toml
+      }
+    }
+
+    for (const jf of ['Justfile', 'justfile']) {
+      const jfPath = join(ws, jf);
+      if (existsSync(jfPath)) {
+        try {
+          tasks.push(...parseJustfileTargets(readFileSync(jfPath, 'utf-8')));
+        } catch {
+          // Ignore unreadable Justfile
+        }
+        break;
+      }
+    }
+
+    for (const tf of ['Taskfile.yml', 'Taskfile.yaml']) {
+      const tfPath = join(ws, tf);
+      if (existsSync(tfPath)) {
+        try {
+          tasks.push(...parseTaskfileTargets(readFileSync(tfPath, 'utf-8')));
+        } catch {
+          // Ignore unreadable Taskfile
+        }
+        break;
+      }
+    }
+
+    const composerPath = join(ws, 'composer.json');
+    if (existsSync(composerPath)) {
+      try {
+        tasks.push(...parseComposerScripts(readFileSync(composerPath, 'utf-8')));
+      } catch {
+        // Ignore unreadable composer.json
       }
     }
 
