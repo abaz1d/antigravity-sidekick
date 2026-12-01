@@ -36,7 +36,7 @@ test('zsh gets a private ZDOTDIR with VS Code shell integration, like VS Code in
     existsFn: () => true,
   });
   assert.deepEqual(inj.args, ['-il']);
-  assert.equal(inj.env.ZDOTDIR, '/tmp/x/me-sidekick-zsh');
+  assert.equal(inj.env.ZDOTDIR, join('/tmp/x', 'me-sidekick-zsh'));
   assert.equal(inj.env.USER_ZDOTDIR, '/Users/me');
   assert.equal(inj.env.VSCODE_INJECTION, '1');
   assert.ok(inj.env.VSCODE_NONCE);
