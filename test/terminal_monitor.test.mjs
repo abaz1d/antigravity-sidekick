@@ -64,6 +64,7 @@ test('terminal monitor controller lists sessions, shows limit reached, focuses, 
     processTitle: i === 0 ? 'node' : '',
     kind: i === 0 ? 'local' : 'ssh',
     cwd: `/tmp/ws-${i}`,
+    projectRoot: i === 0 ? '/Users/dev/my-project' : null,
     alive: i < 10,
     exitCode: i < 10 ? null : 0,
     pid: 1000 + i,
@@ -115,6 +116,11 @@ test('terminal monitor controller lists sessions, shows limit reached, focuses, 
   await new Promise((r) => setTimeout(r, 20));
 
   assert.equal(state.activeTabKey, 'terminals');
+  const projCard = body.querySelector('[data-tm-project="my-project"]');
+  assert.ok(projCard);
+  assert.match(projCard.textContent, /1 session/);
+  assert.match(projCard.textContent, /zsh \(node\)/);
+  assert.ok(body.querySelector('[data-tm-project="SSH Sessions"]'));
   assert.match(body.textContent, /12 \/ 12 sessions used \(10 running, 2 exited\)/);
   assert.match(body.textContent, /Limit reached/);
   assert.match(body.textContent, /Drawer/);

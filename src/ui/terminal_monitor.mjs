@@ -1,6 +1,29 @@
 import { esc } from '../highlight.mjs';
 import { ci } from './codicons.mjs';
 
+function sessionProjectInfo(s) {
+  const root = s.containerKey || s.projectRoot || s.projectRoots?.[0] || (s.kind === 'local' ? s.cwd : '');
+  const clean = String(root || '').replace(/[/\\]+$/, '');
+  const name = clean ? clean.split(/[/\\]/).pop() || '' : '';
+  if (name) return { key: `proj:${clean}`, name, path: clean, icon: 'folder' };
+  if (s.kind === 'ssh') return { key: 'ssh', name: 'SSH Sessions', path: '', icon: 'remote-explorer' };
+  return { key: 'other', name: 'Other Sessions', path: '', icon: 'terminal' };
+}
+
+function groupSessionsByProject(sessions) {
+  const groups = new Map();
+  for (const s of sessions) {
+    const info = sessionProjectInfo(s);
+    let grp = groups.get(info.key);
+    if (!grp) {
+      grp = { ...info, sessions: [] };
+      groups.set(info.key, grp);
+    }
+    grp.sessions.push(s);
+  }
+  return [...groups.values()];
+}
+
 function formatRelativeAge(ts) {
   if (!Number.isFinite(ts) || ts <= 0) return '';
   const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -185,7 +208,7 @@ export function createTerminalMonitorController({
         <div class="settings-row-info">
           <div class="svc-row-main">
             <span class="svc-state-dot ${s.alive ? 'running' : 'stopped'}" aria-hidden="true"></span>
-            <span class="settings-row-label">${esc(titleText)}</span>
+            <span class="settings-row-label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(titleText)}</span>
             <span class="host-meta-tag">${esc(kindLabel)}</span>
             <span class="host-meta-tag">${esc(stateLabel)}</span>
             <span class="host-meta-tag">${esc(locLabel)}</span>
@@ -199,6 +222,20 @@ export function createTerminalMonitorController({
               : ''
           }
           <button type="button" class="btn-sm danger" data-tm-close="${esc(s.sessionId)}" ${busy ? 'disabled' : ''}>Close</button>
+        </div>
+      </div>`;
+  }
+
+  function renderProjectCard(group) {
+    const count = group.sessions.length;
+    return `
+      <div class="wg-card" data-tm-project="${esc(group.name)}">
+        <div class="wg-card-head" style="display:flex;align-items:center;justify-content:space-between;gap:8px;text-transform:none" title="${esc(group.path || group.name)}">
+          <span class="svc-row-main">${ci(group.icon)}<span>${esc(group.name)}</span></span>
+          <span class="host-meta-tag">${count} ${count === 1 ? 'session' : 'sessions'}</span>
+        </div>
+        <div class="settings-rows" style="border:none;border-radius:0">
+          ${group.sessions.map(renderSessionRow).join('')}
         </div>
       </div>`;
   }
@@ -226,7 +263,7 @@ export function createTerminalMonitorController({
             </div>`
           : total === 0
             ? '<div class="sidebar-empty">No active backend terminal sessions.</div>'
-            : `<div class="settings-rows">${monState.sessions.map(renderSessionRow).join('')}</div>`;
+            : `<div style="display:flex;flex-direction:column;gap:12px">${groupSessionsByProject(monState.sessions).map(renderProjectCard).join('')}</div>`;
 
     body.innerHTML = `
       <div class="settings-page">
