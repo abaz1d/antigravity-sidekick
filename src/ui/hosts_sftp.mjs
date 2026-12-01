@@ -69,7 +69,89 @@ const HOST_ICONS = {
   permissions: ci('lock'),
   editFile: ci('go-to-file'),
   stop: ci('debug-stop'),
+  folder: ci('folder'),
+  folderOpen: ci('folder-opened'),
 };
+
+const HOSTS_COLLAPSED_KEY = 'sidekick_hosts_collapsed_v1';
+const cmpAlpha = (a, b) =>
+  String(a || '').localeCompare(String(b || ''), undefined, { sensitivity: 'base', numeric: true });
+
+/** Split a group path like "Termius/BKPM" into trimmed non-empty folder segments. */
+export function parseGroupSegments(groupName, defaultGroup = 'General') {
+  const parts = String(groupName || '')
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.length ? parts : [defaultGroup];
+}
+
+/** Build an alphabetically sorted folder tree from items grouped by "/"-separated paths. */
+export function buildGroupTree(items, { defaultGroup = 'General', getGroup, getLabel } = {}) {
+  const root = { name: '', path: '', children: new Map(), items: [], totalCount: 0 };
+  for (const item of items || []) {
+    const segments = parseGroupSegments(getGroup ? getGroup(item) : item?.group, defaultGroup);
+    let node = root;
+    let curPath = '';
+    for (const seg of segments) {
+      curPath = curPath ? `${curPath}/${seg}` : seg;
+      if (!node.children.has(seg)) {
+        node.children.set(seg, { name: seg, path: curPath, children: new Map(), items: [], totalCount: 0 });
+      }
+      node = node.children.get(seg);
+    }
+    node.items.push(item);
+  }
+  const finalize = (node) => {
+    const children = [...node.children.values()].sort((a, b) => cmpAlpha(a.name, b.name)).map(finalize);
+    const sortedItems = [...node.items].sort((a, b) =>
+      cmpAlpha(getLabel ? getLabel(a) : a?.label || a?.title, getLabel ? getLabel(b) : b?.label || b?.title),
+    );
+    const totalCount = sortedItems.length + children.reduce((sum, c) => sum + c.totalCount, 0);
+    return { name: node.name, path: node.path, children, items: sortedItems, totalCount };
+  };
+  return finalize(root);
+}
+
+/** Collect unique group paths (including parent prefixes) for form datalist suggestions. */
+export function collectGroupPaths(items, defaultGroup = 'General') {
+  const paths = new Set();
+  for (const item of items || []) {
+    let cur = '';
+    for (const seg of parseGroupSegments(item?.group, defaultGroup)) {
+      cur = cur ? `${cur}/${seg}` : seg;
+      paths.add(cur);
+    }
+  }
+  return [...paths].sort(cmpAlpha);
+}
+
+function getSafeStorage(storage) {
+  if (storage !== undefined) return storage;
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadCollapsedGroups(storage) {
+  try {
+    const raw = getSafeStorage(storage)?.getItem(HOSTS_COLLAPSED_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveCollapsedGroups(set, storage) {
+  try {
+    getSafeStorage(storage)?.setItem(HOSTS_COLLAPSED_KEY, JSON.stringify([...set]));
+  } catch {
+    // Ignore quota or sandboxed iframe storage failures
+  }
+}
 
 export const SFTP_ARCHIVE_RE = /\.(tar\.(?:gz|bz2|xz)|tgz|tar|zip)$/i;
 const SFTP_STREAMABLE_RE = /\.(png|jpe?g|gif|webp|svg|ico|bmp|avif|mp4|webm|mov|m4v|mp3|wav|ogg|m4a|flac|aac)$/i;
@@ -259,7 +341,7 @@ export function createHostsAndSftpController({
     sshKeys: [],
     keychainAvailable: true,
     query: '',
-    collapsedGroups: new Set(),
+    collapsedGroups: loadCollapsedGroups(),
     panelMode: null, // 'add' | 'edit' | 'import' | 'snippet_add' | 'snippet_edit' | 'known' | 'keys' | null
     editingHost: null,
     editingSnippet: null,
@@ -550,20 +632,24 @@ export function createHostsAndSftpController({
   function renderSnippetFormHtml() {
     const sn = hostState.editingSnippet;
     const isEdit = hostState.panelMode === 'snippet_edit';
+    const groupOpts = collectGroupPaths(hostState.snippets)
+      .map((g) => `<option value="${esc(g)}"></option>`)
+      .join('');
     return `
       <form id="snippetForm" class="hosts-form" novalidate>
         <div class="hosts-form-title">
           <span>${isEdit ? 'Edit Snippet' : 'New Command Snippet'}</span>
           <button type="button" class="icon-btn" id="snippetFormCancelTop" title="Close Form (Esc)" aria-label="Close Form">${ICONS.clear}</button>
         </div>
-        <div class="hosts-field-row" style="grid-template-columns:1fr 96px">
+        <div class="hosts-field-row" style="grid-template-columns:1fr 136px">
           <div class="hosts-field">
             <label for="sfTitle">Title</label>
             <div class="input-wrap"><input id="sfTitle" type="text" placeholder="Tail API Logs" value="${esc(sn.title)}" autocomplete="off" required /></div>
           </div>
           <div class="hosts-field">
-            <label for="sfGroup">Group</label>
-            <div class="input-wrap"><input id="sfGroup" type="text" placeholder="General" value="${esc(sn.group)}" autocomplete="off" /></div>
+            <label for="sfGroup" title="Use / for nested folders, e.g. Termius/BKPM">Group</label>
+            <div class="input-wrap"><input id="sfGroup" type="text" list="skSnippetGroupList" placeholder="General or A/B" value="${esc(sn.group)}" autocomplete="off" /></div>
+            <datalist id="skSnippetGroupList">${groupOpts}</datalist>
           </div>
         </div>
         <div class="hosts-field">
@@ -583,6 +669,9 @@ export function createHostsAndSftpController({
     const h = hostState.editingHost;
     const isEdit = hostState.panelMode === 'edit';
     const keyListOpts = hostState.sshKeys.map((k) => `<option value="${esc(k)}"></option>`).join('');
+    const hostGroupOpts = collectGroupPaths(hostState.hosts)
+      .map((g) => `<option value="${esc(g)}"></option>`)
+      .join('');
     return `
       <form id="hostForm" class="hosts-form" novalidate>
         <div class="hosts-form-title">
@@ -638,8 +727,9 @@ export function createHostsAndSftpController({
             <div class="input-wrap"><input id="hfUser" class="sk-sensitive" type="text" placeholder="ubuntu" value="${esc(h.username)}" autocomplete="off" spellcheck="false" /></div>
           </div>
           <div class="hosts-field">
-            <label for="hfGroup">Group</label>
-            <div class="input-wrap"><input id="hfGroup" type="text" placeholder="General" value="${esc(h.group)}" autocomplete="off" /></div>
+            <label for="hfGroup" title="Use / for nested folders, e.g. TRASPAC/Prod">Group</label>
+            <div class="input-wrap"><input id="hfGroup" type="text" list="skHostGroupList" placeholder="General or A/B" value="${esc(h.group)}" autocomplete="off" /></div>
+            <datalist id="skHostGroupList">${hostGroupOpts}</datalist>
           </div>
         </div>
         <div class="hosts-field-row even">
@@ -788,24 +878,44 @@ export function createHostsAndSftpController({
       );
     });
 
-    const cmpAlpha = (a, b) =>
-      String(a || '').localeCompare(String(b || ''), undefined, { sensitivity: 'base', numeric: true });
+    const hostTree = buildGroupTree(filtered, {
+      getGroup: (h) => h.group,
+      getLabel: (h) => h.label || h.hostname,
+    });
 
-    // Group hosts by group name (alphabetical groups and items)
-    const groups = new Map();
-    for (const h of filtered) {
-      const g = h.group || 'General';
-      if (!groups.has(g)) groups.set(g, []);
-      groups.get(g).push(h);
-    }
-    const sortedGroups = [...groups.entries()]
-      .sort(([ga], [gb]) => cmpAlpha(ga, gb))
-      .map(([gName, items]) => [
-        gName,
-        [...items].sort((a, b) => cmpAlpha(a.label || a.hostname, b.label || b.hostname)),
-      ]);
+    const hostsGuidesHtml = (count) => {
+      let html = '';
+      for (let i = 0; i < count; i++) {
+        html += `<span class="tree-guide" style="left:${16 + i * 14}px" aria-hidden="true"></span>`;
+      }
+      return html;
+    };
 
-    const renderHostCard = (h, { inRecent = false } = {}) => {
+    const renderGroupTree = (node, { depth, keyPrefix, forceOpen, renderItem, addAttr }) => {
+      const out = [];
+      for (const child of node.children) {
+        const key = `${keyPrefix}:${child.path}`;
+        const isOpen = forceOpen || !hostState.collapsedGroups.has(key);
+        out.push(`
+          <div class="section-header hosts-subgroup" style="--depth:${depth}" role="button" tabindex="0" data-host-group="${esc(key)}" aria-expanded="${isOpen}">
+            ${hostsGuidesHtml(depth)}
+            <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
+            <i class="hosts-group-icon" aria-hidden="true">${isOpen ? HOST_ICONS.folderOpen : HOST_ICONS.folder}</i>
+            <div class="hosts-group-label">${esc(child.name)}</div>
+            <span class="section-count">${child.totalCount}</span>
+            <span class="row-actions">
+              <button type="button" class="row-action-btn" ${addAttr}="${esc(child.path)}" title="New in ${esc(child.path)}" aria-label="New in ${esc(child.path)}">${ICONS.plus}</button>
+            </span>
+          </div>`);
+        if (isOpen) {
+          out.push(...renderGroupTree(child, { depth: depth + 1, keyPrefix, forceOpen, renderItem, addAttr }));
+          for (const item of child.items) out.push(renderItem(item, depth));
+        }
+      }
+      return out;
+    };
+
+    const renderHostCard = (h, { inRecent = false, depth = 1 } = {}) => {
       const target =
         h.protocol === 'serial'
           ? `${h.hostname} @ ${h.baudRate || 115200}`
@@ -835,7 +945,8 @@ export function createHostsAndSftpController({
             .join('')
         : '';
       return `
-              <div class="host-card${tunnelsOpen ? ' has-tunnels' : ''}" data-host-id="${esc(h.id)}">
+              <div class="host-card hosts-nested-card${tunnelsOpen ? ' has-tunnels' : ''}" style="--depth:${depth}" data-host-id="${esc(h.id)}">
+                ${hostsGuidesHtml(depth + 1)}
                 <button type="button" class="host-card-main" data-host-ssh="${esc(h.id)}" title="Open ${esc(PROTOCOL_LABELS[h.protocol || 'ssh'])} Terminal: ${esc(target)}">
                   <span class="host-card-title">
                     <span>${esc(h.label)}</span>
@@ -871,66 +982,77 @@ export function createHostsAndSftpController({
     };
 
     const listParts = [];
-    const recent = q
-      ? []
-      : hostState.hosts
-          .filter((h) => h.lastUsedAt)
-          .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
-          .slice(0, 5);
-    if (recent.length && hostState.hosts.length > 3) {
-      const recentOpen = !hostState.collapsedGroups.has('__recent__');
-      listParts.push(`
-          <div class="section-header" role="button" tabindex="0" data-host-group="__recent__">
+    const hostsSecKey = '__hosts__';
+    const hostsSecOpen = Boolean(q) || !hostState.collapsedGroups.has(hostsSecKey);
+    listParts.push(`
+      <div class="section-header hosts-root-header" role="button" tabindex="0" data-host-group="${hostsSecKey}" aria-expanded="${hostsSecOpen}">
+        <span class="tree-chevron">${hostsSecOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
+        <span>Hosts</span>
+        <span class="section-count">${filtered.length}</span>
+        <span class="row-actions">
+          <button type="button" class="row-action-btn" data-host-add-inline="1" title="New SSH Host" aria-label="New SSH Host">${ICONS.plus}</button>
+        </span>
+      </div>
+    `);
+
+    if (hostsSecOpen) {
+      const recent = q
+        ? []
+        : hostState.hosts
+            .filter((h) => h.lastUsedAt)
+            .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
+            .slice(0, 5);
+      if (recent.length && hostState.hosts.length > 3) {
+        const recentOpen = !hostState.collapsedGroups.has('__recent__');
+        listParts.push(`
+          <div class="section-header hosts-subgroup" style="--depth:1" role="button" tabindex="0" data-host-group="__recent__" aria-expanded="${recentOpen}">
+            ${hostsGuidesHtml(1)}
             <span class="tree-chevron">${recentOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
-            <span>Recent</span>
+            <i class="hosts-group-icon" aria-hidden="true">${HOST_ICONS.queue}</i>
+            <div class="hosts-group-label">Recent</div>
             <span class="section-count">${recent.length}</span>
           </div>`);
-      if (recentOpen) for (const h of recent) listParts.push(renderHostCard(h, { inRecent: true }));
-    }
-    if (hostState.loading && !hostState.loaded) {
-      listParts.push('<div class="sidebar-empty">Loading SSH hosts and ~/.ssh/config…</div>');
-    } else if (hostState.error) {
-      listParts.push(`
-        <div class="sidebar-empty">
-          <div style="color:var(--sk-git-deleted);margin-bottom:8px">Failed to load hosts: ${esc(hostState.error)}</div>
-          <button type="button" class="btn-sm secondary" id="btnRetryHosts">Retry</button>
-        </div>
-      `);
-    } else if (hostState.hosts.length === 0) {
-      listParts.push(`
-        <div class="sidebar-empty">
-          <div style="margin-bottom:8px">No SSH hosts saved and no entries found in ~/.ssh/config.</div>
-          <div class="inline-confirm-actions">
-            <button type="button" class="btn-sm primary" id="btnEmptyAddHost">Add Host</button>
-            <button type="button" class="btn-sm secondary" id="btnEmptyImportHost">Import</button>
-          </div>
-        </div>
-      `);
-    } else if (filtered.length === 0) {
-      listParts.push(`
-        <div class="sidebar-empty">
-          <div>No saved host matches "${esc(hostState.query.trim())}". Press Connect to open an ad-hoc SSH session.</div>
-        </div>
-      `);
-    } else {
-      for (const [groupName, items] of sortedGroups) {
-        const isOpen = !hostState.collapsedGroups.has(groupName);
+        if (recentOpen) for (const h of recent) listParts.push(renderHostCard(h, { inRecent: true, depth: 1 }));
+      }
+      if (hostState.loading && !hostState.loaded) {
+        listParts.push('<div class="sidebar-empty">Loading SSH hosts and ~/.ssh/config…</div>');
+      } else if (hostState.error) {
         listParts.push(`
-          <div class="section-header" role="button" tabindex="0" data-host-group="${esc(groupName)}">
-            <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
-            <span>${esc(groupName)}</span>
-            <span class="section-count">${items.length}</span>
+          <div class="sidebar-empty">
+            <div style="color:var(--sk-git-deleted);margin-bottom:8px">Failed to load hosts: ${esc(hostState.error)}</div>
+            <button type="button" class="btn-sm secondary" id="btnRetryHosts">Retry</button>
           </div>
         `);
-        if (isOpen) {
-          for (const h of items) {
-            listParts.push(renderHostCard(h));
-          }
-        }
+      } else if (hostState.hosts.length === 0) {
+        listParts.push(`
+          <div class="sidebar-empty">
+            <div style="margin-bottom:8px">No SSH hosts saved and no entries found in ~/.ssh/config.</div>
+            <div class="inline-confirm-actions">
+              <button type="button" class="btn-sm primary" id="btnEmptyAddHost">Add Host</button>
+              <button type="button" class="btn-sm secondary" id="btnEmptyImportHost">Import</button>
+            </div>
+          </div>
+        `);
+      } else if (filtered.length === 0) {
+        listParts.push(`
+          <div class="sidebar-empty">
+            <div>No saved host matches "${esc(hostState.query.trim())}". Press Connect to open an ad-hoc SSH session.</div>
+          </div>
+        `);
+      } else {
+        listParts.push(
+          ...renderGroupTree(hostTree, {
+            depth: 1,
+            keyPrefix: '__hostgrp__',
+            forceOpen: Boolean(q),
+            renderItem: (h, depth) => renderHostCard(h, { depth }),
+            addAttr: 'data-host-add-group',
+          }),
+        );
       }
     }
 
-    // ---- Command Snippets Section (Termius-style, alphabetical by title) ----
+    // ---- Command Snippets Section (Termius-style, nested folders via "/") ----
     const filteredSnippets = hostState.snippets
       .filter((sn) => {
         if (!q) return true;
@@ -942,11 +1064,11 @@ export function createHostsAndSftpController({
       })
       .sort((a, b) => cmpAlpha(a.title, b.title));
     const snipSecKey = '__snippets__';
-    const snipSecOpen = !hostState.collapsedGroups.has(snipSecKey);
+    const snipSecOpen = Boolean(q) || !hostState.collapsedGroups.has(snipSecKey);
     const liveCount = getLiveTerminalCount?.() || 0;
 
     listParts.push(`
-      <div class="section-header" role="button" tabindex="0" data-host-group="${snipSecKey}">
+      <div class="section-header hosts-root-header" role="button" tabindex="0" data-host-group="${snipSecKey}" aria-expanded="${snipSecOpen}">
         <span class="tree-chevron">${snipSecOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
         <span>Snippets</span>
         <span class="section-count">${filteredSnippets.length}</span>
@@ -956,49 +1078,14 @@ export function createHostsAndSftpController({
       </div>
     `);
 
-    if (snipSecOpen) {
-      if (hostState.snippets.length === 0) {
-        listParts.push(`
-          <div class="sidebar-empty">
-            <div style="margin-bottom:8px">No snippets saved yet. Save frequent commands for one-click run or paste.</div>
-            <button type="button" class="btn-sm secondary" id="btnEmptyAddSnippet">Add Snippet</button>
-          </div>
-        `);
-      } else if (filteredSnippets.length === 0) {
-        listParts.push('<div class="sidebar-empty">No snippets match the current filter.</div>');
-      } else {
-        const packages = new Map();
-        for (const sn of filteredSnippets) {
-          const pkg = sn.group || 'General';
-          if (!packages.has(pkg)) packages.set(pkg, []);
-          packages.get(pkg).push(sn);
-        }
-        const showPackages = packages.size > 1;
-        const orderedSnippets = [];
-        for (const [pkg, items] of [...packages.entries()].sort(([a], [b]) => cmpAlpha(a, b))) {
-          const key = `__snippkg__:${pkg}`;
-          const open = !hostState.collapsedGroups.has(key);
-          if (showPackages) orderedSnippets.push({ header: pkg, key, open, count: items.length });
-          if (!showPackages || open) orderedSnippets.push(...items);
-        }
-        for (const sn of orderedSnippets) {
-          if (sn.header) {
-            listParts.push(`
-          <div class="section-header snippet-package" role="button" tabindex="0" data-host-group="${esc(sn.key)}">
-            <span class="tree-chevron">${sn.open ? ICONS.chevronDown : ICONS.chevronRight}</span>
-            <span>${esc(sn.header)}</span>
-            <span class="section-count">${sn.count}</span>
-          </div>`);
-            continue;
-          }
-          const preview = sn.command.split('\n')[0];
-          const groupTag = '';
-          listParts.push(`
-            <div class="snippet-card" data-snip-id="${esc(sn.id)}">
+    const renderSnippetCard = (sn, depth = 0) => {
+      const preview = sn.command.split('\n')[0];
+      return `
+            <div class="snippet-card hosts-nested-card" style="--depth:${depth}" data-snip-id="${esc(sn.id)}">
+              ${hostsGuidesHtml(depth + 1)}
               <button type="button" class="snippet-card-main" data-snip-run="${esc(sn.id)}" title="Run snippet in active terminal">
                 <span class="host-card-title">
                   <span>${esc(sn.title)}</span>
-                  ${groupTag ? `<span class="host-meta-tag">${esc(groupTag)}</span>` : ''}
                 </span>
                 <span class="snippet-card-cmd sk-sensitive">${esc(preview)}</span>
               </button>
@@ -1015,7 +1102,40 @@ export function createHostsAndSftpController({
                 <button type="button" class="row-action-btn" data-snip-del="${esc(sn.id)}" title="Delete Snippet" aria-label="Delete ${esc(sn.title)}">${HOST_ICONS.trash}</button>
               </div>
             </div>
-          `);
+          `;
+    };
+
+    if (snipSecOpen) {
+      if (hostState.snippets.length === 0) {
+        listParts.push(`
+          <div class="sidebar-empty">
+            <div style="margin-bottom:8px">No snippets saved yet. Save frequent commands for one-click run or paste.</div>
+            <button type="button" class="btn-sm secondary" id="btnEmptyAddSnippet">Add Snippet</button>
+          </div>
+        `);
+      } else if (filteredSnippets.length === 0) {
+        listParts.push('<div class="sidebar-empty">No snippets match the current filter.</div>');
+      } else {
+        const snipTree = buildGroupTree(filteredSnippets, {
+          getGroup: (sn) => sn.group,
+          getLabel: (sn) => sn.title,
+        });
+        const onlyFlatGeneral =
+          snipTree.children.length === 1 &&
+          snipTree.children[0].name === 'General' &&
+          snipTree.children[0].children.length === 0;
+        if (onlyFlatGeneral) {
+          for (const sn of snipTree.children[0].items) listParts.push(renderSnippetCard(sn, 0));
+        } else {
+          listParts.push(
+            ...renderGroupTree(snipTree, {
+              depth: 1,
+              keyPrefix: '__snippkg__',
+              forceOpen: Boolean(q),
+              renderItem: (sn, depth) => renderSnippetCard(sn, depth),
+              addAttr: 'data-snip-add-group',
+            }),
+          );
         }
       }
     }
@@ -1435,10 +1555,28 @@ export function createHostsAndSftpController({
     const listEl = document.getElementById('hostsList');
     if (listEl) {
       listEl.onclick = async (e) => {
+        const hostInlineAdd = e.target.closest('[data-host-add-inline]');
+        if (hostInlineAdd) {
+          e.stopPropagation();
+          openAddHostForm(null);
+          return;
+        }
+        const hostGroupAdd = e.target.closest('[data-host-add-group]');
+        if (hostGroupAdd) {
+          e.stopPropagation();
+          openAddHostForm({ group: hostGroupAdd.dataset.hostAddGroup });
+          return;
+        }
         const snipInlineAdd = e.target.closest('[data-snip-add-inline]');
         if (snipInlineAdd) {
           e.stopPropagation();
           openSnippetForm(null);
+          return;
+        }
+        const snipGroupAdd = e.target.closest('[data-snip-add-group]');
+        if (snipGroupAdd) {
+          e.stopPropagation();
+          openSnippetForm({ group: snipGroupAdd.dataset.snipAddGroup });
           return;
         }
         const snipCopy = e.target.closest('[data-snip-copy]');
@@ -1505,6 +1643,7 @@ export function createHostsAndSftpController({
           const g = groupHdr.dataset.hostGroup;
           if (hostState.collapsedGroups.has(g)) hostState.collapsedGroups.delete(g);
           else hostState.collapsedGroups.add(g);
+          saveCollapsedGroups(hostState.collapsedGroups);
           renderHostsBody(container);
           return;
         }

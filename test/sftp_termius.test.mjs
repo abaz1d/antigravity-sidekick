@@ -12,12 +12,17 @@ import {
   rightsToMode,
 } from '../src/sftp.mjs';
 import {
+  buildGroupTree,
+  collectGroupPaths,
   createHostsAndSftpController,
   filterSftpEntries,
   formatEta,
   formatSpeed,
+  loadCollapsedGroups,
   modeBitsToObject,
   objectToModeOctal,
+  parseGroupSegments,
+  saveCollapsedGroups,
   sortSftpEntries,
   splitBreadcrumbSegments,
 } from '../src/ui/hosts_sftp.mjs';
@@ -542,6 +547,141 @@ test('SFTP UI helpers and dual-pane DOM controller (sorting, dotfiles, multi-sel
     assert.ok(body.querySelector('[data-sftp-conflict-act="overwrite"]'));
     assert.ok(body.querySelector('[data-sftp-conflict-act="rename"]'));
     assert.ok(body.querySelector('[data-sftp-conflict-act="skip"]'));
+  } finally {
+    g.window = prev.window;
+    g.document = prev.document;
+    g.localStorage = prev.localStorage;
+    dom.window.close();
+  }
+});
+
+test('Hosts & Snippets nested group tree, datalist paths, and collapsed persistence', async (t) => {
+  assert.deepEqual(parseGroupSegments('Termius / BKPM / Prod'), ['Termius', 'BKPM', 'Prod']);
+  assert.deepEqual(parseGroupSegments('///'), ['General']);
+
+  const tree = buildGroupTree(
+    [
+      { id: '1', title: 'z-cmd', group: 'Termius/BKPM' },
+      { id: '2', title: 'a-cmd', group: 'Termius/BKPM' },
+      { id: '3', title: 'root-cmd', group: 'Termius' },
+      { id: '4', title: 'gen-cmd', group: '' },
+    ],
+    { getLabel: (x) => x.title },
+  );
+  assert.equal(tree.totalCount, 4);
+  assert.deepEqual(
+    tree.children.map((c) => `${c.name}:${c.totalCount}`),
+    ['General:1', 'Termius:3'],
+  );
+  assert.deepEqual(
+    tree.children[1].children.map((c) => `${c.name}:${c.totalCount}`),
+    ['BKPM:2'],
+  );
+  assert.deepEqual(
+    tree.children[1].children[0].items.map((x) => x.title),
+    ['a-cmd', 'z-cmd'],
+  );
+  assert.deepEqual(
+    collectGroupPaths([{ group: 'Termius/BKPM' }, { group: 'General' }]),
+    ['General', 'Termius', 'Termius/BKPM'],
+  );
+
+  // Storage round-trip
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  saveCollapsedGroups(new Set(['__snippkg__:Termius', '__hosts__']), fakeStorage);
+  assert.deepEqual([...loadCollapsedGroups(fakeStorage)], ['__snippkg__:Termius', '__hosts__']);
+
+  if (!JSDOM) {
+    t.skip('jsdom not installed');
+    return;
+  }
+  const dom = new JSDOM('<div id="sidebar"></div>', { url: 'http://localhost/' });
+  const g = globalThis;
+  const prev = { window: g.window, document: g.document, localStorage: g.localStorage };
+  g.window = dom.window;
+  g.document = dom.window.document;
+  g.localStorage = dom.window.localStorage;
+  try {
+    const sidebar = dom.window.document.getElementById('sidebar');
+    const ctrl = createHostsAndSftpController({
+      callTool: async (name, args) => {
+        if (name === 'sidekick_ssh_hosts' && args.action === 'list') {
+          return {
+            hosts: [
+              { id: 'h1', label: 'SERVER 6', hostname: '192.168.1.6', group: 'TRASPAC/Prod', source: 'local' },
+              { id: 'h2', label: 'SERVER 12', hostname: '192.168.1.12', group: 'TRASPAC/Dev', source: 'local' },
+            ],
+            snippets: [
+              { id: 's1', title: 'Engagment Dev', command: 'cd /var/www', group: 'General' },
+              { id: 's2', title: 'BKPM Logs', command: 'tail -f app.log', group: 'Termius/BKPM' },
+            ],
+            sshKeys: [],
+          };
+        }
+        return { tunnels: [] };
+      },
+      showToast: () => {},
+      ICONS: { chevronDown: 'v', chevronRight: '>', plus: '+', refresh: 'r', clear: 'x' },
+      rerenderSidebar: () => ctrl.renderHostsBody(sidebar),
+    });
+
+    await ctrl.loadHosts();
+    ctrl.renderHostsBody(sidebar);
+
+    // Distinct Hosts and Snippets top-level headers without icons (like other sidebar sections)
+    const rootHeaders = [...sidebar.querySelectorAll('.hosts-root-header')];
+    assert.deepEqual(
+      rootHeaders.map((el) => el.dataset.hostGroup),
+      ['__hosts__', '__snippets__'],
+    );
+    assert.equal(sidebar.querySelectorAll('.hosts-root-header .hosts-group-icon').length, 0);
+
+    // Explorer-style .tree-guide indent lines rendered per depth level
+    const bkpmFolder = sidebar.querySelector('[data-host-group="__snippkg__:Termius/BKPM"]');
+    assert.deepEqual(
+      [...bkpmFolder.querySelectorAll(':scope > .tree-guide')].map((g) => g.style.left),
+      ['16px', '30px'],
+    );
+    const bkpmItem = sidebar.querySelector('[data-snip-id="s2"]');
+    assert.deepEqual(
+      [...bkpmItem.querySelectorAll(':scope > .tree-guide')].map((g) => g.style.left),
+      ['16px', '30px', '44px'],
+    );
+
+    // Nested folder hierarchy with depth variables
+    const subgroups = [...sidebar.querySelectorAll('.hosts-subgroup')].map((el) => ({
+      key: el.dataset.hostGroup,
+      depth: el.style.getPropertyValue('--depth'),
+    }));
+    assert.deepEqual(subgroups, [
+      { key: '__hostgrp__:TRASPAC', depth: '1' },
+      { key: '__hostgrp__:TRASPAC/Dev', depth: '2' },
+      { key: '__hostgrp__:TRASPAC/Prod', depth: '2' },
+      { key: '__snippkg__:General', depth: '1' },
+      { key: '__snippkg__:Termius', depth: '1' },
+      { key: '__snippkg__:Termius/BKPM', depth: '2' },
+    ]);
+
+    // Collapsing a folder persists to localStorage and hides nested items
+    sidebar.querySelector('[data-host-group="__snippkg__:Termius"]').click();
+    assert.equal(sidebar.querySelector('[data-host-group="__snippkg__:Termius/BKPM"]'), null);
+    assert.ok(loadCollapsedGroups(dom.window.localStorage).has('__snippkg__:Termius'));
+
+    // Search filter temporarily reveals matching items inside collapsed folders
+    const qInput = sidebar.querySelector('#hostQuickInput');
+    qInput.value = 'BKPM';
+    qInput.dispatchEvent(new dom.window.Event('input'));
+    assert.ok(sidebar.querySelector('[data-snip-id="s2"]'));
+    qInput.value = '';
+    qInput.dispatchEvent(new dom.window.Event('input'));
+
+    // Group "+" quick-add prefills the Group field
+    sidebar.querySelector('[data-host-add-group="TRASPAC/Prod"]').click();
+    assert.equal(sidebar.querySelector('#hfGroup').value, 'TRASPAC/Prod');
   } finally {
     g.window = prev.window;
     g.document = prev.document;
