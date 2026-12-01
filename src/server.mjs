@@ -34,6 +34,7 @@ import {
   gitStage,
   gitSyncAction,
   gitUnstage,
+  hydrateAgentCommitPlan,
   inferWorkspacesFromArtifactsDir,
   listAllFiles,
   listDirectory,

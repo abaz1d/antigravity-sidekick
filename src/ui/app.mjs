@@ -21,6 +21,7 @@ import {
 import { createDragContextController, toFileUri } from './drag_context.mjs';
 import { createCodeEditorController } from './code_editor.mjs';
 import { createExplorerController } from './explorer.mjs';
+import { setExplorerDensity } from './explorer_model.mjs';
 import { buildPathMenuItems, revealLabel } from './path_menu.mjs';
 import { createSearchController } from './search_view.mjs';
 import { createGitUi } from './git_ui.mjs';

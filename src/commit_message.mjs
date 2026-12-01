@@ -120,6 +120,11 @@ export function inferFeatureArea(relPath) {
   while (idx < dirParts.length && GENERIC_ROOT_DIRS.has(dirParts[idx].toLowerCase())) {
     idx++;
   }
+  while (idx + 1 < dirParts.length && GENERIC_LAYER_DIRS.has(dirParts[idx].toLowerCase())) {
+    const seg = dirParts[idx].toLowerCase();
+    if (seg === 'features' || seg === 'modules' || seg === 'domains') break;
+    idx++;
+  }
 
   if (idx < dirParts.length) {
     const seg = dirParts[idx].toLowerCase();
@@ -243,9 +248,9 @@ function extractSymbolsFromDiff(diffText) {
   const hunkSeen = new Set();
   const hunkModified = [];
   const patterns = [
-    /^([+-])\s{0,2}(?:(export)\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]{2,})\s*\(/,
-    /^([+-])\s{0,2}(?:(export|public|open)\s+(?:default\s+)?)?(?:abstract\s+|final\s+|internal\s+)?class\s+([A-Za-z_$][\w$]{2,})\b/,
-    /^([+-])\s{0,2}(?:(export)\s+)?(?:const|let)\s+([A-Za-z_$][\w$]{2,})\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
+    /^([+-])\s{0,4}(?:(export)\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]{2,})\s*\(/,
+    /^([+-])\s{0,4}(?:(export|public|open)\s+(?:default\s+)?)?(?:abstract\s+|final\s+|internal\s+)?class\s+([A-Za-z_$][\w$]{2,})\b/,
+    /^([+-])\s{0,4}(?:(export)\s+)?(?:const|let)\s+([A-Za-z_$][\w$]{2,})\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
     /^([+-])\s*(server\.registerTool|registerAppTool)\(\s*(?:server\s*,\s*)?['"`]([^'"`]+)['"`]/,
     /^([+-])\s{0,4}(?:async\s+)?(def)\s+([A-Za-z_][\w]{2,})\s*\(/,
     /^([+-])\s{0,4}(?:(?:(public|open)|private|internal|fileprivate|static|override)\s+)*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][\w]{2,})\s*[<(]/,
@@ -330,12 +335,98 @@ function isUnderUiDir(relPath) {
   return /(^|\/)(ui|components|views|pages|screens|styles)\//i.test(relPath);
 }
 
-export function groupFilesByFeature(files, numstat = {}) {
+const TEST_STOP_TOKENS = new Set(['test', 'tests', 'spec', 'specs', 'unit', 'integration', 'e2e', 'plus', 'helper', 'helpers', 'mock', 'mocks', 'util', 'utils']);
+
+function stemTokens(relPath) {
+  const stem = basename(String(relPath || ''), extname(String(relPath || '')))
+    .replace(/\.(test|spec|e2e|d|min)$/i, '')
+    .replace(/[-_](test|spec|e2e)$/i, '');
+  return stem
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2 && !TEST_STOP_TOKENS.has(t));
+}
+
+function extractImportTargets(text) {
+  const targets = [];
+  const src = String(text || '');
+  const rx = /(?:from\s+|import\s*\(|require\s*\(|import\s+)['"]([^'"]+)['"]/g;
+  let m;
+  while ((m = rx.exec(src)) !== null) targets.push(m[1]);
+  return targets;
+}
+
+function resolveTestTargetArea(testFile, codeGroups, { diffByFile = null, getNew = null } = {}) {
+  if (!codeGroups.length) return null;
+  const content = getNew?.(testFile.relPath) || diffByFile?.get(testFile.relPath) || '';
+  const imports = extractImportTargets(content);
+  if (imports.length) {
+    const votes = new Map();
+    for (const imp of imports) {
+      const clean = imp.replace(/\\/g, '/').replace(/^\.\//, '');
+      const impBase = basename(clean).toLowerCase();
+      const impNoExt = basename(clean, extname(clean)).toLowerCase();
+      for (const g of codeGroups) {
+        for (const f of g.files) {
+          const fNorm = f.relPath.replace(/\\/g, '/').toLowerCase();
+          const fBase = basename(fNorm);
+          const fNoExt = basename(fNorm, extname(fNorm));
+          if (
+            (impBase && fBase === impBase) ||
+            (impNoExt && fNoExt === impNoExt) ||
+            (clean.length > 3 && fNorm.endsWith(clean.toLowerCase()))
+          ) {
+            votes.set(g.scope, (votes.get(g.scope) || 0) + 1);
+          }
+        }
+      }
+    }
+    if (votes.size) {
+      const ranked = [...votes.entries()].sort((a, b) => b[1] - a[1]);
+      if (ranked.length === 1 || ranked[0][1] > ranked[1][1]) return ranked[0][0];
+    }
+  }
+
+  // Fallback: match leading domain token (e.g. test/db_manager_plus.test.mjs -> scope "db")
+  const tokens = stemTokens(testFile.relPath);
+  if (tokens.length) {
+    const byToken = new Map();
+    for (const g of codeGroups) {
+      const groupTokens = new Set([g.scope, ...g.files.flatMap((f) => stemTokens(f.relPath))]);
+      const hits = tokens.filter((t) => groupTokens.has(t));
+      if (hits.length) byToken.set(g.scope, hits.length + (g.scope === tokens[0] ? 2 : 0));
+    }
+    if (byToken.size) {
+      const ranked = [...byToken.entries()].sort((a, b) => b[1] - a[1]);
+      if (ranked.length === 1 || ranked[0][1] > ranked[1][1]) return ranked[0][0];
+    }
+  }
+  return null;
+}
+
+export function groupFilesByFeature(files, numstat = {}, { diffByFile = null, getNew = null } = {}) {
   const byArea = new Map();
+  const deferredTests = [];
   for (const f of files) {
+    if (isTestFile(f.relPath)) {
+      deferredTests.push(f);
+      continue;
+    }
     const area = inferFeatureArea(f.relPath);
     if (!byArea.has(area)) byArea.set(area, []);
     byArea.get(area).push(f);
+  }
+
+  const codeGroupsSnapshot = [...byArea.entries()]
+    .filter(([scope]) => !META_SCOPES.has(scope))
+    .map(([scope, list]) => ({ scope, files: list }));
+
+  for (const tf of deferredTests) {
+    const matched = resolveTestTargetArea(tf, codeGroupsSnapshot, { diffByFile, getNew });
+    const area = matched || inferFeatureArea(tf.relPath);
+    if (!byArea.has(area)) byArea.set(area, []);
+    byArea.get(area).push(tf);
   }
 
   const makeGroup = (scope, list) => {
@@ -427,6 +518,105 @@ export function groupFilesByFeature(files, numstat = {}) {
   return groups;
 }
 
+const HUB_GENERIC_SCOPES = new Set(['ui', 'core', 'server', 'app', 'styles', 'style', 'index', 'main']);
+
+function groupMatchKeywords(group, diffByFile) {
+  const kw = new Set();
+  const addWord = (w) => {
+    const clean = String(w || '').toLowerCase().trim();
+    if (clean.length >= 2 && !TEST_STOP_TOKENS.has(clean) && !GENERIC_STEMS.has(clean)) kw.add(clean);
+  };
+  addWord(group.scope);
+  for (const part of String(group.scope || '').split(/[-_]+/)) addWord(part);
+  for (const f of group.files || []) {
+    for (const tok of stemTokens(f.relPath)) addWord(tok);
+    const diff = diffByFile?.get(f.relPath) || '';
+    if (diff) {
+      const syms = extractSymbolsFromDiff(diff.slice(0, 8000));
+      for (const s of [...syms.added, ...syms.modified].slice(0, 6)) {
+        for (const tok of s.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/)) {
+          if (tok.length >= 3 && !GENERIC_STEMS.has(tok)) kw.add(tok);
+        }
+      }
+    }
+  }
+  return [...kw];
+}
+
+function scoreHunkForKeywords(relPath, hunk, keywords) {
+  const isCss = isStyleFile(relPath);
+  const header = String(hunk.header || '').toLowerCase();
+  const changed = String(hunk.text || '')
+    .split('\n')
+    .filter((l) => (l.startsWith('+') || l.startsWith('-')) && !l.startsWith('+++') && !l.startsWith('---'))
+    .join('\n')
+    .toLowerCase();
+  let score = 0;
+  for (const kw of keywords) {
+    const escKw = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (isCss) {
+      const cssHits = (changed.match(new RegExp(`(?:\\.|#|--|\\/\\*[^\\n]*\\b)${escKw}(?:[-_a-z0-9]|\\b)`, 'g')) || []).length;
+      score += Math.min(cssHits, 4) * 2;
+      if (new RegExp(`(?:\\.|#|\\/\\*.*)${escKw}`).test(header)) score += 3;
+    } else {
+      const headerHit = new RegExp(`(?:^|[^a-z0-9])${escKw}(?:[a-z0-9_]|$|[^a-z0-9])`).test(header) ? 3 : 0;
+      const bodyHits = (changed.match(new RegExp(`(?:^|[^a-z0-9])${escKw}(?:[-_a-z0-9]*)(?=$|[^a-z0-9])`, 'g')) || []).length;
+      score += headerHit + Math.min(bodyHits, 5);
+    }
+  }
+  return score;
+}
+
+/**
+ * Routes hunks of a multi-hunk modified file into existing feature groups when its hunks clearly
+ * belong to different features (or moves the whole file when all hunks point to one feature group).
+ */
+export function routeHunksToGroups(file, hunks, groups, diffByFile = null) {
+  if (!file || !Array.isArray(hunks) || hunks.length === 0) return null;
+  const ownScope = inferFeatureArea(file.relPath);
+  const isHub = HUB_GENERIC_SCOPES.has(ownScope) || isStyleFile(file.relPath);
+  if (!isHub) return null;
+  const candidates = (groups || [])
+    .filter((g) => !META_SCOPES.has(g.scope) && g.scope !== ownScope && !HUB_GENERIC_SCOPES.has(g.scope))
+    .map((g) => ({ scope: g.scope, keywords: groupMatchKeywords(g, diffByFile) }))
+    .filter((c) => c.keywords.length > 0);
+  if (!candidates.length) return null;
+
+  const assignments = hunks.map((h) => {
+    const ranked = candidates
+      .map((c) => ({ scope: c.scope, score: scoreHunkForKeywords(file.relPath, h, c.keywords) }))
+      .filter((r) => r.score >= 2)
+      .sort((a, b) => b.score - a.score);
+    if (!ranked.length) return null;
+    if (ranked.length > 1 && ranked[0].score === ranked[1].score) return null;
+    return ranked[0].scope;
+  });
+
+  const matchedScopes = [...new Set(assignments.filter(Boolean))];
+  if (matchedScopes.length === 0) return null;
+  if (matchedScopes.length === 1) {
+    // Move the whole style/hub file only if every hunk matched (or no other hunk stayed neutral in a multi-hunk code hub)
+    if (hunks.length === 1 || assignments.every((a) => a === matchedScopes[0])) {
+      return { singleScope: matchedScopes[0] };
+    }
+    return null;
+  }
+
+  if (hunks.length < 2) return null;
+  const hasOwnGroup = groups.some((g) => g.scope === ownScope) || groups.some((g) => g.files?.some((f) => f.relPath === file.relPath));
+  const ownGroupScope = groups.find((g) => g.files?.some((f) => f.relPath === file.relPath))?.scope || ownScope;
+  const byScope = new Map();
+  let lastScope = hasOwnGroup ? ownGroupScope : matchedScopes[0];
+  for (let i = 0; i < hunks.length; i++) {
+    const target = assignments[i] || lastScope;
+    lastScope = target;
+    if (!byScope.has(target)) byScope.set(target, []);
+    byScope.get(target).push(hunks[i].id);
+  }
+  if (byScope.size < 2) return null;
+  return { byScope };
+}
+
 export function makeBatchId(now = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
   const stamp =
@@ -498,12 +688,141 @@ function isCodeFile(f) {
   return !isTestFile(f.relPath) && !isDocFile(f.relPath) && !isNoiseDiffFile(f.relPath) && !isBuildOrConfigFile(f.relPath);
 }
 
+const CSS_ASPECTS = [
+  [/\b(?:display\s*:\s*(?:flex|grid)|flex-|grid-|align-|justify-|gap\s*:|position\s*:)/i, 'layout'],
+  [/\b(?:padding|margin|width|height|min-|max-|inset)\b/i, 'spacing'],
+  [/\b(?:color|background|border-color|fill|stroke|opacity|var\(--)/i, 'colors'],
+  [/\b(?:font-|line-height|letter-spacing|text-)/i, 'typography'],
+  [/\b(?:overflow|scroll|scrollbar)/i, 'scrolling'],
+  [/\b(?:transition|animation|transform|:hover|:focus)/i, 'states'],
+];
+
+const GENERIC_CSS_TOKENS = new Set(['btn', 'sm', 'lg', 'xs', 'wrap', 'row', 'col', 'item', 'list', 'body', 'head', 'header', 'footer', 'icon', 'label', 'text', 'box', 'card', 'panel', 'active', 'open', 'hidden', 'disabled', 'hover', 'focus']);
+
+function extractCssSummary(files, diffByFile, lang) {
+  const styleFiles = files.filter((f) => isStyleFile(f.relPath));
+  if (!styleFiles.length) return null;
+  const areaCounts = new Map();
+  const aspects = [];
+  const addArea = (raw) => {
+    const tokens = String(raw || '')
+      .replace(/^[-.#]+/, '')
+      .toLowerCase()
+      .split(/[-_]+/)
+      .filter((t) => t.length >= 2 && !GENERIC_CSS_TOKENS.has(t));
+    if (!tokens.length) return;
+    const key = tokens.slice(0, 2).join(' ');
+    areaCounts.set(key, (areaCounts.get(key) || 0) + 1);
+  };
+  const changedLines = [];
+  for (const f of styleFiles) {
+    const patch = diffByFile.get(f.relPath) || '';
+    for (const l of patch.split('\n')) {
+      if (l.startsWith('@@ ')) {
+        const hm = l.match(/@@[^@]*@@\s*(.+)$/);
+        if (hm) {
+          for (const m of hm[1].matchAll(/[.#]([a-zA-Z][\w-]{2,})/g)) addArea(m[1]);
+        }
+        continue;
+      }
+      if (!l.startsWith('+') && !l.startsWith('-')) continue;
+      if (l.startsWith('+++') || l.startsWith('---')) continue;
+      changedLines.push(l.slice(1));
+      const body = l.slice(1);
+      if (/^\s*(?:[.#][a-zA-Z]|@media|@keyframes)/.test(body)) {
+        const selectorPart = body.split('{')[0];
+        for (const m of selectorPart.matchAll(/[.#]([a-zA-Z][\w-]{2,})/g)) {
+          if (m[0][0] === '#' && /^[0-9a-f]{3,8}$/i.test(m[1])) continue;
+          addArea(m[1]);
+        }
+      }
+      if (/^\s*--([a-zA-Z][\w-]{2,})\s*:/.test(body)) {
+        const vm = body.match(/^\s*--([a-zA-Z][\w-]{2,})\s*:/);
+        if (vm) addArea(vm[1]);
+      }
+    }
+  }
+  const joined = changedLines.join('\n');
+  for (const [rx, name] of CSS_ASPECTS) {
+    if (rx.test(joined) && !aspects.includes(name)) aspects.push(name);
+  }
+  const areas = [...areaCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([k]) => k)
+    .slice(0, 3);
+  if (!areas.length && !aspects.length) return null;
+  const verb = lang === 'id' ? 'rapikan tampilan' : 'refine';
+  const suffix = lang === 'id' ? '' : ' styling';
+  const target = areas.length ? joinList(areas, lang) : joinList(aspects.slice(0, 2), lang);
+  return {
+    areas,
+    aspects: aspects.slice(0, 4),
+    phrase: areas.length ? `${verb} ${target}${suffix}` : `${LANG_TEXT[lang]?.update || 'update'} ${target} styles`,
+  };
+}
+
+function countGuardFixes(diffText) {
+  let guards = 0;
+  for (const l of String(diffText || '').split('\n')) {
+    if (!l.startsWith('+') || l.startsWith('+++')) continue;
+    const s = l.slice(1);
+    if (/\bif\s*\(\s*![\w.$]+\s*\)\s*(?:return|continue|throw|break)\b/.test(s)) guards++;
+    else if (/\b(?:try\s*\{|Number\.isFinite|Array\.isArray|clearTimeout|clearInterval|removeEventListener|preventDefault|stopPropagation)\b/.test(s)) guards++;
+    else if (/(?:===\s*null|!==\s*null|==\s*null|===\s*undefined|\?\?\s*['"`0\[]|\?\.)/.test(s)) guards++;
+    else if (/\bMath\.(?:max|min)\s*\(/.test(s)) guards++;
+  }
+  return guards;
+}
+
+function extractUiLabels(diffText) {
+  const labels = [];
+  for (const l of String(diffText || '').split('\n')) {
+    if (!l.startsWith('+') || l.startsWith('+++')) continue;
+    const m = l.match(/(?:aria-label|title|placeholder|showToast)\s*[=:(]\s*['"`]([^'"`]{4,48})['"`]/);
+    if (m && !/\$\{|\{|\}/.test(m[1]) && !labels.includes(m[1])) labels.push(m[1]);
+  }
+  return labels.slice(0, 4);
+}
+
+function detectCodeChangePattern(diffText, lang) {
+  const added = [];
+  for (const l of String(diffText || '').split('\n')) {
+    if (l.startsWith('+') && !l.startsWith('+++')) added.push(l.slice(1));
+  }
+  if (!added.length) return null;
+  const joined = added.join('\n');
+  const typeImport = joined.match(/import\s+type\s+\{?\s*([A-Z][\w$]{2,})/);
+  const hasTypeChanges =
+    Boolean(typeImport) ||
+    /\bas\s+(?:unknown|string|number|boolean|any|[A-Z][\w$]+)\b/.test(joined) ||
+    /\b(?:let|const)\s+[\w$]+\s*:\s*(?:[A-Z][\w$]+|string|number|boolean)\b/.test(joined);
+  const hasEventWrap = /\bon:[a-zA-Z]+\s*=\s*\{\s*\(\)\s*=>|\bon[A-Z][a-zA-Z]+\s*=\s*\{\s*\(\)\s*=>/.test(joined);
+  if (hasTypeChanges && hasEventWrap) {
+    return lang === 'id'
+      ? `perketat tipe TypeScript${typeImport ? ` (${typeImport[1]})` : ''} dan event handler`
+      : `tighten TypeScript types${typeImport ? ` (${typeImport[1]})` : ''} and event handlers`;
+  }
+  if (hasTypeChanges) {
+    return lang === 'id'
+      ? `perketat tipe TypeScript${typeImport ? ` (${typeImport[1]})` : ''}`
+      : `tighten TypeScript types${typeImport ? ` (${typeImport[1]})` : ''}`;
+  }
+  if (hasEventWrap) {
+    return lang === 'id' ? 'perbarui event handler komponen' : 'update component event handlers';
+  }
+  return null;
+}
+
 /** What a set of files did: { verb, items, phrase } — new symbols first, then new files, changed symbols, file names. */
 function describeChange(allFiles, diffByFile, lang, type) {
   const t = LANG_TEXT[lang] || LANG_TEXT.en;
   // When code and its tests change together, the code says what the commit does
   const nonTest = allFiles.filter((f) => !isTestFile(f.relPath));
   const files = nonTest.length ? nonTest : allFiles;
+  if (files.every((f) => isStyleFile(f.relPath))) {
+    const css = extractCssSummary(files, diffByFile, lang);
+    if (css) return { verb: lang === 'id' ? 'rapikan tampilan' : 'refine', items: css.areas.length ? css.areas : css.aspects, phrase: css.phrase, css };
+  }
   const diff = files
     .map((f) => diffByFile.get(f.relPath) || '')
     .join('\n')
@@ -540,6 +859,15 @@ function describeChange(allFiles, diffByFile, lang, type) {
     const verb = type === 'fix' ? t.fix : t.update;
     const items = modified.slice(0, 3);
     return { verb, items, phrase: `${verb} ${joinList(items, lang)}` };
+  }
+  const uiLabels = extractUiLabels(diff);
+  if (uiLabels.length) {
+    const verb = type === 'fix' ? t.fix : t.update;
+    return { verb, items: uiLabels.slice(0, 2), phrase: `${verb} ${joinList(uiLabels.slice(0, 2).map((s) => s.toLowerCase()), lang)}` };
+  }
+  const patternPhrase = detectCodeChangePattern(diff, lang);
+  if (patternPhrase) {
+    return { verb: t.update, items: [patternPhrase], phrase: patternPhrase };
   }
   const verb = type === 'fix' ? t.fix : t.update;
   const items = files.slice(0, 2).map((f) => routeName(f.relPath) || f.name);
@@ -1105,6 +1433,10 @@ function codeEvidence(files, numstat, diffByFile) {
     .join('\n');
   const docsToo = files.some((f) => isDocFile(f.relPath)) && code.length > 0;
   const newOptions = (diff.match(/^\+\s+(?:readonly\s+)?[\w$]+\?:\s*\S/gm) || []).length;
+  const newCode = code.some((f) => f.code === 'A' || f.code === 'U');
+  const guardFixes = countGuardFixes(diff);
+  const commentFix = /\b(fix(e[sd])?|bug|crash|regression|workaround|perbaik\w*|bugfix|prevent|guard)\b/i.test(addedComments);
+  const codeFix = !newCode && guardFixes >= 1 && (added.length === 0 || (del >= 1 && add <= 60));
   return {
     docsToo,
     newOptions,
@@ -1112,8 +1444,9 @@ function codeEvidence(files, numstat, diffByFile) {
     del,
     added,
     modified,
-    newCode: code.some((f) => f.code === 'A' || f.code === 'U'),
-    fixSignal: /\b(fix(e[sd])?|bug|crash|regression|workaround|perbaik\w*|bugfix|prevent|guard)\b/i.test(addedComments),
+    guardFixes,
+    newCode,
+    fixSignal: commentFix || codeFix,
     perfSignal: PERF_RE.test(addedCode),
   };
 }
@@ -1278,7 +1611,19 @@ function specialChange(ctx, lang) {
   const cos = cosmeticKind(files, diffByFile);
   if (cos === 'format') return { kind: 'format', type: 'style', desc: `${lang === 'id' ? 'rapikan format' : 'format'} ${listPhrase(names(files), lang, 2)}`, body: [] };
   if (cos === 'comments') return { kind: 'comments', type: 'docs', desc: `${t.update} ${lang === 'id' ? 'komentar di' : 'comments in'} ${listPhrase(names(files), lang, 2)}`, body: [] };
-  if (all((f) => isStyleFile(f.relPath))) return { kind: 'css', type: 'style', desc: `${t.update} ${listPhrase(names(files), lang, 2)}`, body: [] };
+  if (all((f) => isStyleFile(f.relPath))) {
+    const css = extractCssSummary(files, diffByFile, lang);
+    if (css) {
+      const body = [];
+      if (css.areas.length > 1) {
+        for (const area of css.areas) body.push(`- ${area}${css.aspects.length ? ` (${css.aspects.slice(0, 2).join(', ')})` : ''}`);
+      } else if (css.aspects.length) {
+        body.push(`- ${lang === 'id' ? 'aspek tampilan' : 'styling updates'}: ${css.aspects.join(', ')}`);
+      }
+      return { kind: 'css', type: 'style', desc: css.phrase, body };
+    }
+    return { kind: 'css', type: 'style', desc: `${t.update} ${listPhrase(names(files), lang, 2)}`, body: [] };
+  }
   return null;
 }
 
@@ -1289,6 +1634,88 @@ function formatSubject({ type, scope, desc, summary, conventional, ticket }) {
   let subject = conventional ? `${summary.gitmoji ? `${GITMOJI_BY_TYPE[type] || '🔧'} ` : ''}${type}${scope ? `(${scope})` : ''}: ${d}` : d;
   if (ticket && summary.ticketPrefix) subject = summary.ticketPrefix.replace('{t}', ticket.ref.replace(/^#/, '')) + subject;
   return truncateSubject(subject, 72);
+}
+
+function displayFileLabel(f, allFiles) {
+  const dupes = allFiles.filter((o) => o.name === f.name);
+  if (dupes.length <= 1) return f.name;
+  const parts = String(f.relPath || '').split('/').filter(Boolean).slice(0, -1);
+  const otherPartsList = dupes.filter((o) => o.relPath !== f.relPath).map((o) => String(o.relPath || '').split('/').filter(Boolean).slice(0, -1));
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const seg = parts[i];
+    if (GENERIC_ROOT_DIRS.has(seg.toLowerCase())) continue;
+    if (otherPartsList.some((op) => op[op.length - (parts.length - i)] !== seg)) return `${seg}/${f.name}`;
+  }
+  return f.relPath;
+}
+
+function formatFileBullet(f, diffByFile, lang, type, allFiles = [f]) {
+  const fd = describeChange([f], diffByFile, lang, type);
+  const diff = diffByFile.get(f.relPath) || '';
+  const label = displayFileLabel(f, allFiles);
+  if (isTestFile(f.relPath)) {
+    const tn = testNames([f], diffByFile);
+    if (tn.length) return `- ${label}: ${lang === 'id' ? 'uji' : 'cover'} ${tn.slice(0, 2).join('; ')}`;
+  }
+  const base = fd.items.length === 1 && fd.items[0] === f.name ? `${fd.verb} ${label}` : `${label}: ${fd.phrase}`;
+  const extras = [];
+  if (fd.css?.aspects?.length) extras.push(fd.css.aspects.slice(0, 3).join(', '));
+  else {
+    const guards = countGuardFixes(diff);
+    if (guards >= 2 && !/\b(fix|guard|perbaik)/i.test(fd.phrase)) {
+      extras.push(lang === 'id' ? 'tambah validasi & guard' : 'add null/error guards');
+    }
+    const labels = extractUiLabels(diff);
+    if (labels.length && !fd.items.some((i) => labels.includes(i))) {
+      extras.push(`${lang === 'id' ? 'UI' : 'UI'}: ${labels.slice(0, 2).join(', ')}`);
+    }
+  }
+  return extras.length ? `- ${base} (${extras.join('; ')})` : `- ${base}`;
+}
+
+function elaborateGroupBullet(g, diffByFile, lang, type) {
+  const gd = describeChange(g.files, diffByFile, lang, type);
+  const extras = [];
+  const hasTests = g.files.some((f) => isTestFile(f.relPath));
+  const hasStyles = g.files.some((f) => isStyleFile(f.relPath));
+  const diff = g.files.map((f) => diffByFile.get(f.relPath) || '').join('\n').slice(0, 12000);
+  if (hasStyles && !gd.css) {
+    const css = extractCssSummary(g.files, diffByFile, lang);
+    if (css?.areas?.length) extras.push(`${lang === 'id' ? 'gaya' : 'styling'}: ${css.areas.slice(0, 2).join(', ')}`);
+  }
+  if (countGuardFixes(diff) >= 2 && !/\b(fix|guard|perbaik)/i.test(gd.phrase)) {
+    extras.push(lang === 'id' ? 'guard validasi' : 'safety guards');
+  }
+  if (hasTests) {
+    const tn = testNames(g.files.filter((f) => isTestFile(f.relPath)), diffByFile);
+    extras.push(tn.length ? `${lang === 'id' ? 'tes' : 'tests'}: ${tn[0]}` : lang === 'id' ? 'termasuk tes' : 'with tests');
+  }
+  return extras.length ? `- ${g.scope}: ${gd.phrase} (${extras.join('; ')})` : `- ${g.scope}: ${gd.phrase}`;
+}
+
+function elaborateSingleFileBody(f, diffByFile, lang, subjectDesc) {
+  const diff = diffByFile.get(f.relPath) || '';
+  if (!diff) return [];
+  const lines = [];
+  const { added, modified } = extractSymbolsFromDiff(diff);
+  const normSubj = String(subjectDesc || '').toLowerCase();
+  const extraAdded = added.filter((s) => !normSubj.includes(s.toLowerCase()));
+  const extraMod = modified.filter((s) => !normSubj.includes(s.toLowerCase()));
+  if (extraAdded.length) lines.push(`- ${LANG_TEXT[lang].add} ${joinList(extraAdded.slice(0, 4), lang)}`);
+  if (extraMod.length) lines.push(`- ${LANG_TEXT[lang].update} ${joinList(extraMod.slice(0, 4), lang)}`);
+  const guards = countGuardFixes(diff);
+  if (guards >= 1) {
+    lines.push(`- ${lang === 'id' ? 'tambah guard validasi/penanganan error' : 'add validation and error-handling guards'}`);
+  }
+  const labels = extractUiLabels(diff);
+  if (labels.length) {
+    lines.push(`- ${lang === 'id' ? 'perbarui label/aksi UI' : 'update UI actions/labels'}: ${labels.slice(0, 3).join(', ')}`);
+  }
+  const why = commentDescription([f], diffByFile, 96);
+  if (why && !normSubj.includes(why.toLowerCase()) && lines.length < 4) {
+    lines.push(`- ${why}`);
+  }
+  return lines.slice(0, 4);
 }
 
 /**
@@ -1306,7 +1733,7 @@ export function buildCommitSuggestions(
   const numstat = ctx.numstat || {};
   const diffByFile = ctx.diffByFile || new Map();
   const files = sortFilesByImpact(ctx.files || [], numstat);
-  const featureGroups = groups || groupFilesByFeature(files, numstat);
+  const featureGroups = groups || groupFilesByFeature(files, numstat, { diffByFile, getNew: ctx.getNew });
   const ticket = ctx.ticket !== undefined ? ctx.ticket : ticketFromBranch(ctx.branch);
   const conventional = summary.usesConventional || usesConventional(ctx.recentSubjects || []);
   const typed = parsePrefixSpec(String(prefix || '').replace(/!?:\s*$/, ''));
@@ -1384,20 +1811,23 @@ export function buildCommitSuggestions(
   let bodyLines = special?.body || [];
   if (!special) {
     if (featureGroups.length > 1 && forcedScope === null) {
-      for (const g of featureGroups.slice(0, 6)) bodyLines.push(`- ${g.scope}: ${describeChange(g.files, diffByFile, lang, typeOrder[0]).phrase}`);
+      for (const g of featureGroups.slice(0, 6)) bodyLines.push(elaborateGroupBullet(g, diffByFile, lang, typeOrder[0]));
       if (featureGroups.length > 6) bodyLines.push(`- ${t.more(featureGroups.length - 6)}`);
     } else if (files.length > 1) {
       const shown = files.slice(0, 6);
-      for (const f of shown) {
-        const fd = describeChange([f], diffByFile, lang, typeOrder[0]);
-        bodyLines.push(`- ${fd.items.length === 1 && fd.items[0] === f.name ? fd.phrase : `${f.name}: ${fd.phrase}`}`);
-      }
+      for (const f of shown) bodyLines.push(formatFileBullet(f, diffByFile, lang, typeOrder[0], files));
       if (files.length > shown.length) bodyLines.push(`- ${t.andMoreFiles(files.length - shown.length)}`);
+    } else if (files.length === 1) {
+      const f = files[0];
+      const churn = (numstat[f.relPath]?.add || 0) + (numstat[f.relPath]?.del || 0);
+      if (churn >= 12 || (diffByFile.get(f.relPath) || '').split(/^@@ /m).length > 2) {
+        bodyLines = elaborateSingleFileBody(f, diffByFile, lang, desc);
+      }
     }
   }
   const trailers = [ticket && !summary.ticketPrefix ? ticket.trailer : '', trailer].filter(Boolean).join('\n');
-  const compose = (subject) => {
-    let m = bodyLines.length ? `${subject}\n\n${bodyLines.join('\n')}` : subject;
+  const compose = (subject, { includeBody = true } = {}) => {
+    let m = includeBody && bodyLines.length ? `${subject}\n\n${bodyLines.join('\n')}` : subject;
     if (trailers) m = `${m}\n\n${trailers}`;
     return m;
   };
@@ -1413,9 +1843,11 @@ export function buildCommitSuggestions(
   if (typeOrder[1] && !special?.kind?.match(/^(deps|release)$/)) add(typeOrder[1], scopeCands[0], desc);
   if (scopeCands[1] !== undefined) add(typeOrder[0], scopeCands[1], desc);
   if (altDesc) add(typeOrder[0], altDesc.scope, altDesc.desc);
+  const alts = subjects.slice(1, 3).map((s) => compose(s));
+  if (bodyLines.length) alts.push(compose(subjects[0], { includeBody: false }));
   return {
     message: compose(subjects[0]),
-    alternatives: subjects.slice(1, 4).map(compose),
+    alternatives: alts.slice(0, 3),
     type: typeOrder[0],
     scope: scopeCands[0],
     kind: special?.kind || 'code',
