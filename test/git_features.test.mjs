@@ -24,8 +24,10 @@ import {
   generateCommitPlan,
   gitCommitGroups,
   buildAgentCommitContext,
+  hydrateAgentCommitPlan,
   getGitStatus,
 } from '../src/workspace.mjs';
+import { groupFilesByFeature, buildCommitSuggestions } from '../src/commit_message.mjs';
 import { computeGraphLanes, commitLengthHint, pushCommitHistory, autolinkCommitMessage } from '../src/ui/git_ui.mjs';
 import { findConflicts, resolveConflictText } from '../src/ui/editor_git.mjs';
 import { blockActionsFor, diffModeForTab, prepareDiffModel } from '../src/ui/diff_view.mjs';
@@ -264,4 +266,126 @@ test('graph lanes, commit box helpers, autolinks and merge conflicts', () => {
   assert.equal(diffModeForTab({ commitHash: 'abc' }), 'commit');
   assert.equal(diffModeForTab({ staged: true }), 'staged');
   assert.equal(diffModeForTab({ untracked: true }), 'untracked');
+});
+
+test('smart grouping pairs tests & CSS hunks by feature, detects code-level fix guards, and supports AI split plans', async () => {
+  // 1. Test file with different stem pairs to the imported feature group
+  const paired = groupFilesByFeature(
+    [
+      { relPath: 'src/ui/db_view.mjs', name: 'db_view.mjs', code: 'M' },
+      { relPath: 'test/db_manager_plus.test.mjs', name: 'db_manager_plus.test.mjs', code: 'A' },
+      { relPath: 'src/ui/terminal_monitor.mjs', name: 'terminal_monitor.mjs', code: 'M' },
+    ],
+    {
+      'src/ui/db_view.mjs': { add: 10, del: 2 },
+      'test/db_manager_plus.test.mjs': { add: 12, del: 0 },
+      'src/ui/terminal_monitor.mjs': { add: 10, del: 2 },
+    },
+    {
+      diffByFile: new Map([
+        ['test/db_manager_plus.test.mjs', '+import { renderDb } from "../src/ui/db_view.mjs";\n+test("db", () => {});\n'],
+      ]),
+    },
+  );
+  const dbGrp = paired.find((g) => g.scope === 'db');
+  assert.ok(dbGrp && dbGrp.files.some((f) => f.relPath === 'test/db_manager_plus.test.mjs'));
+
+  // 2. Code-level fix guards without comments score as fix, and CSS diffs describe selector areas
+  const guardSug = buildCommitSuggestions({
+    files: [{ relPath: 'src/db.mjs', name: 'db.mjs', code: 'M' }],
+    numstat: { 'src/db.mjs': { add: 4, del: 1 } },
+    diffByFile: new Map([
+      ['src/db.mjs', '@@ -10,2 +10,5 @@ function queryRows(rows) {\n+  if (!rows) return [];\n+  try {\n   return rows.slice(0);\n+  } catch { return []; }\n'],
+    ]),
+    recentSubjects: ['feat(db): add query view', 'fix(db): handle timeout'],
+  });
+  assert.equal(guardSug.type, 'fix');
+
+  const cssSug = buildCommitSuggestions({
+    files: [{ relPath: 'src/ui/styles.css', name: 'styles.css', code: 'M' }],
+    numstat: { 'src/ui/styles.css': { add: 14, del: 2 } },
+    diffByFile: new Map([
+      ['src/ui/styles.css', '@@ -1,2 +1,8 @@\n+.db-table { display: flex; padding: 8px; }\n+.terminal-row { color: #fff; }\n'],
+    ]),
+    recentSubjects: ['feat(ui): add panel'],
+  });
+  assert.equal(cssSug.type, 'style');
+  assert.match(cssSug.message, /db table/i);
+  assert.match(cssSug.message, /terminal/i);
+  assert.doesNotMatch(cssSug.message, /fff/i);
+
+  // 3. Multi-hunk styles.css splits across db & terminal feature commits cleanly, and agent plan hydrates
+  const { dir, g } = repo();
+  mkdirSync(join(dir, 'src', 'ui'), { recursive: true });
+  mkdirSync(join(dir, 'test'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'ui', 'db_view.mjs'), 'export function renderDb() {\n  return 1;\n}\n');
+  writeFileSync(join(dir, 'src', 'ui', 'terminal_view.mjs'), 'export function renderTerminal() {\n  return 1;\n}\n');
+  const cssLines = [
+    '/* db styles */',
+    '.db-panel { padding: 4px; }',
+    ...Array.from({ length: 24 }, (_, i) => `.spacer-${i} { margin: 0; }`),
+    '/* terminal styles */',
+    '.terminal-panel { padding: 4px; }',
+  ];
+  writeFileSync(join(dir, 'src', 'ui', 'styles.css'), `${cssLines.join('\n')}\n`);
+  g('add', '-A');
+  g('commit', '-qm', 'feat: initial modules');
+
+  writeFileSync(
+    join(dir, 'src', 'ui', 'db_view.mjs'),
+    'export function renderDb(rows) {\n  if (!rows) return [];\n  return rows.length;\n}\nexport function formatDbCell(v) { return String(v ?? ""); }\n',
+  );
+  writeFileSync(
+    join(dir, 'src', 'ui', 'terminal_view.mjs'),
+    'export function renderTerminal(pty) {\n  if (!pty) return "";\n  return pty.id;\n}\nexport function resizeTerminalPane(w) { return Math.max(10, w); }\n',
+  );
+  writeFileSync(
+    join(dir, 'test', 'db_plus.test.mjs'),
+    'import { renderDb } from "../src/ui/db_view.mjs";\ntest("db handles null rows", () => renderDb(null));\n',
+  );
+  cssLines[1] = '.db-panel { display: flex; padding: 8px; }';
+  cssLines[cssLines.length - 1] = '.terminal-panel { display: grid; color: #eee; }';
+  writeFileSync(join(dir, 'src', 'ui', 'styles.css'), `${cssLines.join('\n')}\n`);
+
+  const plan = await generateCommitPlan(dir, { batchTrailer: true });
+  assert.equal(plan.groups.length, 2);
+  const dbPlan = plan.groups.find((x) => x.scope === 'db');
+  const termPlan = plan.groups.find((x) => x.scope === 'terminal');
+  assert.ok(dbPlan && termPlan);
+  assert.ok(dbPlan.relPaths.includes('src/ui/db_view.mjs'));
+  assert.ok(dbPlan.relPaths.includes('test/db_plus.test.mjs'));
+  assert.ok(dbPlan.hunks?.some((h) => h.relPath === 'src/ui/styles.css' && h.ids.length === 1));
+  assert.ok(termPlan.hunks?.some((h) => h.relPath === 'src/ui/styles.css' && h.ids.length === 1));
+  assert.match(dbPlan.message, /refine db styling/i);
+  assert.match(termPlan.message, /refine terminal styling/i);
+
+  const ctxPlan = await buildAgentCommitContext(dir, { mode: 'plan' });
+  assert.match(ctxPlan.text, /Suggested split groups/);
+  assert.match(ctxPlan.text, /Available hunks for multi-hunk files/);
+
+  const hydrated = await hydrateAgentCommitPlan(dir, {
+    groups: [
+      {
+        scope: 'db',
+        message: 'feat(db): format cells safely\n\n- Guard null rows and format cells',
+        relPaths: ['src/ui/db_view.mjs', 'test/db_plus.test.mjs'],
+        hunks: dbPlan.hunks,
+      },
+      {
+        scope: 'terminal',
+        message: 'feat(terminal): add pane resizing\n\n- Clamp width and update grid styles',
+        relPaths: ['src/ui/terminal_view.mjs'],
+        hunks: termPlan.hunks,
+      },
+    ],
+    batchTrailer: true,
+  });
+  assert.equal(hydrated.source, 'ai');
+  assert.equal(hydrated.groups.length, 2);
+  assert.match(hydrated.groups[0].message, /Batch: /);
+
+  await gitCommitGroups(dir, {
+    groups: hydrated.groups.map((gr) => ({ message: gr.message, relPaths: gr.relPaths, hunks: gr.hunks })),
+  });
+  assert.equal((await getGitStatus(dir)).totalChanges, 0);
 });

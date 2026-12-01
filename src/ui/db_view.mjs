@@ -2183,6 +2183,10 @@ export function createDbController({
         paused: false,
         pollTimer: null,
         selectedSeq: null,
+        selectedEv: null,
+        scrollTop: 0,
+        frozenSeq: null,
+        detailExpanded: false,
       };
     }
     return q.monitor;
@@ -6152,21 +6156,34 @@ export function createDbController({
       .join('');
   }
 
-  function patchRedisMonitorDom(tab) {
+  function monMetaText(m) {
+    const shown = filterMonitorEvents(m).length;
+    const base = shown === m.events.length ? `${m.events.length} cmd(s)` : `${shown} / ${m.events.length} cmd(s)`;
+    const fresh = m.paused && m.frozenSeq != null ? m.events.filter((e) => e.seq > m.frozenSeq).length : 0;
+    return fresh ? `${base} · ${fresh} new while paused` : base;
+  }
+
+  // Pausing freezes the list (events are still captured); resuming or filtering redraws it.
+  function setMonitorPaused(m, paused) {
+    m.paused = paused;
+    m.frozenSeq = paused ? (m.events.at(-1)?.seq ?? m.cursor) : null;
+  }
+
+  function patchRedisMonitorDom(tab, { force = false } = {}) {
     const q = tab?.dbQuery;
     const m = q?.monitor;
     if (!m) return;
     const root = document.querySelector(`[data-db-monitor-tab="${CSS.escape(tab.key)}"]`);
     if (!root) return;
+    // Don't replace rows under the pointer: a click needs the same row on press and release.
+    const holdRows = !force && (m.paused || Date.now() < (m._pressUntil || 0));
     const tbody = root.querySelector('#dbMonitorRows');
-    if (tbody) tbody.innerHTML = renderMonitorRowsHtml(m);
+    if (tbody && !holdRows) tbody.innerHTML = renderMonitorRowsHtml(m);
+    if (force && m.paused) m.frozenSeq = m.events.at(-1)?.seq ?? m.cursor;
     const meta = root.querySelector('#dbMonitorMeta');
-    if (meta) {
-      const shown = filterMonitorEvents(m).length;
-      meta.textContent = shown === m.events.length ? `${m.events.length} cmd(s)` : `${shown} / ${m.events.length} cmd(s)`;
-    }
+    if (meta) meta.textContent = monMetaText(m);
     const wrap = root.querySelector('.db-grid-wrap');
-    if (wrap && !m.paused) {
+    if (wrap && !holdRows && !m.paused) {
       wrap.scrollTop = wrap.scrollHeight;
     }
   }
@@ -6181,7 +6198,7 @@ export function createDbController({
       if (ev.db !== '') dbSet.add(String(ev.db));
     }
     const dbOptions = [...dbSet].sort((a, b) => Number(a) - Number(b));
-    const selEv = m.selectedSeq != null ? m.events.find((e) => e.seq === m.selectedSeq) : null;
+    const selEv = m.selectedEv || null;
 
     body.innerHTML = `
       <div class="db-mon-shell" data-db-monitor-tab="${esc(tab.key)}">
@@ -6196,7 +6213,7 @@ export function createDbController({
               <span class="db-dot ${isRunning ? 'connected' : m.error ? 'error' : 'idle'}"></span>
               <span>${isRunning ? 'Streaming' : isStarting ? 'Connecting…' : 'Stopped'}</span>
             </span>
-            <span class="db-page-meta" id="dbMonitorMeta">${filtered.length === m.events.length ? `${m.events.length} cmd(s)` : `${filtered.length} / ${m.events.length} cmd(s)`}</span>
+            <span class="db-page-meta" id="dbMonitorMeta">${monMetaText(m)}</span>
           </div>
           <div class="db-toolbar-spacer"></div>
           <div class="db-mon-filters">
@@ -6207,7 +6224,7 @@ export function createDbController({
             <input type="text" id="inpDbMonFilter" class="db-filter-input db-mon-filter" value="${esc(m.textFilter)}" placeholder="Filter key, command, client (e.g. mfa)..." spellcheck="false" autocomplete="off" aria-label="Filter monitor events" />
           </div>
           <div class="db-actionbar">
-            <button type="button" class="btn-sm secondary ${m.paused ? 'active' : ''}" id="btnDbMonPause" title="Pause auto-scroll">${m.paused ? 'Resume scroll' : 'Pause scroll'}</button>
+            <button type="button" class="btn-sm secondary ${m.paused ? 'active' : ''}" id="btnDbMonPause" title="Freeze the list; new commands are still captured">${m.paused ? 'Resume' : 'Pause'}</button>
             ${actionBtn({ id: 'btnDbMonClear', icon: 'clear', title: 'Clear captured events' })}
             ${m.events.length ? actionBtn({ id: 'btnDbMonExport', icon: 'export', title: 'Export captured events…' }) : ''}
           </div>
@@ -6230,10 +6247,26 @@ export function createDbController({
         </div>
         ${
           selEv
-            ? `<div class="db-cell-inspector">
+            ? m.detailExpanded
+              ? `<div class="db-cell-inspector is-expanded">
+                <div class="db-inspector-head">
+                  <span class="db-inspector-meta">db${esc(selEv.db)} · ${esc(selEv.timeStr)} · ${esc(selEv.client)}</span>
+                  <span class="db-inspector-spacer"></span>
+                  <button type="button" class="btn-sm secondary" id="btnDbMonCopy">Copy</button>
+                  <button type="button" class="db-action" id="btnDbMonToggleFull" title="Collapse" aria-label="Collapse command detail">${codicon('chevron-down')}</button>
+                  <button type="button" class="db-action" id="btnDbMonCloseSel" title="Close">${codicon('close')}</button>
+                </div>
+                <div class="db-mon-full scroller">
+                  <div class="db-mon-full-row"><span class="db-mon-full-label">Command</span><code class="db-mon-full-val">${esc(selEv.cmd || '')}</code></div>
+                  ${(selEv.args || []).map((a, i) => `<div class="db-mon-full-row"><span class="db-mon-full-label">Arg ${i + 1}</span><code class="db-mon-full-val">${esc(String(a))}</code></div>`).join('')}
+                  <div class="db-mon-full-row"><span class="db-mon-full-label">Raw</span><code class="db-mon-full-val">${esc(selEv.raw)}</code></div>
+                </div>
+              </div>`
+              : `<div class="db-cell-inspector">
                 <span class="db-inspector-meta">db${esc(selEv.db)} · ${esc(selEv.timeStr)} · ${esc(selEv.client)}</span>
                 <code class="db-inspector-val">${esc(selEv.raw)}</code>
                 <button type="button" class="btn-sm secondary" id="btnDbMonCopy">Copy</button>
+                <button type="button" class="db-action" id="btnDbMonToggleFull" title="View full command" aria-label="View full command">${codicon('chevron-up')}</button>
                 <button type="button" class="db-action" id="btnDbMonCloseSel" title="Close">${codicon('close')}</button>
               </div>`
             : ''
@@ -6242,17 +6275,28 @@ export function createDbController({
     `;
 
     const wrap = body.querySelector('.db-grid-wrap');
-    if (wrap && !m.paused) wrap.scrollTop = wrap.scrollHeight;
+    // Paused: keep the reading position across redraws instead of jumping to the bottom/top
+    if (wrap) wrap.scrollTop = m.paused ? m.scrollTop || 0 : wrap.scrollHeight;
+    const rememberScroll = () => {
+      const w = body.querySelector('.db-grid-wrap');
+      if (w) m.scrollTop = w.scrollTop;
+    };
+    wrap?.addEventListener('pointerdown', () => {
+      m._pressUntil = Date.now() + 1500;
+    });
 
     body.querySelector('#btnDbMonStart')?.addEventListener('click', () => startRedisMonitorTab(tab));
     body.querySelector('#btnDbMonStop')?.addEventListener('click', () => stopRedisMonitorTab(tab));
     body.querySelector('#btnDbMonPause')?.addEventListener('click', () => {
-      m.paused = !m.paused;
+      rememberScroll();
+      setMonitorPaused(m, !m.paused);
       rerenderViewer();
     });
     body.querySelector('#btnDbMonClear')?.addEventListener('click', () => {
       m.events = [];
       m.selectedSeq = null;
+      m.selectedEv = null;
+      if (m.paused) m.frozenSeq = m.cursor;
       rerenderViewer();
       rerenderStatus?.();
     });
@@ -6270,21 +6314,28 @@ export function createDbController({
     if (dbSel) {
       dbSel.onchange = () => {
         m.dbFilter = dbSel.value;
-        patchRedisMonitorDom(tab);
+        patchRedisMonitorDom(tab, { force: true });
       };
     }
     const fInp = body.querySelector('#inpDbMonFilter');
     if (fInp) {
       fInp.oninput = () => {
         m.textFilter = fInp.value;
-        patchRedisMonitorDom(tab);
+        patchRedisMonitorDom(tab, { force: true });
       };
     }
     body.querySelector('#btnDbMonCopy')?.addEventListener('click', () => {
       if (selEv) copyText(selEv.raw, 'Copied command');
     });
+    body.querySelector('#btnDbMonToggleFull')?.addEventListener('click', () => {
+      rememberScroll();
+      m.detailExpanded = !m.detailExpanded;
+      rerenderViewer();
+    });
     body.querySelector('#btnDbMonCloseSel')?.addEventListener('click', () => {
+      rememberScroll();
       m.selectedSeq = null;
+      m.selectedEv = null;
       rerenderViewer();
     });
 
@@ -6308,7 +6359,18 @@ export function createDbController({
       const row = e.target.closest('tr[data-mon-seq]');
       if (row) {
         const seq = Number(row.dataset.monSeq);
-        m.selectedSeq = m.selectedSeq === seq ? null : seq;
+        rememberScroll();
+        if (m.selectedSeq === seq) {
+          m.selectedSeq = null;
+          m.selectedEv = null;
+        } else {
+          // Keep our own copy: the live buffer drops old events, which used to close the detail
+          const ev = m.events.find((x) => x.seq === seq) || (m.selectedEv?.seq === seq ? m.selectedEv : null);
+          if (!ev) return;
+          m.selectedSeq = seq;
+          m.selectedEv = ev;
+          if (!m.paused) setMonitorPaused(m, true);
+        }
         rerenderViewer();
       }
     };

@@ -551,3 +551,56 @@ test('UI: Redis server info tab and DB switcher', async () => {
     assert.equal(calls.find((c) => c.action === 'redis_select_db').db, '3');
   });
 });
+
+test('UI: Redis monitor pins the clicked command, pauses the list, and keeps detail after the buffer drops it', async () => {
+  await withDom(async (doc) => {
+    const viewerEl = doc.getElementById('viewer');
+    const conn = { id: 'r1', label: 'cache', driver: 'redis', source: 'saved', host: 'localhost', port: 6379, database: '0' };
+    let handler = (args) => (args.action === 'list_connections' ? { connections: [conn] } : {});
+    const { ctrl, views } = makeCtrl(async (_n, args) => handler(args));
+    ctrl.__setCall = (fn) => { handler = fn; };
+    await ctrl.refresh({ silent: true });
+    const tab = { key: 'db-query:r1:7', dbQuery: { connId: 'r1', connLabel: 'cache', driver: 'redis', mode: 'monitor', limit: 100 } };
+    views.viewer = () => ctrl.renderDbQueryTabBody(tab, viewerEl);
+    views.viewer();
+    const m = tab.dbQuery.monitor;
+    const raw = '"RPOPLPUSH" "asyncq:{app:queue:low}:pending" "asyncq:{app:queue:low}:active"';
+    const mk = (seq) => ({ seq, db: '5', timeStr: '08:39:38.234', client: 'lua', cmd: 'RPOPLPUSH', args: ['a', 'b'], raw: seq === 1 ? raw : `raw ${seq}` });
+    m.events = [mk(1), mk(2)];
+    views.viewer();
+
+    viewerEl.querySelector('tr[data-mon-seq="1"]').dispatchEvent(new doc.defaultView.MouseEvent('click', { bubbles: true }));
+    assert.equal(m.paused, true, 'selecting a row freezes the list');
+    assert.ok(viewerEl.querySelector('.db-cell-inspector'));
+
+    // The live buffer evicts the event: the pinned detail must stay
+    m.events = [mk(3)];
+    views.viewer();
+    assert.ok(viewerEl.querySelector('.db-cell-inspector').textContent.includes('RPOPLPUSH'));
+
+    viewerEl.querySelector('#btnDbMonToggleFull').click();
+    assert.ok(viewerEl.querySelector('.db-mon-full').textContent.includes('asyncq:{app:queue:low}:active'));
+
+    // Paused + live poll: the new event is counted but the rows stay put until Resume
+    m.frozenSeq = 3;
+    let polls = 0;
+    ctrl.__setCall((args) => {
+      if (args.action === 'redis_monitor_start') return { sessionId: 's1', status: 'running', cursor: 3 };
+      if (args.action === 'redis_monitor_poll') return polls++ ? { events: [], cursor: 4, status: 'running' } : { events: [mk(4)], cursor: 4, status: 'running' };
+      return {};
+    });
+    viewerEl.querySelector('#btnDbMonStart').click();
+    await new Promise((r) => setTimeout(r, 700));
+    assert.ok(!viewerEl.querySelector('#dbMonitorRows').innerHTML.includes('data-mon-seq="4"'), 'rows must not move while paused');
+    assert.ok(viewerEl.querySelector('#dbMonitorMeta').textContent.includes('1 new while paused'));
+    viewerEl.querySelector('#btnDbMonStop').click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    viewerEl.querySelector('#btnDbMonPause').click();
+    assert.equal(m.paused, false);
+    assert.ok(viewerEl.querySelector('.db-cell-inspector'), 'Resume keeps the pinned detail');
+
+    viewerEl.querySelector('#btnDbMonCloseSel').click();
+    assert.equal(viewerEl.querySelector('.db-cell-inspector'), null);
+  });
+});
