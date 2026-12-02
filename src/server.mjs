@@ -131,12 +131,15 @@ import {
   stopMenuBarHelperSync,
 } from './vpn.mjs';
 import {
+  ApiCollectionStore,
   ApiHistoryStore,
   WsClientManager,
   deleteRequestFromWorkspace,
   deleteWorkspaceEnvironment,
   executeApiRequest,
   getWorkspaceEnvironment,
+  getWorkspaceRequest,
+  importCollectionFolderToWorkspace,
   importIntoWorkspace,
   listWorkspaceCollections,
   parseCurl,
@@ -165,6 +168,9 @@ import {
   listListeningPorts,
   listWorkspaceTasks,
 } from './services.mjs';
+import { quotaSnapshot } from './ai_quota.mjs';
+import { aiUsageSnapshot } from './ai_usage.mjs';
+import { systemSnapshot } from './sysinfo.mjs';
 import {
   applyPluginUpdate,
   canRefreshMcpServer,
@@ -836,6 +842,7 @@ export function createSidekickServer(
   const termManager = extTermManager || new TerminalManager();
   const wsApiManager = new WsClientManager();
   const apiHistory = new ApiHistoryStore(dataDir);
+  const apiCollections = new ApiCollectionStore(dataDir);
   termManager.registerUpgradeHandler('/ws-api', (url, wss, req, socket, head) => {
     const sessionId = url.searchParams.get('sessionId') || '';
     const since = Number(url.searchParams.get('since') || 0);
@@ -3309,6 +3316,7 @@ export function createSidekickServer(
           'menubar_toggle',
           'open_settings',
           'remove_root_helper',
+          'repair_network',
         ]),
         id: z.string().optional(),
         name: z.string().optional(),
@@ -3417,6 +3425,15 @@ export function createSidekickServer(
             { ...data, removedRootHelper: res.removed },
           );
         }
+        if (args.action === 'repair_network') {
+          const repairedNetwork = await tunnelStore.repairNetwork();
+          const data = await tunnelStore.getSnapshot();
+          const n = repairedNetwork.repaired.length;
+          return okResult(
+            n ? `Reset DNS on ${n} network service${n === 1 ? '' : 's'}` : 'No leftover VPN DNS found',
+            { ...data, repairedNetwork },
+          );
+        }
         if (args.action === 'open_settings') {
           const res = await openMacOsControlCenterSettings();
           return okResult('Opened macOS Control Center settings', res);
@@ -3442,6 +3459,7 @@ export function createSidekickServer(
     key: z.string(),
     value: z.string(),
     enabled: z.boolean().optional(),
+    in: z.enum(['query', 'path']).optional(),
   });
   const formPairSchema = kvPairSchema.extend({
     type: z.enum(['text', 'file']).optional(),
@@ -3457,7 +3475,7 @@ export function createSidekickServer(
     headers: z.array(kvPairSchema).optional(),
     auth: z
       .object({
-        type: z.enum(['none', 'bearer', 'basic', 'apikey']).optional(),
+        type: z.enum(['none', 'inherit', 'bearer', 'basic', 'apikey']).optional(),
         token: z.string().optional(),
         username: z.string().optional(),
         password: z.string().optional(),
@@ -3475,19 +3493,23 @@ export function createSidekickServer(
       .optional(),
     relPath: z.string().nullable().optional(),
     seq: z.number().int().optional(),
+    docs: z.string().optional(),
   });
 
   server.registerTool(
     'sidekick_api',
     {
-      title: 'API Client (Postman UI + Bruno .bru Storage)',
-      description: 'List/save/delete project .bru API requests, manage .bru environments, persist request history, import Postman v2.1 / Bruno / cURL, parse/export cURL, and execute HTTP requests via Node fetch (UI internal helper).',
+      title: 'API Client (Bruno / OpenCollection + Postman UI)',
+      description: 'List/get/save/delete Bruno (.bru) and OpenCollection (.yml) API requests, link local collection repos, manage environments, persist request history, import Postman v2.1 / Bruno / OpenCollection / cURL, parse/export cURL, and execute HTTP requests via Node fetch (UI internal helper).',
       inputSchema: {
         action: z.enum([
           'list',
+          'get',
           'save',
           'delete',
           'import',
+          'link_collection',
+          'unlink_collection',
           'send',
           'parse_curl',
           'to_curl',
@@ -3511,9 +3533,12 @@ export function createSidekickServer(
         durationMs: z.number().optional(),
         request: apiRequestSchema.optional(),
         folder: z.string().optional(),
+        folderPath: z.string().optional(),
+        importMode: z.enum(['link', 'copy']).optional(),
+        collectionId: z.string().optional(),
         targetRelPath: z.string().optional(),
         relPath: z.string().optional(),
-        format: z.enum(['postman', 'bru', 'curl']).optional(),
+        format: z.enum(['postman', 'bru', 'opencollection', 'curl', 'folder']).optional(),
         rawText: z.string().optional(),
         fileName: z.string().optional(),
         timeoutMs: z.number().int().optional(),
@@ -3526,35 +3551,78 @@ export function createSidekickServer(
     },
     async (args) => {
       try {
+        const linked = args.workspace ? apiCollections.list(args.workspace) : [];
         if (args.action === 'list') {
           if (!args.workspace) throw new Error('Workspace path is required.');
-          const data = listWorkspaceCollections(args.workspace);
+          const data = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
           const { history } = apiHistory.list(args.workspace);
           return okResult(`Loaded ${data.requests.length} API request(s)`, { ...data, history });
+        }
+        if (args.action === 'get') {
+          if (!args.workspace || !args.relPath) throw new Error('workspace and relPath are required.');
+          const request = getWorkspaceRequest(args.workspace, args.relPath, { linkedCollections: linked });
+          return okResult(`Loaded ${request.name}`, { request });
         }
         if (args.action === 'save') {
           if (!args.workspace) throw new Error('Workspace path is required.');
           const saved = saveRequestToWorkspace(args.workspace, args.request || {}, {
             folder: args.folder || '',
             targetRelPath: args.targetRelPath || '',
+            linkedCollections: linked,
           });
-          const col = listWorkspaceCollections(args.workspace);
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
           return okResult(`Saved ${saved.relPath}`, { ...saved, ...col });
         }
         if (args.action === 'delete') {
           if (!args.workspace || !args.relPath) throw new Error('workspace and relPath are required.');
-          const res = deleteRequestFromWorkspace(args.workspace, args.relPath);
-          const col = listWorkspaceCollections(args.workspace);
+          const res = deleteRequestFromWorkspace(args.workspace, args.relPath, { linkedCollections: linked });
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
           return okResult(`Deleted ${args.relPath}`, { ...res, ...col });
+        }
+        if (args.action === 'link_collection') {
+          if (!args.workspace) throw new Error('workspace is required.');
+          const target = args.folderPath || args.rawText || '';
+          const entry = apiCollections.add(args.workspace, target);
+          const nextLinked = apiCollections.list(args.workspace);
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: nextLinked, summaryOnly: true });
+          return okResult(`Opened collection ${entry.name}`, {
+            linked: entry,
+            imported: col.requests.length,
+            ...col,
+          });
+        }
+        if (args.action === 'unlink_collection') {
+          if (!args.workspace) throw new Error('workspace is required.');
+          const res = apiCollections.remove(args.workspace, args.collectionId || args.folderPath || '');
+          const nextLinked = apiCollections.list(args.workspace);
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: nextLinked, summaryOnly: true });
+          return okResult('Removed linked collection', { ...res, ...col });
         }
         if (args.action === 'import') {
           if (!args.workspace || !args.format) throw new Error('workspace and format are required.');
+          if (args.format === 'folder') {
+            const target = args.folderPath || args.rawText || '';
+            if (args.importMode === 'copy') {
+              const res = importCollectionFolderToWorkspace(args.workspace, target);
+              const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
+              return okResult(`Imported ${res.imported} item(s)`, { ...res, ...col });
+            }
+            const entry = apiCollections.add(args.workspace, target);
+            const nextLinked = apiCollections.list(args.workspace);
+            const col = listWorkspaceCollections(args.workspace, { linkedCollections: nextLinked, summaryOnly: true });
+            const matched = col.collections?.find((c) => c.id === entry.id || c.id.startsWith(`${entry.id}/`));
+            return okResult(`Opened collection ${entry.name}`, {
+              linked: entry,
+              imported: matched?.count ?? col.requests.length,
+              ...col,
+            });
+          }
           const res = importIntoWorkspace(args.workspace, {
             format: args.format,
             rawText: args.rawText || '',
             fileName: args.fileName || '',
           });
-          const col = listWorkspaceCollections(args.workspace);
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
           return okResult(`Imported ${res.imported} item(s)`, { ...res, ...col });
         }
         if (args.action === 'parse_curl') {
@@ -3570,6 +3638,7 @@ export function createSidekickServer(
             workspace: args.workspace || '',
             envId: args.envId || '',
             timeoutMs: args.timeoutMs,
+            linkedCollections: linked,
           });
           return okResult(`${res.status} ${res.statusText} (${res.durationMs} ms)`, res);
         }
@@ -3578,6 +3647,7 @@ export function createSidekickServer(
             workspace: args.workspace || '',
             envId: args.envId || '',
             rejectUnauthorized: args.rejectUnauthorized,
+            linkedCollections: linked,
           });
           let wsUrl = null;
           try {
@@ -3607,24 +3677,28 @@ export function createSidekickServer(
         }
         if (args.action === 'env_get') {
           if (!args.workspace || !args.envId) throw new Error('workspace and envId are required.');
-          const env = getWorkspaceEnvironment(args.workspace, args.envId);
+          const env = getWorkspaceEnvironment(args.workspace, args.envId, { linkedCollections: linked });
           return okResult(`Loaded environment ${env.name}`, env);
         }
         if (args.action === 'env_save') {
           if (!args.workspace) throw new Error('workspace is required.');
-          const saved = saveWorkspaceEnvironment(args.workspace, {
-            id: args.envId || '',
-            name: args.envName || '',
-            vars: args.vars || {},
-            secretKeys: args.secretKeys || [],
-          });
-          const col = listWorkspaceCollections(args.workspace);
+          const saved = saveWorkspaceEnvironment(
+            args.workspace,
+            {
+              id: args.envId || '',
+              name: args.envName || '',
+              vars: args.vars || {},
+              secretKeys: args.secretKeys || [],
+            },
+            { linkedCollections: linked },
+          );
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
           return okResult(`Saved environment ${saved.name}`, { saved, ...col });
         }
         if (args.action === 'env_delete') {
           if (!args.workspace || !args.envId) throw new Error('workspace and envId are required.');
-          const res = deleteWorkspaceEnvironment(args.workspace, args.envId);
-          const col = listWorkspaceCollections(args.workspace);
+          const res = deleteWorkspaceEnvironment(args.workspace, args.envId, { linkedCollections: linked });
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
           return okResult(`Deleted environment ${args.envId}`, { ...res, ...col });
         }
         if (args.action === 'history_list') {
@@ -4043,7 +4117,7 @@ export function createSidekickServer(
     {
       title: 'Services, Listening Ports, Docker & Tasks',
       description:
-        'Inspect workspace scripts/tasks (package.json, Makefile, mise.toml), listening TCP ports, and Docker containers, or trigger port termination and container actions (UI internal helper).',
+        'Inspect workspace scripts/tasks (package.json, Makefile, mise.toml), listening TCP ports, Docker containers and device resource usage (CPU, memory, disk, battery), or trigger port termination and container actions (UI internal helper).',
       inputSchema: {
         action: z.enum([
           'snapshot',
@@ -4052,7 +4126,12 @@ export function createSidekickServer(
           'docker_stop',
           'docker_restart',
           'docker_logs',
+          'system',
+          'ai_usage',
+          'ai_quota',
         ]),
+        detail: z.boolean().optional(),
+        root: z.string().optional(),
         workspaces: z.array(z.string()).optional(),
         pid: z.number().int().optional(),
         signal: z.enum(['SIGTERM', 'SIGKILL']).optional(),
@@ -4071,6 +4150,18 @@ export function createSidekickServer(
             `Tasks: ${tasks.groups.reduce((s, g) => s + g.tasks.length, 0)}, Ports: ${ports.ports.length}, Docker: ${docker.containers.length}`,
             { tasks, ports, docker, compose },
           );
+        }
+        if (args.action === 'ai_quota') {
+          const snap = await quotaSnapshot({ force: Boolean(args.detail) });
+          return okResult(snap.ok ? `AI quota (${snap.groups.length} groups)` : `AI quota unavailable (${snap.reason})`, snap);
+        }
+        if (args.action === 'ai_usage') {
+          const snap = await aiUsageSnapshot({ dataDir, root: args.root || '' });
+          return okResult(`AI usage (${snap.scope.name})`, snap);
+        }
+        if (args.action === 'system') {
+          const snap = await systemSnapshot({ root: args.root || '', detail: Boolean(args.detail) });
+          return okResult(`CPU ${snap.cpu.pct}%, memory ${snap.mem.pct}%`, snap);
         }
         if (args.action === 'kill_port') {
           const res = killPortProcess(args.pid, args.signal || 'SIGTERM');
@@ -4288,17 +4379,21 @@ export function createSidekickServer(
   server.registerTool(
     'sidekick_api_client',
     {
-      title: 'Workspace API Client (.bru)',
+      title: 'Workspace API Client (.bru / OpenCollection)',
       description:
-        'List, save, import (Postman/Bruno/cURL), convert (parse_curl/to_curl), and execute HTTP API requests stored as Bruno .bru files in the workspace. Secrets from .env/environments are masked automatically, and can only be sent to hosts already used by the workspace .bru requests or environment URLs (redirects are not followed).',
+        'List, get, save, import (Postman/Bruno/OpenCollection/cURL/Folder), convert (parse_curl/to_curl), and execute HTTP API requests stored as Bruno .bru or OpenCollection .yml files in the workspace or linked collections. Secrets from .env/environments are masked automatically, and can only be sent to hosts already used by the workspace .bru requests or environment URLs (redirects are not followed).',
       inputSchema: {
-        action: z.enum(['list', 'save', 'import', 'send', 'parse_curl', 'to_curl']),
+        action: z.enum(['list', 'get', 'save', 'import', 'link_collection', 'unlink_collection', 'send', 'parse_curl', 'to_curl']),
         workspace_path: z.string().optional().describe('Workspace absolute root path.'),
         envId: z.string().optional(),
         request: apiRequestSchema.optional(),
         folder: z.string().optional(),
+        folderPath: z.string().optional(),
+        importMode: z.enum(['link', 'copy']).optional(),
+        collectionId: z.string().optional(),
         targetRelPath: z.string().optional(),
-        format: z.enum(['postman', 'bru', 'curl']).optional(),
+        relPath: z.string().optional(),
+        format: z.enum(['postman', 'bru', 'opencollection', 'curl', 'folder']).optional(),
         rawText: z.string().optional(),
         fileName: z.string().optional(),
         timeoutMs: z.number().int().optional(),
@@ -4307,10 +4402,16 @@ export function createSidekickServer(
     async (args) => {
       try {
         const ws = args.workspace_path || '';
+        const linked = ws ? apiCollections.list(ws) : [];
         if (args.action === 'list') {
           if (!ws) throw new Error('workspace_path is required.');
-          const col = listWorkspaceCollections(ws);
-          return modelResult(`Found ${col.requests.length} .bru API request(s)`, col);
+          const col = listWorkspaceCollections(ws, { linkedCollections: linked, summaryOnly: true });
+          return modelResult(`Found ${col.requests.length} API request(s)`, col);
+        }
+        if (args.action === 'get') {
+          if (!ws || !args.relPath) throw new Error('workspace_path and relPath are required.');
+          const request = getWorkspaceRequest(ws, args.relPath, { linkedCollections: linked });
+          return modelResult(`Loaded ${request.name}`, { request });
         }
         if (args.action === 'save') {
           if (!ws) throw new Error('workspace_path is required.');
@@ -4318,11 +4419,43 @@ export function createSidekickServer(
             folder: args.folder || '',
             targetRelPath: args.targetRelPath || '',
             markAgentCreated: true,
+            linkedCollections: linked,
           });
           return modelResult(`Saved API request to ${saved.relPath}`, saved);
         }
+        if (args.action === 'link_collection') {
+          if (!ws) throw new Error('workspace_path is required.');
+          const entry = apiCollections.add(ws, args.folderPath || args.rawText || '', { agentCreated: true });
+          const nextLinked = apiCollections.list(ws);
+          const col = listWorkspaceCollections(ws, { linkedCollections: nextLinked, summaryOnly: true });
+          return modelResult(`Linked collection ${entry.name} (${col.requests.length} requests total)`, {
+            linked: entry,
+            collections: col.collections,
+            environments: col.environments,
+          });
+        }
+        if (args.action === 'unlink_collection') {
+          if (!ws) throw new Error('workspace_path is required.');
+          const res = apiCollections.remove(ws, args.collectionId || args.folderPath || '');
+          return modelResult('Unlinked collection', res);
+        }
         if (args.action === 'import') {
           if (!ws) throw new Error('workspace_path is required.');
+          if (args.format === 'folder') {
+            const target = args.folderPath || args.rawText || '';
+            if (args.importMode === 'copy') {
+              const res = importCollectionFolderToWorkspace(ws, target, { markAgentCreated: true });
+              return modelResult(`Imported ${res.imported} request(s)`, res);
+            }
+            const entry = apiCollections.add(ws, target, { agentCreated: true });
+            const nextLinked = apiCollections.list(ws);
+            const col = listWorkspaceCollections(ws, { linkedCollections: nextLinked, summaryOnly: true });
+            return modelResult(`Linked collection ${entry.name}`, {
+              linked: entry,
+              imported: col.requests.length,
+              collections: col.collections,
+            });
+          }
           const res = importIntoWorkspace(ws, {
             format: args.format || 'curl',
             rawText: args.rawText || '',
@@ -4345,6 +4478,7 @@ export function createSidekickServer(
             envId: args.envId || '',
             timeoutMs: args.timeoutMs,
             restrictSecretsToKnownHosts: true,
+            linkedCollections: linked,
           });
           return modelResult(`${res.status} ${res.statusText} (${res.durationMs} ms)`, res);
         }

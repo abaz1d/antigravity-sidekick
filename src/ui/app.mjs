@@ -13,6 +13,7 @@ import { createApiController } from './api_view.mjs';
 import { createDbController } from './db_view.mjs';
 import { createSshTabController } from './ssh_tab.mjs';
 import { createServicesController } from './services_view.mjs';
+import { createSystemMonitor } from './system_monitor.mjs';
 import {
   getPreviewKind,
   renderRichPreviewBody,
@@ -412,6 +413,7 @@ function applySettingsToUi(s) {
   if (typeof terminalCtrl !== 'undefined') terminalCtrl.applySettings(s);
   if (typeof sshTabCtrl !== 'undefined') sshTabCtrl.applySettings(s);
   if (typeof renderStatusBar === 'function' && $('statusPrivacy')) renderStatusBar();
+  if (typeof systemMonitor !== 'undefined') systemMonitor.setPillEnabled(s.showSystemStats !== false);
   if (document.body) document.body.dataset.indentGuides = s.explorerIndentGuides || 'onHover';
   if (document.body) document.body.dataset.explorerDensity = s.explorerDensity || 'comfortable';
   setExplorerDensity(s.explorerDensity);
@@ -867,6 +869,15 @@ async function openExternalUrl(url) {
   await copyTextToClipboard(url, `Copied ${url}`);
 }
 
+const systemMonitor = createSystemMonitor({
+  callTool,
+  state,
+  renderAll,
+  getRoot: () => state.workspace || '',
+  // AI usage: the open project's numbers, or everything when no project is pinned (global view)
+  getAiRoot: () => (state.isGlobalView ? '' : state.workspace || ''),
+});
+
 const servicesCtrl = createServicesController({
   callTool,
   ICONS,
@@ -1260,6 +1271,20 @@ function applyWorkspaceSnapshot(snap, { preserveTabs = false } = {}) {
 function buildRestoredTab(entry, nextWorkspaces) {
   if (!entry || typeof entry !== 'object') return null;
   const pinned = Boolean(entry.pinned);
+  if (entry.kind === 'system') {
+    return {
+      key: 'system',
+      kind: 'system',
+      workspace: null,
+      workspaceName: 'Sidekick',
+      relPath: 'Usage',
+      name: 'Usage',
+      loading: false,
+      error: null,
+      stale: false,
+      ...(pinned ? { pinned: true } : {}),
+    };
+  }
   if (entry.kind === 'settings') {
     return {
       key: 'settings',
@@ -1649,6 +1674,9 @@ function serializeTabForSession(t) {
   }
   if (t.kind === 'settings') {
     return { kind: 'settings', ...(pinned ? { pinned: true } : {}) };
+  }
+  if (t.kind === 'system') {
+    return { kind: 'system', ...(pinned ? { pinned: true } : {}) };
   }
   return null;
 }
@@ -2683,7 +2711,31 @@ function openContextMenu(anchorEl, items) {
       closeContextMenu();
       item.onClick?.();
     };
-    menu.appendChild(btn);
+    if (Array.isArray(item.actions) && item.actions.length) {
+      const row = document.createElement('div');
+      row.className = 'sk-menu-row';
+      row.appendChild(btn);
+      const actionsEl = document.createElement('span');
+      actionsEl.className = 'sk-menu-actions';
+      for (const act of item.actions) {
+        const actBtn = document.createElement('button');
+        actBtn.type = 'button';
+        actBtn.className = `sk-menu-action-btn${act.danger ? ' danger' : ''}`;
+        if (act.title) actBtn.title = act.title;
+        if (act.ariaLabel) actBtn.setAttribute('aria-label', act.ariaLabel);
+        actBtn.innerHTML = act.icon || '';
+        actBtn.onclick = (e) => {
+          e.stopPropagation();
+          closeContextMenu();
+          act.onClick?.();
+        };
+        actionsEl.appendChild(actBtn);
+      }
+      row.appendChild(actionsEl);
+      menu.appendChild(row);
+    } else {
+      menu.appendChild(btn);
+    }
   }
 
   document.body.appendChild(menu);
@@ -2809,7 +2861,7 @@ function evictInactiveTabs({ maxWarm = MAX_WARM_TABS } = {}) {
       t.key !== activeKey &&
       !t.untitled &&
       !t.remote &&
-      !['ssh', 'sftp', 'vpn', 'settings', 'api', 'db-query'].includes(t.kind) &&
+      !['ssh', 'sftp', 'vpn', 'settings', 'system', 'api', 'db-query'].includes(t.kind) &&
       !codeEditorCtrl.isTabDirty(t) &&
       !dbCtrl.hasPendingChanges?.(t) &&
       isTabWarm(t),
@@ -2878,7 +2930,7 @@ async function loadCompareSpec(spec) {
 }
 
 function reloadTabData(tab) {
-  if (!tab || tab.untitled || tab.kind === 'settings' || tab.kind === 'terminals' || tab.kind === 'sftp' || tab.kind === 'ssh' || tab.kind === 'vpn' || tab.kind === 'db-query') return Promise.resolve();
+  if (!tab || tab.untitled || tab.kind === 'settings' || tab.kind === 'system' || tab.kind === 'terminals' || tab.kind === 'sftp' || tab.kind === 'ssh' || tab.kind === 'vpn' || tab.kind === 'db-query') return Promise.resolve();
   if (tab._reloadPromise) return tab._reloadPromise;
   const run = (async () => {
     touchTab(tab);
@@ -5108,6 +5160,8 @@ function renderTabs() {
                       ? ci('database')
                       : t.kind === 'settings'
                         ? ci('settings-gear')
+                        : t.kind === 'system'
+                        ? ci('server-process')
                         : t.kind === 'terminals'
                           ? ci('terminal')
                           : fileIconSvg(t.relPath || t.name, ext);
@@ -5140,6 +5194,8 @@ function renderTabs() {
             ? t.tooltip || t.name
             : t.kind === 'settings'
             ? 'Sidekick Settings'
+            : t.kind === 'system'
+            ? 'Usage: AI tokens, Sidekick and device'
             : t.kind === 'terminals'
             ? 'Terminal Sessions Monitor'
             : t.kind === 'ssh'
@@ -5249,6 +5305,8 @@ function renderBreadcrumbs(activeTab) {
   const segments =
     activeTab.kind === 'settings'
       ? ['Sidekick', 'Settings']
+      : activeTab.kind === 'system'
+      ? ['Sidekick', 'Usage']
       : activeTab.kind === 'terminals'
       ? ['Sidekick', 'Terminal Sessions']
       : activeTab.kind === 'ssh'
@@ -5288,6 +5346,7 @@ function renderBreadcrumbs(activeTab) {
   const actions = [];
   if (
     activeTab.kind === 'settings' ||
+    activeTab.kind === 'system' ||
     activeTab.kind === 'terminals' ||
     activeTab.kind === 'vpn' ||
     activeTab.kind === 'api' ||
@@ -5737,6 +5796,10 @@ function renderViewer() {
   body.classList.remove('editor-mode', 'sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'settings-mode');
   if (activeTab.kind === 'settings') {
     settingsCtrl.renderSettingsTabBody(activeTab, body);
+    return;
+  }
+  if (activeTab.kind === 'system') {
+    systemMonitor.renderTabBody(activeTab, body);
     return;
   }
   if (activeTab.kind === 'terminals') {
@@ -6704,6 +6767,9 @@ function wireEvents() {
   }
   if ($('statusPrivacy')) {
     $('statusPrivacy').onclick = () => togglePrivacyMode();
+  }
+  if ($('statusSys')) {
+    $('statusSys').onclick = () => systemMonitor.openTab();
   }
   $('statusRefresh').onclick = () => {
     state.gitLogByWs.clear();

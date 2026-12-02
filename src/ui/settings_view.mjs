@@ -18,6 +18,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   dbQueryLimit: 100,
   autoCheckUpdates: true,
   showReloadPlugin: false,
+  showSystemStats: true,
   // Explorer (VS Code defaults)
   explorerCompactFolders: true,
   explorerFileNesting: false,
@@ -412,6 +413,10 @@ export function sanitizeSettings(raw) {
       typeof src.showReloadPlugin === 'boolean'
         ? src.showReloadPlugin
         : DEFAULT_SETTINGS.showReloadPlugin,
+    showSystemStats:
+      typeof src.showSystemStats === 'boolean'
+        ? src.showSystemStats
+        : DEFAULT_SETTINGS.showSystemStats,
     ...Object.fromEntries(
       EXPLORER_BOOL_KEYS.map((k) => [k, typeof src[k] === 'boolean' ? src[k] : DEFAULT_SETTINGS[k]]),
     ),
@@ -718,6 +723,12 @@ const SETTINGS_SCHEMA = [
         key: 'showReloadPlugin',
         label: 'Show Reload Plugin Button',
         description: 'Pin the Reload & Rebuild Plugin icon to the Activity Bar (shortcut ⌥⇧⌘R always works).',
+        type: 'toggle',
+      },
+      {
+        key: 'showSystemStats',
+        label: 'Usage in Status Bar',
+        description: 'Show CPU, memory and the remaining AI quota in the status bar (click for the detailed Usage tab). Polls only while the panel is visible.',
         type: 'toggle',
       },
     ],
