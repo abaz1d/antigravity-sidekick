@@ -8,12 +8,15 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import {
+  ApiCollectionStore,
   ApiHistoryStore,
   WsClientManager,
   deleteRequestFromWorkspace,
   deleteWorkspaceEnvironment,
   executeApiRequest,
   getWorkspaceEnvironment,
+  getWorkspaceRequest,
+  importCollectionFolderToWorkspace,
   importIntoWorkspace,
   interpolateVars,
   listWorkspaceCollections,
@@ -21,10 +24,13 @@ import {
   parseBruEnv,
   parseCurl,
   parseDotEnv,
+  parseOpenCollectionEnv,
+  parseOpenCollectionRequest,
   parsePostmanCollection,
   saveRequestToWorkspace,
   saveWorkspaceEnvironment,
   serializeBru,
+  serializeOpenCollectionRequest,
   toCurl,
 } from '../src/api_client.mjs';
 
@@ -437,6 +443,51 @@ test('MCP stdio sidekick_api supports import, list, parse_curl, to_curl, send, a
     });
     assert.ok(!deleted.result.isError);
     assert.equal(deleted.result.structuredContent.requests.length, 0);
+
+    // Link external OpenCollection folder, fetch via get, and unlink
+    const ext = mkdtempSync(join(tmpdir(), 'sidekick-api-mcp-ext-'));
+    try {
+      writeFileSync(join(ext, 'opencollection.yml'), 'opencollection: 1.0.0\ninfo:\n  name: ExtCol\n');
+      writeFileSync(
+        join(ext, 'Ping.yml'),
+        `info:\n  name: Ping Ext\n  type: http\nhttp:\n  method: GET\n  url: "${srv.url}/ping"\n`,
+      );
+      const linked = await rpc('tools/call', {
+        name: 'sidekick_api',
+        arguments: {
+          action: 'import',
+          workspace: ws,
+          format: 'folder',
+          folderPath: ext,
+          importMode: 'link',
+        },
+      });
+      assert.ok(!linked.result.isError);
+      assert.equal(linked.result.structuredContent.requests.length, 1);
+      const extRel = linked.result.structuredContent.requests[0].relPath;
+      assert.ok(extRel.startsWith('@ext/'));
+
+      const got = await rpc('tools/call', {
+        name: 'sidekick_api',
+        arguments: { action: 'get', workspace: ws, relPath: extRel },
+      });
+      assert.ok(!got.result.isError);
+      assert.equal(got.result.structuredContent.request.name, 'Ping Ext');
+
+      const unlinked = await rpc('tools/call', {
+        name: 'sidekick_api',
+        arguments: {
+          action: 'unlink_collection',
+          workspace: ws,
+          collectionId: linked.result.structuredContent.linked.id,
+        },
+      });
+      assert.ok(!unlinked.result.isError);
+      assert.equal(unlinked.result.structuredContent.requests.length, 0);
+      assert.ok(existsSync(join(ext, 'Ping.yml')));
+    } finally {
+      rmSync(ext, { recursive: true, force: true });
+    }
   } finally {
     child.kill();
     await srv.close();
@@ -761,6 +812,144 @@ test('API Key auth, multipart form-data upload, .bru environment CRUD, and ApiHi
   } finally {
     await srv.close();
     rmSync(ws, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('OpenCollection YAML, path params, auth inheritance, and linked collections work end-to-end', async () => {
+  const srv = await startEchoServer();
+  const ws = mkdtempSync(join(tmpdir(), 'sk-oc-ws-'));
+  const extRepo = mkdtempSync(join(tmpdir(), 'sk-oc-ext-'));
+  const dataDir = mkdtempSync(join(tmpdir(), 'sk-oc-data-'));
+  try {
+    // 1. OpenCollection YAML roundtrip with BOM, path/query params, multipart, docs, apikey
+    const yml = `\uFEFFinfo:
+  name: Upload Item
+  type: http
+  seq: 3
+
+http:
+  method: POST
+  url: "{{BASE}}/items/:item_id/upload"
+  headers:
+    - name: X-Trace
+      value: "1"
+  params:
+    - name: item_id
+      value: "42"
+      type: path
+    - name: dry
+      value: "true"
+      type: query
+  body:
+    type: multipart-form
+    data:
+      - name: label
+        type: text
+        value: demo
+      - name: file
+        type: file
+        value: []
+  auth: inherit
+
+docs: |-
+  # Upload Item
+  Multipart upload endpoint.
+`;
+    const parsedOc = parseOpenCollectionRequest(yml, 'fallback');
+    assert.equal(parsedOc.name, 'Upload Item');
+    assert.equal(parsedOc.method, 'POST');
+    assert.equal(parsedOc.seq, 3);
+    assert.equal(parsedOc.auth.type, 'inherit');
+    assert.equal(parsedOc.params.length, 2);
+    assert.equal(parsedOc.params[0].in, 'path');
+    assert.equal(parsedOc.params[1].in, undefined);
+    assert.equal(parsedOc.body.mode, 'multipart');
+    assert.ok(parsedOc.docs.includes('# Upload Item'));
+
+    const roundtrip = parseOpenCollectionRequest(serializeOpenCollectionRequest(parsedOc));
+    assert.equal(roundtrip.name, 'Upload Item');
+    assert.equal(roundtrip.params.find((p) => p.key === 'item_id')?.in, 'path');
+    assert.ok(roundtrip.docs.includes('Multipart upload endpoint.'));
+
+    // 2. .bru params:path + auth: inherit + docs roundtrip
+    const bruWithPath = serializeBru({
+      name: 'Get Item',
+      method: 'GET',
+      url: '{{BASE}}/items/:item_id',
+      params: [{ key: 'item_id', value: '99', enabled: true, in: 'path' }],
+      auth: { type: 'inherit' },
+      docs: 'Item details',
+    });
+    assert.ok(bruWithPath.includes('params:path {'));
+    assert.ok(bruWithPath.includes('auth: inherit'));
+    const parsedBruPath = parseBru(bruWithPath);
+    assert.equal(parsedBruPath.auth.type, 'inherit');
+    assert.equal(parsedBruPath.params[0].in, 'path');
+    assert.equal(parsedBruPath.docs, 'Item details');
+    assert.ok(toCurl(parsedBruPath).includes('/items/99'));
+
+    // 3. External linked repo with OpenCollection + environments/*.yml + folder auth inheritance
+    mkdirSync(join(extRepo, 'svc', 'environments'), { recursive: true });
+    mkdirSync(join(extRepo, 'svc', 'orders'), { recursive: true });
+    writeFileSync(
+      join(extRepo, 'svc', 'opencollection.yml'),
+      `opencollection: 1.0.0\ninfo:\n  name: svc\n`,
+    );
+    writeFileSync(
+      join(extRepo, 'svc', 'environments', 'local.yml'),
+      `name: local\nvariables:\n  - name: BASE\n    value: ${srv.url}\n  - name: API_KEY\n    value: oc-secret-key\n    secret: true\n`,
+    );
+    writeFileSync(
+      join(extRepo, 'svc', 'orders', 'folder.yml'),
+      `info:\n  name: orders\n  type: folder\nrequest:\n  auth:\n    type: apikey\n    key: X-Custom\n    value: "{{API_KEY}}"\n    placement: header\n`,
+    );
+    writeFileSync(
+      join(extRepo, 'svc', 'orders', 'Get Order.yml'),
+      `info:\n  name: Get Order\n  type: http\n  seq: 1\nhttp:\n  method: GET\n  url: "{{BASE}}/orders/:order_id"\n  params:\n    - name: order_id\n      value: "77"\n      type: path\n    - name: expand\n      value: "1"\n      type: query\n  auth: inherit\n`,
+    );
+
+    const colStore = new ApiCollectionStore(dataDir);
+    const linkedEntry = colStore.add(ws, extRepo);
+    const linked = colStore.list(ws);
+    assert.equal(linked.length, 1);
+
+    const listed = listWorkspaceCollections(ws, { linkedCollections: linked, summaryOnly: true });
+    assert.equal(listed.requests.length, 1);
+    assert.equal(listed.requests[0].request, undefined);
+    assert.equal(listed.environments.length, 1);
+    assert.equal(listed.environments[0].preview.find((p) => p.key === 'API_KEY')?.value, '••••');
+
+    const loaded = getWorkspaceRequest(ws, listed.requests[0].relPath, { linkedCollections: linked });
+    assert.equal(loaded.effectiveAuth?.type, 'apikey');
+    assert.equal(loaded.inheritedFrom, 'orders');
+
+    // Execute with path param substitution + inherited auth + OpenCollection env
+    const res = await executeApiRequest(loaded, {
+      workspace: ws,
+      envId: listed.environments[0].id,
+      linkedCollections: linked,
+    });
+    assert.equal(res.status, 200);
+    const echo = JSON.parse(res.bodyText);
+    assert.equal(echo.url, '/orders/77?expand=1');
+    assert.equal(echo.custom, 'oc-secret-key');
+
+    // Path traversal out of @ext must be blocked
+    assert.throws(
+      () => getWorkspaceRequest(ws, `@ext/${linkedEntry.id}/../../etc/passwd`, { linkedCollections: linked }),
+      /escapes workspace/,
+    );
+
+    // Copy import folder into .sidekick/api
+    const copied = importCollectionFolderToWorkspace(ws, extRepo);
+    assert.equal(copied.imported, 1);
+    assert.equal(copied.environments, 1);
+    assert.ok(existsSync(join(ws, copied.savedRelPath)));
+  } finally {
+    await srv.close();
+    rmSync(ws, { recursive: true, force: true });
+    rmSync(extRepo, { recursive: true, force: true });
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

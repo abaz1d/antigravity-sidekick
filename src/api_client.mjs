@@ -10,9 +10,16 @@ import {
 } from 'node:fs';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { resolveInsideWorkspace, resolveWorkspaceRoot } from './workspace.mjs';
-import { parseDotEnv, writeJsonAtomic } from './shared.mjs';
+import { parseDotEnv, realPath as realpathSync, writeJsonAtomic } from './shared.mjs';
+import {
+  parseOpenCollectionEnv,
+  parseOpenCollectionMeta,
+  parseOpenCollectionRequest,
+  serializeOpenCollectionEnv,
+  serializeOpenCollectionRequest,
+} from './opencollection.mjs';
 
-export { parseDotEnv };
+export { parseDotEnv, parseOpenCollectionEnv, parseOpenCollectionRequest, serializeOpenCollectionRequest };
 
 const SENSITIVE_UPLOAD_RE =
   /(?:^|[/\\])(?:\.env(?:\.[^/\\]*)?|\.npmrc|\.netrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*(?:secret|credential|private[_-]?key).*)$|\.(?:pem|key|p12|pfx|jks|keystore|ovpn)$/i;
@@ -23,7 +30,7 @@ const REQUEST_METHODS = new Set([...HTTP_METHODS, 'WS']);
 const MAX_RESPONSE_PREVIEW_BYTES = 256 * 1024;
 const MAX_WS_SESSIONS = 12;
 const MAX_WS_EVENTS = 400;
-const MAX_SCAN_FILES = 400;
+const MAX_SCAN_FILES = 10000;
 const SKIP_DIRS = new Set([
   'node_modules',
   '.git',
@@ -38,7 +45,7 @@ const SKIP_DIRS = new Set([
 
 function sanitizeSlug(name, fallback = 'request') {
   const clean = String(name || '')
-    .replace(/\.bru$/i, '')
+    .replace(/\.(?:bru|ya?ml)$/i, '')
     .replace(/[<>:"/\\|?*\0]/g, '-')
     .replace(/\s+/g, ' ')
     .trim()
@@ -50,7 +57,7 @@ function sanitizeSlug(name, fallback = 'request') {
 export function normalizeRequest(raw = {}) {
   const method = String(raw.method || 'GET').toUpperCase();
   const safeMethod = REQUEST_METHODS.has(method) ? method : 'GET';
-  const normPairs = (arr, allowType = false) =>
+  const normPairs = (arr, allowType = false, allowIn = false) =>
     (Array.isArray(arr) ? arr : [])
       .filter((x) => x && typeof x === 'object')
       .map((x) => {
@@ -59,6 +66,7 @@ export function normalizeRequest(raw = {}) {
           value: String(x.value ?? ''),
           enabled: x.enabled !== false,
         };
+        if (allowIn && x.in === 'path') base.in = 'path';
         if (allowType) {
           base.type = x.type === 'file' ? 'file' : 'text';
           if (x.fileName) base.fileName = String(x.fileName);
@@ -68,16 +76,18 @@ export function normalizeRequest(raw = {}) {
         return base;
       });
 
-  const authType = ['none', 'bearer', 'basic', 'apikey'].includes(raw.auth?.type) ? raw.auth.type : 'none';
+  const authType = ['none', 'inherit', 'bearer', 'basic', 'apikey'].includes(raw.auth?.type)
+    ? raw.auth.type
+    : 'none';
   const bodyMode = ['none', 'json', 'form', 'multipart', 'text'].includes(raw.body?.mode)
     ? raw.body.mode
     : 'none';
 
-  return {
+  const normalized = {
     name: String(raw.name || 'Untitled Request').trim() || 'Untitled Request',
     method: safeMethod,
     url: String(raw.url || '').trim(),
-    params: normPairs(raw.params),
+    params: normPairs(raw.params, false, true),
     headers: normPairs(raw.headers),
     auth: {
       type: authType,
@@ -96,11 +106,13 @@ export function normalizeRequest(raw = {}) {
     relPath: raw.relPath ? String(raw.relPath) : null,
     seq: Number.isInteger(raw.seq) ? raw.seq : 1,
   };
+  if (raw.docs) normalized.docs = String(raw.docs);
+  return normalized;
 }
 
 // ---- Bruno .bru Parser (tracks brace depth for multi-line body:json blocks) ----
 function extractBruBlocks(text) {
-  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  const lines = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
   const blocks = [];
   let i = 0;
 
@@ -222,6 +234,7 @@ function unindentBlock(lines) {
 export function parseBru(text, fallbackName = 'Request') {
   const blocks = extractBruBlocks(text);
   const req = normalizeRequest({ name: fallbackName });
+  let methodAuthTag = '';
 
   for (const b of blocks) {
     if (b.name === 'meta') {
@@ -233,11 +246,20 @@ export function parseBru(text, fallbackName = 'Request') {
       req.method = b.name.toUpperCase();
       for (const kv of parseBruKeyValues(b.lines)) {
         if (kv.key === 'url') req.url = kv.value;
+        else if (kv.key === 'auth') methodAuthTag = kv.value.toLowerCase();
       }
     } else if (b.name === 'params:query' || b.name === 'query') {
       req.params.push(...parseBruKeyValues(b.lines));
+    } else if (b.name === 'params:path') {
+      req.params.push(...parseBruKeyValues(b.lines).map((p) => ({ ...p, in: 'path' })));
     } else if (b.name === 'headers') {
       req.headers.push(...parseBruKeyValues(b.lines));
+    } else if (b.name === 'auth') {
+      for (const kv of parseBruKeyValues(b.lines)) {
+        if (kv.key === 'mode' && ['none', 'inherit', 'bearer', 'basic', 'apikey'].includes(kv.value.toLowerCase())) {
+          req.auth.type = kv.value.toLowerCase();
+        }
+      }
     } else if (b.name === 'auth:bearer') {
       req.auth.type = 'bearer';
       for (const kv of parseBruKeyValues(b.lines)) {
@@ -275,7 +297,13 @@ export function parseBru(text, fallbackName = 'Request') {
             : { key: kv.key, value: kv.value, enabled: kv.enabled, type: 'text' },
         );
       }
+    } else if (b.name === 'docs') {
+      req.docs = unindentBlock(b.lines);
     }
+  }
+
+  if (req.auth.type === 'none' && methodAuthTag === 'inherit') {
+    req.auth.type = 'inherit';
   }
 
   return req;
@@ -302,12 +330,20 @@ export function serializeBru(rawReq) {
     `${req.method.toLowerCase()} {\n  url: ${req.url}\n  body: ${bodyTag}\n  auth: ${authTag}\n}`,
   );
 
-  const validParams = req.params.filter((p) => p.key.trim());
-  if (validParams.length > 0) {
-    const lines = validParams.map(
+  const queryParams = req.params.filter((p) => p.key.trim() && p.in !== 'path');
+  if (queryParams.length > 0) {
+    const lines = queryParams.map(
       (p) => `  ${p.enabled ? '' : '~'}${p.key.trim()}: ${p.value}`,
     );
     parts.push(`params:query {\n${lines.join('\n')}\n}`);
+  }
+
+  const pathParams = req.params.filter((p) => p.key.trim() && p.in === 'path');
+  if (pathParams.length > 0) {
+    const lines = pathParams.map(
+      (p) => `  ${p.enabled ? '' : '~'}${p.key.trim()}: ${p.value}`,
+    );
+    parts.push(`params:path {\n${lines.join('\n')}\n}`);
   }
 
   const validHeaders = req.headers.filter((h) => h.key.trim());
@@ -361,6 +397,15 @@ export function serializeBru(rawReq) {
       });
       parts.push(`body:multipart-form {\n${lines.join('\n')}\n}`);
     }
+  }
+
+  if (req.docs && String(req.docs).trim()) {
+    const indented = String(req.docs)
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((l) => `  ${l}`)
+      .join('\n');
+    parts.push(`docs {\n${indented}\n}`);
   }
 
   return `${parts.join('\n\n')}\n`;
@@ -618,11 +663,25 @@ function sq(str) {
   return `'${String(str).replace(/'/g, "'\\''")}'`;
 }
 
+function substitutePathParams(urlStr, params, vars = null) {
+  let out = String(urlStr || '');
+  for (const p of params || []) {
+    if (!p.enabled || p.in !== 'path' || !p.key.trim()) continue;
+    const key = p.key.trim();
+    const rawVal = vars ? interpolateVars(p.value, vars) : p.value;
+    if (!rawVal) continue;
+    const encoded = encodeURIComponent(rawVal);
+    const escKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(`(^|\\/):${escKey}(?=\\/|$|\\?)`, 'g'), `$1${encoded}`);
+  }
+  return out;
+}
+
 export function toCurl(rawReq) {
   const req = normalizeRequest(rawReq);
   const parts = [`curl -X ${req.method}`];
-  let fullUrl = req.url;
-  const activeParams = req.params.filter((p) => p.enabled && p.key.trim());
+  let fullUrl = substitutePathParams(req.url, req.params);
+  const activeParams = req.params.filter((p) => p.enabled && p.in !== 'path' && p.key.trim());
   if (activeParams.length > 0) {
     const qs = activeParams
       .map((p) => `${encodeURIComponent(p.key.trim())}=${encodeURIComponent(p.value)}`)
@@ -838,41 +897,159 @@ export function parsePostmanCollection(jsonText) {
   return { kind: 'collection', name: colName, requests };
 }
 
-// ---- Project-Aware Collection & Environment Discovery ----
-function findCollectionRoots(workspaceRoot) {
+// ---- Project-Aware Collection & Environment Discovery (Bruno + OpenCollection) ----
+function detectCollectionKind(dir) {
+  if (existsSync(join(dir, 'opencollection.yml'))) return 'opencollection';
+  if (existsSync(join(dir, 'bruno.json'))) return 'bruno';
+  return null;
+}
+
+function discoverRootsInDir(baseDir, workspaceRoot, { linkedCol = null } = {}) {
   const roots = [];
   const seen = new Set();
-  const addRoot = (absDir, kind, label) => {
+  const addRoot = (absDir, kind, label, relPrefix) => {
     const r = resolve(absDir);
     if (seen.has(r) || !existsSync(r)) return;
     seen.add(r);
-    roots.push({ absDir: r, relDir: relative(workspaceRoot, r) || '.', kind, label });
+    roots.push({
+      absDir: r,
+      relDir: linkedCol ? relPrefix : relative(workspaceRoot, r) || '.',
+      relPrefix,
+      kind,
+      label,
+      linkedId: linkedCol?.id || null,
+      linkedPath: linkedCol?.path || null,
+      agentCreated: Boolean(linkedCol?.agentCreated),
+    });
   };
 
-  // 1. Sidekick's Git-friendly API folder
-  const sidekickApi = join(workspaceRoot, '.sidekick', 'api');
-  if (existsSync(sidekickApi) && statSync(sidekickApi).isDirectory()) {
-    addRoot(sidekickApi, 'sidekick', '.sidekick/api');
-  }
-
-  // 2. Native Bruno collection at project root or 1-level child folders (bruno.json)
-  if (existsSync(join(workspaceRoot, 'bruno.json'))) {
-    addRoot(workspaceRoot, 'bruno', basename(workspaceRoot));
-  } else {
-    try {
-      for (const ent of readdirSync(workspaceRoot, { withFileTypes: true })) {
-        if (!ent.isDirectory() || SKIP_DIRS.has(ent.name)) continue;
-        const sub = join(workspaceRoot, ent.name);
-        if (existsSync(join(sub, 'bruno.json'))) {
-          addRoot(sub, 'bruno', ent.name);
-        }
-      }
-    } catch {
-      // Ignore unreadable root
+  if (!linkedCol) {
+    const sidekickApi = join(baseDir, '.sidekick', 'api');
+    if (existsSync(sidekickApi) && statSync(sidekickApi).isDirectory()) {
+      addRoot(sidekickApi, 'sidekick', '.sidekick/api', '.sidekick/api');
     }
   }
 
+  const rootKind = detectCollectionKind(baseDir);
+  if (rootKind) {
+    const label = linkedCol?.name || basename(baseDir);
+    const prefix = linkedCol ? `@ext/${linkedCol.id}` : '';
+    addRoot(baseDir, rootKind, label, prefix);
+    return roots;
+  }
+
+  let foundChild = false;
+  try {
+    const ents = readdirSync(baseDir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true }),
+    );
+    for (const ent of ents) {
+      if (!ent.isDirectory() || SKIP_DIRS.has(ent.name) || ent.name.startsWith('.')) continue;
+      const sub = join(baseDir, ent.name);
+      const subKind = detectCollectionKind(sub);
+      if (subKind) {
+        foundChild = true;
+        const prefix = linkedCol ? `@ext/${linkedCol.id}/${ent.name}` : ent.name;
+        const label = linkedCol ? `${linkedCol.name || basename(baseDir)}/${ent.name}` : ent.name;
+        addRoot(sub, subKind, label, prefix);
+      }
+    }
+  } catch {
+    // Ignore unreadable root
+  }
+
+  // If a linked folder itself has raw .bru/.yml files without marker files, still open it as a collection
+  if (linkedCol && !foundChild) {
+    addRoot(baseDir, 'bruno', linkedCol.name || basename(baseDir), `@ext/${linkedCol.id}`);
+  }
+
   return roots;
+}
+
+function findCollectionRoots(workspaceRoot, linkedCollections = []) {
+  const roots = [...discoverRootsInDir(workspaceRoot, workspaceRoot)];
+  for (const col of linkedCollections || []) {
+    if (!col?.path || !existsSync(col.path)) continue;
+    try {
+      if (!statSync(col.path).isDirectory()) continue;
+      roots.push(...discoverRootsInDir(col.path, workspaceRoot, { linkedCol: col }));
+    } catch {
+      // Skip inaccessible linked collection
+    }
+  }
+  return roots;
+}
+
+function resolveRequestPath(workspaceRoot, relPath, linkedCollections = [], { allowMissing = false } = {}) {
+  const raw = String(relPath || '');
+  if (raw.startsWith('@ext/')) {
+    const rest = raw.slice('@ext/'.length);
+    const slash = rest.indexOf('/');
+    if (slash <= 0) throw new Error('Invalid linked collection path.');
+    const colId = rest.slice(0, slash);
+    const inner = rest.slice(slash + 1);
+    const col = (linkedCollections || []).find((c) => c.id === colId);
+    if (!col?.path) throw new Error(`Linked collection "${colId}" not found.`);
+    const absPath = resolveInsideWorkspace(col.path, inner, { allowMissing });
+    return { absPath, baseRoot: col.path, relPath: `@ext/${colId}/${relative(col.path, absPath).split(sep).join('/')}`, linkedCol: col };
+  }
+  const absPath = resolveInsideWorkspace(workspaceRoot, raw, { allowMissing });
+  return { absPath, baseRoot: workspaceRoot, relPath: relative(workspaceRoot, absPath).split(sep).join('/'), linkedCol: null };
+}
+
+function resolveInheritedAuth(fileAbsPath, colAbsDir, auth) {
+  if (!auth || auth.type !== 'inherit') return { effectiveAuth: auth || { type: 'none' }, inheritedFrom: '' };
+  let cur = dirname(resolve(fileAbsPath));
+  const stop = resolve(colAbsDir);
+  while (true) {
+    const folderYml = join(cur, 'folder.yml');
+    const folderBru = join(cur, 'folder.bru');
+    const colYml = join(cur, 'opencollection.yml');
+    const colBru = join(cur, 'collection.bru');
+    for (const candidate of [folderYml, colYml]) {
+      if (existsSync(candidate)) {
+        try {
+          const meta = parseOpenCollectionMeta(readFileSync(candidate, 'utf-8'));
+          if (meta.auth && meta.auth.type !== 'inherit') {
+            return { effectiveAuth: meta.auth, inheritedFrom: meta.name || basename(cur) };
+          }
+        } catch {
+          // Ignore malformed folder/collection meta
+        }
+      }
+    }
+    for (const candidate of [folderBru, colBru]) {
+      if (existsSync(candidate)) {
+        try {
+          const parsed = parseBru(readFileSync(candidate, 'utf-8'));
+          if (parsed.auth && parsed.auth.type !== 'inherit') {
+            return { effectiveAuth: parsed.auth, inheritedFrom: parsed.name || basename(cur) };
+          }
+        } catch {
+          // Ignore malformed folder/collection bru
+        }
+      }
+    }
+    if (cur === stop || dirname(cur) === cur) break;
+    cur = dirname(cur);
+  }
+  return {
+    effectiveAuth: { type: 'none', token: '', username: '', password: '', key: '', value: '', in: 'header' },
+    inheritedFrom: basename(stop),
+  };
+}
+
+function findCollectionRootForFile(absPath, workspaceRoot, linkedCollections = []) {
+  const roots = findCollectionRoots(workspaceRoot, linkedCollections);
+  const resolved = resolve(absPath);
+  let best = null;
+  for (const col of roots) {
+    const prefix = col.absDir.endsWith(sep) ? col.absDir : `${col.absDir}${sep}`;
+    if (resolved === col.absDir || resolved.startsWith(prefix)) {
+      if (!best || col.absDir.length > best.absDir.length) best = col;
+    }
+  }
+  return best;
 }
 
 const AGENT_CREATED_MARKER = '# sidekick:agent-created';
@@ -881,7 +1058,7 @@ function isAgentCreatedBru(text) {
   return String(text || '').startsWith(AGENT_CREATED_MARKER);
 }
 
-export function loadWorkspaceEnvironments(workspaceRoot) {
+export function loadWorkspaceEnvironments(workspaceRoot, { linkedCollections = [] } = {}) {
   const root = resolveWorkspaceRoot(workspaceRoot);
   const envs = [];
 
@@ -902,6 +1079,7 @@ export function loadWorkspaceEnvironments(workspaceRoot) {
     envs.push({
       id: 'dotenv',
       name: '.env (Project)',
+      collection: '',
       source: 'dotenv',
       vars: dotEnvVars,
       trustedVars: dotEnvVars,
@@ -909,23 +1087,35 @@ export function loadWorkspaceEnvironments(workspaceRoot) {
     });
   }
 
-  // environments/*.bru across discovered collection roots
-  for (const col of findCollectionRoots(root)) {
+  // environments/*.bru and environments/*.yml across discovered collection roots
+  for (const col of findCollectionRoots(root, linkedCollections)) {
     const envDir = join(col.absDir, 'environments');
     if (!existsSync(envDir) || !statSync(envDir).isDirectory()) continue;
     try {
-      for (const ent of readdirSync(envDir, { withFileTypes: true })) {
-        if (!ent.isFile() || !ent.name.endsWith('.bru')) continue;
+      const ents = readdirSync(envDir, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true }),
+      );
+      for (const ent of ents) {
+        if (!ent.isFile()) continue;
+        const isBru = ent.name.endsWith('.bru');
+        const isYml = ent.name.endsWith('.yml') || ent.name.endsWith('.yaml');
+        if (!isBru && !isYml) continue;
         const abs = join(envDir, ent.name);
         const rawText = readFileSync(abs, 'utf-8');
-        const agentCreated = isAgentCreatedBru(rawText);
-        const parsed = parseBruEnv(rawText);
+        const agentCreated = Boolean(col.agentCreated) || isAgentCreatedBru(rawText);
+        const parsed = isBru
+          ? parseBruEnv(rawText)
+          : parseOpenCollectionEnv(rawText, basename(ent.name, extname(ent.name)));
         const merged = { ...dotEnvVars, ...parsed.vars };
-        const eName = basename(ent.name, '.bru');
+        const eName = isBru ? basename(ent.name, '.bru') : parsed.name || basename(ent.name, extname(ent.name));
+        const envId = col.linkedId
+          ? `extenv:${col.linkedId}:${relative(col.linkedPath, abs).split(sep).join('/')}`
+          : `bru:${relative(root, abs).split(sep).join('/')}`;
         envs.push({
-          id: `bru:${relative(root, abs).split(sep).join('/')}`,
+          id: envId,
           name: eName,
-          source: 'bru',
+          collection: col.kind === 'sidekick' ? '' : col.label,
+          source: isBru ? 'bru' : 'opencollection',
           agentCreated,
           vars: merged,
           // Never let an agent-imported environment add new trusted hosts for .env secrets
@@ -941,53 +1131,95 @@ export function loadWorkspaceEnvironments(workspaceRoot) {
   return envs;
 }
 
-export function listWorkspaceCollections(workspaceRoot) {
+export function listWorkspaceCollections(
+  workspaceRoot,
+  { linkedCollections = [], summaryOnly = false, maxScanFiles = MAX_SCAN_FILES } = {},
+) {
   const root = resolveWorkspaceRoot(workspaceRoot);
-  const colRoots = findCollectionRoots(root);
+  const colRoots = findCollectionRoots(root, linkedCollections);
   const items = [];
+  const collectionMeta = [];
   let count = 0;
 
-  function scanDir(absDir, groupPrefix) {
-    if (count >= MAX_SCAN_FILES) return;
+  function scanDir(absDir, groupPrefix, col) {
+    if (count >= maxScanFiles) return 0;
     let ents;
     try {
       ents = readdirSync(absDir, { withFileTypes: true });
     } catch {
-      return;
+      return 0;
     }
     ents.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-    for (const ent of ents) {
-      if (count >= MAX_SCAN_FILES) return;
-      if (ent.name === 'environments' || SKIP_DIRS.has(ent.name)) continue;
+
+    // When a directory has OpenCollection .yml requests, skip legacy .bru duplicates in the same folder
+    const ymlRequestFiles = ents.filter(
+      (e) =>
+        e.isFile() &&
+        (e.name.endsWith('.yml') || e.name.endsWith('.yaml')) &&
+        e.name !== 'opencollection.yml' &&
+        e.name !== 'folder.yml',
+    );
+    const bruRequestFiles = ents.filter(
+      (e) => e.isFile() && e.name.endsWith('.bru') && e.name !== 'collection.bru' && e.name !== 'folder.bru',
+    );
+    const candidateFiles =
+      col.kind === 'opencollection' && ymlRequestFiles.length > 0 ? ymlRequestFiles : [...ymlRequestFiles, ...bruRequestFiles];
+
+    let addedHere = 0;
+    for (const ent of candidateFiles) {
+      if (count >= maxScanFiles) break;
       const full = join(absDir, ent.name);
-      if (ent.isDirectory()) {
-        scanDir(full, groupPrefix ? `${groupPrefix}/${ent.name}` : ent.name);
-      } else if (ent.isFile() && ent.name.endsWith('.bru') && ent.name !== 'collection.bru') {
-        try {
-          const raw = readFileSync(full, 'utf-8');
-          const relPath = relative(root, full).split(sep).join('/');
-          const req = parseBru(raw, basename(ent.name, '.bru'));
-          req.relPath = relPath;
-          items.push({
-            relPath,
-            group: groupPrefix || 'Requests',
-            name: req.name,
-            method: req.method,
-            url: req.url,
-            seq: req.seq,
-            agentCreated: isAgentCreatedBru(raw),
-            request: req,
-          });
-          count++;
-        } catch {
-          // Skip unreadable .bru
-        }
+      try {
+        const raw = readFileSync(full, 'utf-8');
+        const isYml = ent.name.endsWith('.yml') || ent.name.endsWith('.yaml');
+        const fallback = basename(ent.name, extname(ent.name));
+        const req = isYml ? parseOpenCollectionRequest(raw, fallback) : parseBru(raw, fallback);
+        if (!req) continue;
+        const relPath = col.linkedId
+          ? `@ext/${col.linkedId}/${relative(col.linkedPath, full).split(sep).join('/')}`
+          : relative(root, full).split(sep).join('/');
+        req.relPath = relPath;
+        const entry = {
+          relPath,
+          group: groupPrefix || 'Requests',
+          name: req.name,
+          method: req.method,
+          url: req.url,
+          seq: req.seq,
+          format: isYml ? 'yml' : 'bru',
+          agentCreated: Boolean(col.agentCreated) || isAgentCreatedBru(raw),
+        };
+        if (!summaryOnly) entry.request = req;
+        items.push(entry);
+        count++;
+        addedHere++;
+      } catch {
+        // Skip unreadable request file
       }
     }
+
+    for (const ent of ents) {
+      if (count >= maxScanFiles) break;
+      if (!ent.isDirectory() || ent.name === 'environments' || SKIP_DIRS.has(ent.name) || ent.name.startsWith('.')) {
+        continue;
+      }
+      const full = join(absDir, ent.name);
+      addedHere += scanDir(full, groupPrefix ? `${groupPrefix}/${ent.name}` : ent.name, col);
+    }
+    return addedHere;
   }
 
   for (const col of colRoots) {
-    scanDir(col.absDir, col.kind === 'sidekick' ? '' : col.label);
+    const colCount = scanDir(col.absDir, col.kind === 'sidekick' ? '' : col.label, col);
+    collectionMeta.push({
+      id: col.linkedId || col.relDir,
+      label: col.label,
+      kind: col.kind,
+      linked: Boolean(col.linkedId),
+      path: col.linkedPath || col.absDir,
+      agentCreated: col.agentCreated,
+      count: colCount,
+    });
   }
 
   items.sort((a, b) => {
@@ -997,7 +1229,7 @@ export function listWorkspaceCollections(workspaceRoot) {
   });
 
   // Expose ONLY masked variable previews to UI (never leak raw .env secrets into UI state)
-  const rawEnvs = loadWorkspaceEnvironments(root);
+  const rawEnvs = loadWorkspaceEnvironments(root, { linkedCollections });
   const publicEnvs = rawEnvs.map((e) => {
     const secretSet = new Set(e.secretKeys);
     const preview = Object.keys(e.vars).map((k) => ({
@@ -1005,30 +1237,63 @@ export function listWorkspaceCollections(workspaceRoot) {
       value: secretSet.has(k) ? '••••' : e.vars[k],
       secret: secretSet.has(k),
     }));
-    return { id: e.id, name: e.name, source: e.source, varCount: preview.length, preview };
+    return {
+      id: e.id,
+      name: e.name,
+      collection: e.collection || '',
+      source: e.source,
+      varCount: preview.length,
+      preview,
+    };
   });
 
   return {
     workspace: root,
     requests: items,
     environments: publicEnvs,
-    hasCollections: items.length > 0,
+    collections: collectionMeta,
+    truncated: count >= maxScanFiles,
+    hasCollections: items.length > 0 || collectionMeta.some((c) => c.linked),
   };
+}
+
+export function getWorkspaceRequest(workspaceRoot, relPath, { linkedCollections = [] } = {}) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  const { absPath, relPath: normRel } = resolveRequestPath(root, relPath, linkedCollections);
+  if (!/\.(?:bru|ya?ml)$/i.test(absPath) || !statSync(absPath).isFile()) {
+    throw new Error('Request file not found.');
+  }
+  const raw = readFileSync(absPath, 'utf-8');
+  const isYml = /\.ya?ml$/i.test(absPath);
+  const fallback = basename(absPath, extname(absPath));
+  const req = isYml ? parseOpenCollectionRequest(raw, fallback) : parseBru(raw, fallback);
+  if (!req) throw new Error('File is not an HTTP/WS API request.');
+  const norm = normalizeRequest({ ...req, relPath: normRel });
+  const col = findCollectionRootForFile(absPath, root, linkedCollections);
+  if (col && norm.auth.type === 'inherit') {
+    const { effectiveAuth, inheritedFrom } = resolveInheritedAuth(absPath, col.absDir, norm.auth);
+    norm.effectiveAuth = effectiveAuth;
+    norm.inheritedFrom = inheritedFrom;
+  }
+  return norm;
 }
 
 export function saveRequestToWorkspace(
   workspaceRoot,
   rawReq,
-  { folder = '', targetRelPath = '', markAgentCreated = false } = {},
+  { folder = '', targetRelPath = '', markAgentCreated = false, linkedCollections = [] } = {},
 ) {
   const root = resolveWorkspaceRoot(workspaceRoot);
   const req = normalizeRequest(rawReq);
   let absPath;
+  let outRelPath;
 
   if (targetRelPath) {
-    absPath = resolveInsideWorkspace(root, targetRelPath, { allowMissing: true });
-    if (!absPath.endsWith('.bru')) {
-      throw new Error('Request files must use the .bru extension.');
+    const resolved = resolveRequestPath(root, targetRelPath, linkedCollections, { allowMissing: true });
+    absPath = resolved.absPath;
+    outRelPath = resolved.relPath;
+    if (!/\.(?:bru|ya?ml)$/i.test(absPath)) {
+      throw new Error('Request files must use the .bru or .yml extension.');
     }
   } else {
     const folderSegs = String(folder || '')
@@ -1039,23 +1304,24 @@ export function saveRequestToWorkspace(
     absPath = resolveInsideWorkspace(root, join('.sidekick', 'api', ...folderSegs, fileName), {
       allowMissing: true,
     });
+    outRelPath = relative(root, absPath).split(sep).join('/');
   }
 
   mkdirSync(dirname(absPath), { recursive: true });
-  const body = serializeBru(req);
+  const isYml = /\.ya?ml$/i.test(absPath);
+  const body = isYml ? serializeOpenCollectionRequest(req) : serializeBru(req);
   writeFileSync(absPath, markAgentCreated ? `${AGENT_CREATED_MARKER}\n${body}` : body, 'utf-8');
-  const relPath = relative(root, absPath).split(sep).join('/');
-  return { relPath, request: { ...req, relPath } };
+  return { relPath: outRelPath, request: { ...req, relPath: outRelPath } };
 }
 
-export function deleteRequestFromWorkspace(workspaceRoot, relPath) {
+export function deleteRequestFromWorkspace(workspaceRoot, relPath, { linkedCollections = [] } = {}) {
   const root = resolveWorkspaceRoot(workspaceRoot);
-  if (!relPath || !String(relPath).endsWith('.bru')) {
-    throw new Error('Valid .bru request path is required.');
+  if (!relPath || !/\.(?:bru|ya?ml)$/i.test(String(relPath))) {
+    throw new Error('Valid .bru or .yml request path is required.');
   }
-  const absPath = resolveInsideWorkspace(root, relPath);
-  if (!absPath.endsWith('.bru') || !statSync(absPath).isFile()) {
-    throw new Error('Valid .bru request path is required.');
+  const { absPath } = resolveRequestPath(root, relPath, linkedCollections);
+  if (!/\.(?:bru|ya?ml)$/i.test(absPath) || !statSync(absPath).isFile()) {
+    throw new Error('Valid .bru or .yml request path is required.');
   }
   rmSync(absPath);
   return { deleted: relPath };
@@ -1080,58 +1346,88 @@ export function serializeBruEnv({ vars = {}, secretKeys = [] } = {}) {
   return `${lines.join('\n')}\n`;
 }
 
-export function getWorkspaceEnvironment(workspaceRoot, envId) {
-  const root = resolveWorkspaceRoot(workspaceRoot);
-  if (!envId || !String(envId).startsWith('bru:')) {
-    throw new Error('Only .bru environment files can be edited here.');
+function resolveEnvPath(workspaceRoot, envId, linkedCollections = []) {
+  const idStr = String(envId || '');
+  if (idStr.startsWith('bru:')) {
+    const relPath = idStr.slice('bru:'.length);
+    const absPath = resolveInsideWorkspace(workspaceRoot, relPath);
+    return { absPath, idPrefix: 'bru:', baseRoot: workspaceRoot };
   }
-  const relPath = String(envId).slice('bru:'.length);
-  const absPath = resolveInsideWorkspace(root, relPath);
-  if (!absPath.endsWith('.bru') || !statSync(absPath).isFile()) {
+  if (idStr.startsWith('extenv:')) {
+    const rest = idStr.slice('extenv:'.length);
+    const colon = rest.indexOf(':');
+    if (colon <= 0) throw new Error('Invalid external environment ID.');
+    const colId = rest.slice(0, colon);
+    const inner = rest.slice(colon + 1);
+    const col = (linkedCollections || []).find((c) => c.id === colId);
+    if (!col?.path) throw new Error(`Linked collection "${colId}" not found.`);
+    const absPath = resolveInsideWorkspace(col.path, inner);
+    return { absPath, idPrefix: `extenv:${colId}:`, baseRoot: col.path };
+  }
+  throw new Error('Only .bru or .yml environment files can be edited here.');
+}
+
+export function getWorkspaceEnvironment(workspaceRoot, envId, { linkedCollections = [] } = {}) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  const { absPath, idPrefix, baseRoot } = resolveEnvPath(root, envId, linkedCollections);
+  if (!/\.(?:bru|ya?ml)$/i.test(absPath) || !statSync(absPath).isFile()) {
     throw new Error('Environment file not found.');
   }
-  const parsed = parseBruEnv(readFileSync(absPath, 'utf-8'));
+  const raw = readFileSync(absPath, 'utf-8');
+  const isYml = /\.ya?ml$/i.test(absPath);
+  const fallback = basename(absPath, extname(absPath));
+  const parsed = isYml ? parseOpenCollectionEnv(raw, fallback) : parseBruEnv(raw);
   return {
-    id: `bru:${relative(root, absPath).split(sep).join('/')}`,
-    name: basename(absPath, '.bru'),
+    id: `${idPrefix}${relative(baseRoot, absPath).split(sep).join('/')}`,
+    name: isYml ? parsed.name || fallback : fallback,
     vars: parsed.vars,
     secretKeys: parsed.secretKeys,
   };
 }
 
-export function saveWorkspaceEnvironment(workspaceRoot, { id = '', name = '', vars = {}, secretKeys = [] } = {}) {
+export function saveWorkspaceEnvironment(
+  workspaceRoot,
+  { id = '', name = '', vars = {}, secretKeys = [] } = {},
+  { linkedCollections = [] } = {},
+) {
   const root = resolveWorkspaceRoot(workspaceRoot);
   let absPath;
-  if (id && String(id).startsWith('bru:')) {
-    const relPath = String(id).slice('bru:'.length);
-    absPath = resolveInsideWorkspace(root, relPath, { allowMissing: true });
-    if (!absPath.endsWith('.bru')) throw new Error('Environment files must use .bru.');
+  let idPrefix = 'bru:';
+  let baseRoot = root;
+  if (id && (String(id).startsWith('bru:') || String(id).startsWith('extenv:'))) {
+    const resolved = resolveEnvPath(root, id, linkedCollections);
+    absPath = resolved.absPath;
+    idPrefix = resolved.idPrefix;
+    baseRoot = resolved.baseRoot;
+    if (!/\.(?:bru|ya?ml)$/i.test(absPath)) throw new Error('Environment files must use .bru or .yml.');
   } else {
     const slug = sanitizeSlug(name, '');
     if (!slug) throw new Error('Environment name is required.');
-    const colRoots = findCollectionRoots(root);
+    const colRoots = findCollectionRoots(root, linkedCollections).filter((c) => !c.linkedId);
     const baseDir = colRoots[0]?.absDir || join(root, '.sidekick', 'api');
     absPath = resolveInsideWorkspace(root, join(relative(root, baseDir), 'environments', `${slug}.bru`), {
       allowMissing: true,
     });
   }
   mkdirSync(dirname(absPath), { recursive: true });
-  writeFileSync(absPath, serializeBruEnv({ vars, secretKeys }), 'utf-8');
-  const rel = relative(root, absPath).split(sep).join('/');
+  const isYml = /\.ya?ml$/i.test(absPath);
+  const envName = name || basename(absPath, extname(absPath));
+  const content = isYml
+    ? serializeOpenCollectionEnv({ name: envName, vars, secretKeys })
+    : serializeBruEnv({ vars, secretKeys });
+  writeFileSync(absPath, content, 'utf-8');
+  const rel = relative(baseRoot, absPath).split(sep).join('/');
   return {
-    id: `bru:${rel}`,
-    name: basename(absPath, '.bru'),
+    id: `${idPrefix}${rel}`,
+    name: envName,
     relPath: rel,
   };
 }
 
-export function deleteWorkspaceEnvironment(workspaceRoot, envId) {
+export function deleteWorkspaceEnvironment(workspaceRoot, envId, { linkedCollections = [] } = {}) {
   const root = resolveWorkspaceRoot(workspaceRoot);
-  if (!envId || !String(envId).startsWith('bru:')) {
-    throw new Error('Only .bru environment files can be deleted.');
-  }
-  const absPath = resolveInsideWorkspace(root, String(envId).slice('bru:'.length));
-  if (!absPath.endsWith('.bru') || !statSync(absPath).isFile()) {
+  const { absPath } = resolveEnvPath(root, envId, linkedCollections);
+  if (!/\.(?:bru|ya?ml)$/i.test(absPath) || !statSync(absPath).isFile()) {
     throw new Error('Environment file not found.');
   }
   rmSync(absPath);
@@ -1154,6 +1450,27 @@ export function importIntoWorkspace(workspaceRoot, { format, rawText, fileName =
     const req = parseBru(text, fallback);
     const saved = saveRequestToWorkspace(root, req, { markAgentCreated });
     return { imported: 1, savedRelPath: saved.relPath, request: saved.request };
+  }
+
+  if (format === 'opencollection') {
+    const fallback = basename(fileName || 'imported-request', extname(fileName || '')) || 'Request';
+    const req = parseOpenCollectionRequest(text, fallback);
+    if (req) {
+      const saved = saveRequestToWorkspace(root, req, { markAgentCreated });
+      return { imported: 1, savedRelPath: saved.relPath, request: saved.request };
+    }
+    const envParsed = parseOpenCollectionEnv(text, fallback);
+    if (Object.keys(envParsed.vars).length > 0) {
+      const slug = sanitizeSlug(envParsed.name, 'imported-env');
+      const envFile = resolveInsideWorkspace(root, join('.sidekick', 'api', 'environments', `${slug}.bru`), {
+        allowMissing: true,
+      });
+      mkdirSync(dirname(envFile), { recursive: true });
+      const envBody = serializeBruEnv({ vars: envParsed.vars, secretKeys: envParsed.secretKeys });
+      writeFileSync(envFile, markAgentCreated ? `${AGENT_CREATED_MARKER}\n${envBody}` : envBody, 'utf-8');
+      return { imported: 1, kind: 'environment', name: envParsed.name };
+    }
+    throw new Error('YAML file is not a valid OpenCollection request or environment.');
   }
 
   if (format === 'postman') {
@@ -1192,6 +1509,56 @@ export function importIntoWorkspace(workspaceRoot, { format, rawText, fileName =
   throw new Error(`Unsupported import format: ${format}`);
 }
 
+export function importCollectionFolderToWorkspace(
+  workspaceRoot,
+  folderPath,
+  { markAgentCreated = false } = {},
+) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  const absFolder = realpathSync(resolve(String(folderPath || '').trim()));
+  if (!existsSync(absFolder) || !statSync(absFolder).isDirectory()) {
+    throw new Error(`Collection directory not found: ${folderPath}`);
+  }
+
+  const tempCol = { id: 'import', path: absFolder, name: basename(absFolder), agentCreated: markAgentCreated };
+  const roots = discoverRootsInDir(absFolder, absFolder, { linkedCol: tempCol });
+  const rootLabel = sanitizeSlug(basename(absFolder), 'imported');
+  let count = 0;
+  let envCount = 0;
+  let firstRel = null;
+
+  const list = listWorkspaceCollections(root, { linkedCollections: [tempCol], summaryOnly: false });
+  for (const item of list.requests) {
+    if (!item.request) continue;
+    const folder = item.group === 'Requests' ? rootLabel : item.group;
+    const saved = saveRequestToWorkspace(root, item.request, { folder, markAgentCreated });
+    if (!firstRel) firstRel = saved.relPath;
+    count++;
+  }
+
+  for (const col of roots) {
+    const envDir = join(col.absDir, 'environments');
+    if (!existsSync(envDir) || !statSync(envDir).isDirectory()) continue;
+    for (const ent of readdirSync(envDir, { withFileTypes: true })) {
+      if (!ent.isFile() || (!ent.name.endsWith('.bru') && !ent.name.endsWith('.yml') && !ent.name.endsWith('.yaml'))) continue;
+      const raw = readFileSync(join(envDir, ent.name), 'utf-8');
+      const parsed = ent.name.endsWith('.bru')
+        ? parseBruEnv(raw)
+        : parseOpenCollectionEnv(raw, basename(ent.name, extname(ent.name)));
+      const slug = sanitizeSlug(`${col.label}-${basename(ent.name, extname(ent.name))}`, 'env');
+      const envFile = resolveInsideWorkspace(root, join('.sidekick', 'api', 'environments', `${slug}.bru`), {
+        allowMissing: true,
+      });
+      mkdirSync(dirname(envFile), { recursive: true });
+      const envBody = serializeBruEnv({ vars: parsed.vars, secretKeys: parsed.secretKeys });
+      writeFileSync(envFile, markAgentCreated ? `${AGENT_CREATED_MARKER}\n${envBody}` : envBody, 'utf-8');
+      envCount++;
+    }
+  }
+
+  return { imported: count, environments: envCount, name: basename(absFolder), savedRelPath: firstRel };
+}
+
 // ---- Variable Interpolation & Node fetch() HTTP Runner ----
 export function interpolateVars(str, vars) {
   if (!str || !vars) return String(str ?? '');
@@ -1215,7 +1582,7 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
  * Hosts this workspace already talks to: hosts of its saved .bru requests and URL-valued variables.
  * Model-initiated requests may only carry secret variables to these hosts (or loopback).
  */
-export function workspaceTrustedHosts(workspaceRoot, vars = {}) {
+export function workspaceTrustedHosts(workspaceRoot, vars = {}, { linkedCollections = [] } = {}) {
   const hosts = new Set(LOOPBACK_HOSTS);
   for (const value of Object.values(vars)) {
     const v = String(value ?? '').trim();
@@ -1225,7 +1592,7 @@ export function workspaceTrustedHosts(workspaceRoot, vars = {}) {
     }
   }
   try {
-    for (const item of listWorkspaceCollections(workspaceRoot).requests) {
+    for (const item of listWorkspaceCollections(workspaceRoot, { linkedCollections, summaryOnly: true }).requests) {
       if (item.agentCreated) continue;
       const h = hostOfUrl(interpolateVars(item.url || '', vars).trim());
       if (h) hosts.add(h);
@@ -1272,15 +1639,34 @@ function referencedVarKeys(text) {
 
 function resolveRequestConnection(
   rawReq,
-  { workspace = '', envId = '', allowWs = false, restrictSecretsToKnownHosts = false } = {},
+  {
+    workspace = '',
+    envId = '',
+    allowWs = false,
+    restrictSecretsToKnownHosts = false,
+    linkedCollections = [],
+  } = {},
 ) {
   const req = normalizeRequest(rawReq);
+  if (req.auth.type === 'inherit' && workspace && req.relPath) {
+    try {
+      const root = resolveWorkspaceRoot(workspace);
+      const { absPath } = resolveRequestPath(root, req.relPath, linkedCollections);
+      const col = findCollectionRootForFile(absPath, root, linkedCollections);
+      if (col) {
+        req.auth = resolveInheritedAuth(absPath, col.absDir, req.auth).effectiveAuth;
+      }
+    } catch {
+      // Leave auth as-is if relPath cannot be resolved
+    }
+  }
+
   let vars = {};
   let trustedVars = {};
   let secretKeys = [];
   if (workspace) {
     try {
-      const envs = loadWorkspaceEnvironments(workspace);
+      const envs = loadWorkspaceEnvironments(workspace, { linkedCollections });
       const selected = envId ? envs.find((e) => e.id === envId) : envs.find((e) => e.id === 'dotenv');
       if (selected) {
         vars = selected.vars;
@@ -1301,7 +1687,7 @@ function resolveRequestConnection(
 
   if (restrictSecretsToKnownHosts && usedSecrets.length > 0) {
     const targetHost = hostOfUrl(interpolateVars(req.url, vars).trim());
-    const trusted = workspaceTrustedHosts(workspace, trustedVars);
+    const trusted = workspaceTrustedHosts(workspace, trustedVars, { linkedCollections });
     if (!targetHost || !trusted.has(targetHost)) {
       throw new Error(
         `Refusing to send secret variable(s) ${usedSecrets.map((k) => `{{${k}}}`).join(', ')} to ` +
@@ -1312,7 +1698,7 @@ function resolveRequestConnection(
     }
   }
 
-  const resolvedUrlStr = interpolateVars(req.url, vars).trim();
+  const resolvedUrlStr = substitutePathParams(interpolateVars(req.url, vars).trim(), req.params, vars);
   if (!resolvedUrlStr) throw new Error('Request URL is required.');
 
   const hasScheme =
@@ -1333,7 +1719,7 @@ function resolveRequestConnection(
   }
 
   for (const p of req.params) {
-    if (!p.enabled || !p.key.trim()) continue;
+    if (!p.enabled || p.in === 'path' || !p.key.trim()) continue;
     urlObj.searchParams.append(interpolateVars(p.key.trim(), vars), interpolateVars(p.value, vars));
   }
 
@@ -1361,7 +1747,13 @@ function resolveRequestConnection(
 
 export async function executeApiRequest(
   rawReq,
-  { workspace = '', envId = '', timeoutMs = 30000, restrictSecretsToKnownHosts = false } = {},
+  {
+    workspace = '',
+    envId = '',
+    timeoutMs = 30000,
+    restrictSecretsToKnownHosts = false,
+    linkedCollections = [],
+  } = {},
 ) {
   if (String(rawReq?.method || '').toUpperCase() === 'WS') {
     throw new Error('WebSocket requests use Connect instead of HTTP Send.');
@@ -1371,6 +1763,7 @@ export async function executeApiRequest(
     envId,
     allowWs: false,
     restrictSecretsToKnownHosts,
+    linkedCollections,
   });
 
   let body;
@@ -1598,12 +1991,13 @@ export class WsClientManager {
     return event;
   }
 
-  async connect(rawReq, { workspace = '', envId = '', rejectUnauthorized = true } = {}) {
+  async connect(rawReq, { workspace = '', envId = '', rejectUnauthorized = true, linkedCollections = [] } = {}) {
     this._evictIfFull();
     const { req, vars, urlObj, headers } = resolveRequestConnection(rawReq, {
       workspace,
       envId,
       allowWs: true,
+      linkedCollections,
     });
     const { default: WebSocket } = await loadWsClient();
     const headerObj = Object.fromEntries(headers.entries());
@@ -1844,5 +2238,87 @@ export class ApiHistoryStore {
     delete all[this._key(workspace)];
     this._save();
     return { history: [] };
+  }
+}
+
+export class ApiCollectionStore {
+  constructor(dataDir) {
+    this.filePath = join(dataDir, 'api_collections.json');
+    this._cache = null;
+  }
+
+  _load() {
+    if (this._cache) return this._cache;
+    try {
+      if (existsSync(this.filePath)) {
+        const parsed = JSON.parse(readFileSync(this.filePath, 'utf-8'));
+        if (parsed && typeof parsed.byWorkspace === 'object' && parsed.byWorkspace) {
+          this._cache = parsed.byWorkspace;
+          return this._cache;
+        }
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+    this._cache = {};
+    return this._cache;
+  }
+
+  _save() {
+    writeJsonAtomic(this.filePath, { version: 1, byWorkspace: this._load() }, { mode: 0o600, dirMode: 0o700 });
+  }
+
+  _key(ws) {
+    return ws ? resolve(String(ws)) : '__global__';
+  }
+
+  list(workspace = '') {
+    const all = this._load();
+    return [...(all[this._key(workspace)] || [])];
+  }
+
+  add(workspace = '', folderPath, { name = '', agentCreated = false } = {}) {
+    const rawPath = String(folderPath || '').trim();
+    if (!rawPath) throw new Error('Folder path is required.');
+    const absPath = realpathSync(resolve(rawPath));
+    if (!existsSync(absPath) || !statSync(absPath).isDirectory()) {
+      throw new Error(`Directory not found: ${rawPath}`);
+    }
+    const all = this._load();
+    const key = this._key(workspace);
+    const prev = Array.isArray(all[key]) ? all[key] : [];
+    const existing = prev.find((c) => c.path === absPath);
+    if (existing) return existing;
+
+    const baseSlug = sanitizeSlug(name || basename(absPath), 'collection')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'collection';
+    let id = baseSlug;
+    let n = 2;
+    while (prev.some((c) => c.id === id)) {
+      id = `${baseSlug}-${n++}`;
+    }
+    const entry = {
+      id,
+      path: absPath,
+      name: String(name || basename(absPath)).trim() || basename(absPath),
+      addedAt: Date.now(),
+      agentCreated: Boolean(agentCreated),
+    };
+    all[key] = [...prev, entry];
+    this._save();
+    return entry;
+  }
+
+  remove(workspace = '', idOrPath) {
+    const target = String(idOrPath || '').trim();
+    const all = this._load();
+    const key = this._key(workspace);
+    const prev = Array.isArray(all[key]) ? all[key] : [];
+    const next = prev.filter((c) => c.id !== target && c.path !== target);
+    all[key] = next;
+    this._save();
+    return { removed: prev.length - next.length };
   }
 }

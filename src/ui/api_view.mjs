@@ -6,6 +6,9 @@ const API_ICONS = {
   importIcon: ci('cloud-download'),
   wsIcon: ci('plug'),
   trash: ci('trash'),
+  folder: ci('folder'),
+  folderOpen: ci('folder-opened'),
+  unlink: ci('close'),
 };
 
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'WS'];
@@ -83,6 +86,9 @@ function cloneRequest(req) {
     },
     relPath: req?.relPath || null,
     seq: req?.seq || 1,
+    docs: req?.docs || '',
+    effectiveAuth: req?.effectiveAuth || null,
+    inheritedFrom: req?.inheritedFrom || '',
   };
 }
 
@@ -104,16 +110,20 @@ export function createApiController({
     loading: false,
     error: null,
     requests: [],
+    collections: [],
     environments: [],
     activeEnvId: '',
     showEnvVars: false,
     filter: '',
-    collapsedGroups: new Set(),
+    expandedPaths: new Set(),
+    autoExpandedForWs: '',
     history: [], // [{ id, name, method, url, status, durationMs, request }]
 
     // Sidebar inline import/delete state
     importOpen: false,
-    importFormat: 'postman',
+    importFormat: 'folder',
+    importFolderMode: 'link',
+    importFolderPath: '',
     importText: '',
     importFileName: '',
     importError: null,
@@ -121,6 +131,18 @@ export function createApiController({
     confirmDeleteRel: null,
     envEditor: null, // { id, name, rows: [{ key, value, secret }], error, busy }
   };
+
+  function syncDefaultExpanded(ws) {
+    if (apiState.autoExpandedForWs === ws) return;
+    apiState.autoExpandedForWs = ws;
+    apiState.expandedPaths.clear();
+    if (apiState.requests.length <= 80) {
+      for (const r of apiState.requests) {
+        const top = String(r.group || 'Requests').split('/')[0];
+        if (top) apiState.expandedPaths.add(top);
+      }
+    }
+  }
 
   async function loadCollections({ force = false } = {}) {
     const ws = getWorkspace();
@@ -131,6 +153,7 @@ export function createApiController({
       apiState.activeEnvId = '';
       apiState.confirmDeleteRel = null;
       apiState.envEditor = null;
+      apiState.autoExpandedForWs = '';
     }
     if (apiState.loading || (apiState.loaded && !force)) return;
     apiState.loading = true;
@@ -139,8 +162,10 @@ export function createApiController({
     try {
       const res = await callTool('sidekick_api', { action: 'list', workspace: ws });
       apiState.requests = res.requests || [];
+      apiState.collections = res.collections || [];
       apiState.environments = res.environments || [];
       if (Array.isArray(res.history)) apiState.history = res.history;
+      syncDefaultExpanded(ws);
       if (
         apiState.activeEnvId &&
         !apiState.environments.some((e) => e.id === apiState.activeEnvId)
@@ -213,17 +238,33 @@ export function createApiController({
     });
   }
 
-  function openSavedRequest(item) {
+  async function openSavedRequest(item) {
     const ws = getWorkspace();
     const key = `api:${ws}::${item.relPath}`;
-    openApiTabInWorkbench(key, item.request, createTabApiState(item.request));
+    if (item.request) {
+      openApiTabInWorkbench(key, item.request, createTabApiState(item.request));
+      return;
+    }
+    try {
+      const res = await callTool('sidekick_api', {
+        action: 'get',
+        workspace: ws,
+        relPath: item.relPath,
+      });
+      if (res?.request) {
+        item.request = res.request;
+        openApiTabInWorkbench(key, res.request, createTabApiState(res.request));
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
   }
 
   function getSidebarHeaderActionsHtml() {
     return `
       <button type="button" class="icon-btn" id="actApiNew" title="New HTTP Request" aria-label="New HTTP Request">${ICONS.plus}</button>
       <button type="button" class="icon-btn" id="actApiNewWs" title="New WebSocket Request" aria-label="New WebSocket Request">${API_ICONS.wsIcon}</button>
-      <button type="button" class="icon-btn" id="actApiImport" title="Import Postman JSON, Bruno .bru, or cURL" aria-label="Import API Requests">${API_ICONS.importIcon}</button>
+      <button type="button" class="icon-btn" id="actApiImport" title="Open Collection Folder or Import Postman / Bruno / OpenCollection / cURL" aria-label="Import or Open Collection">${API_ICONS.importIcon}</button>
       <button type="button" class="icon-btn" id="actApiRefresh" title="Refresh API Collections" aria-label="Refresh API Collections">${ICONS.refresh}</button>
     `;
   }
@@ -246,37 +287,58 @@ export function createApiController({
   }
 
   function renderImportPanelHtml() {
+    const isFolder = apiState.importFormat === 'folder';
     const ph =
       apiState.importFormat === 'curl'
         ? "curl -X POST 'https://api.example.com/v1/items' -H 'Content-Type: application/json' -d '{\"name\":\"demo\"}'"
         : apiState.importFormat === 'bru'
           ? 'meta {\n  name: Get Users\n  type: http\n}\n\nget {\n  url: {{BASE_URL}}/users\n}'
-          : '{"info":{"name":"My API","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},"item":[...]}';
+          : apiState.importFormat === 'opencollection'
+            ? 'info:\n  name: Get Users\n  type: http\nhttp:\n  method: GET\n  url: "{{BASE_URL}}/users"'
+            : '{"info":{"name":"My API","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},"item":[...]}';
     return `
       <form id="apiImportForm" class="hosts-form" novalidate>
         <div class="hosts-form-title">
-          <span>Import API Collection / Request</span>
+          <span>Open / Import API Collection</span>
           <button type="button" class="icon-btn" id="apiImportCancelTop" title="Close Import (Esc)" aria-label="Close Import">${ICONS.clear}</button>
         </div>
         <div class="hosts-field">
           <label for="aiFormat">Source Format</label>
           <select id="aiFormat" class="hosts-select">
+            <option value="folder" ${apiState.importFormat === 'folder' ? 'selected' : ''}>Local Collection Folder (Bruno / OpenCollection)</option>
             <option value="postman" ${apiState.importFormat === 'postman' ? 'selected' : ''}>Postman Collection v2.1 / Environment (.json)</option>
+            <option value="opencollection" ${apiState.importFormat === 'opencollection' ? 'selected' : ''}>OpenCollection Request / Env (.yml)</option>
             <option value="bru" ${apiState.importFormat === 'bru' ? 'selected' : ''}>Bruno Request (.bru)</option>
             <option value="curl" ${apiState.importFormat === 'curl' ? 'selected' : ''}>cURL Command</option>
           </select>
         </div>
+        ${
+          isFolder
+            ? `
+        <div class="hosts-field">
+          <label for="aiFolderPath">Collection / Repo Folder Path</label>
+          <div class="input-wrap"><input id="aiFolderPath" type="text" placeholder="/path/to/bruno-or-opencollection-repo" value="${esc(apiState.importFolderPath)}" autocomplete="off" spellcheck="false" /></div>
+        </div>
+        <div class="hosts-field">
+          <label for="aiFolderMode">Mode</label>
+          <select id="aiFolderMode" class="hosts-select">
+            <option value="link" ${apiState.importFolderMode === 'link' ? 'selected' : ''}>Open in place (Bruno style — no copy)</option>
+            <option value="copy" ${apiState.importFolderMode === 'copy' ? 'selected' : ''}>Copy into .sidekick/api/ (.bru)</option>
+          </select>
+        </div>`
+            : `
         <div class="hosts-field">
           <label for="aiFile">Choose file (optional)</label>
-          <input id="aiFile" type="file" accept=".json,.bru,.txt" />
+          <input id="aiFile" type="file" accept=".json,.bru,.yml,.yaml,.txt" />
         </div>
         <div class="hosts-field">
-          <label for="aiText">Or paste JSON / .bru / cURL</label>
+          <label for="aiText">Or paste JSON / .bru / .yml / cURL</label>
           <textarea id="aiText" class="hosts-textarea" placeholder="${esc(ph)}" spellcheck="false">${esc(apiState.importText)}</textarea>
-        </div>
+        </div>`
+        }
         ${apiState.importError ? `<div class="hosts-error" role="alert">${esc(apiState.importError)}</div>` : ''}
         <div class="hosts-form-actions">
-          <button type="submit" class="btn-sm primary" ${apiState.importBusy ? 'disabled' : ''}>${apiState.importBusy ? 'Importing…' : 'Import'}</button>
+          <button type="submit" class="btn-sm primary" ${apiState.importBusy ? 'disabled' : ''}>${apiState.importBusy ? 'Importing…' : isFolder && apiState.importFolderMode === 'link' ? 'Open Collection' : 'Import'}</button>
           <button type="button" class="btn-sm secondary" id="apiImportCancel">Cancel</button>
         </div>
       </form>
@@ -292,10 +354,10 @@ export function createApiController({
     const activeEnv = apiState.environments.find((e) => e.id === apiState.activeEnvId) || null;
     const envOptions = [
       `<option value="" ${!apiState.activeEnvId ? 'selected' : ''}>No Environment</option>`,
-      ...apiState.environments.map(
-        (e) =>
-          `<option value="${esc(e.id)}" ${e.id === apiState.activeEnvId ? 'selected' : ''}>${esc(e.name)} (${e.varCount})</option>`,
-      ),
+      ...apiState.environments.map((e) => {
+        const prefix = e.collection ? `${e.collection} — ` : '';
+        return `<option value="${esc(e.id)}" ${e.id === apiState.activeEnvId ? 'selected' : ''}>${esc(prefix + e.name)} (${e.varCount})</option>`;
+      }),
     ].join('');
 
     const envVarsHtml =
@@ -340,7 +402,7 @@ export function createApiController({
 
     const parts = [];
     if (apiState.loading && !apiState.loaded) {
-      parts.push('<div class="sidebar-empty">Scanning .sidekick/api and Bruno collections…</div>');
+      parts.push('<div class="sidebar-empty">Scanning .sidekick/api, Bruno & OpenCollection…</div>');
     } else if (apiState.error) {
       parts.push(`
         <div class="sidebar-empty">
@@ -352,51 +414,93 @@ export function createApiController({
       parts.push(`
         <div class="sidebar-empty vpn-empty-state">
           <div class="vpn-empty-title">No API collections yet</div>
-          <div>Saved requests live as Git-friendly .bru files in .sidekick/api/ or an existing Bruno folder.</div>
+          <div>Open a local Bruno / OpenCollection folder, or save .bru requests in .sidekick/api/.</div>
           <div class="vpn-empty-actions">
             <button type="button" class="btn-sm primary" id="btnApiEmptyNew">New Request</button>
             <button type="button" class="btn-sm secondary" id="btnApiEmptyNewWs">New WebSocket</button>
-            <button type="button" class="btn-sm secondary" id="btnApiEmptyImport">Import Postman / Bruno / cURL</button>
+            <button type="button" class="btn-sm secondary" id="btnApiEmptyImport">Open / Import Collection</button>
           </div>
         </div>
       `);
     } else if (filtered.length === 0) {
       parts.push('<div class="sidebar-empty">No saved requests match your filter.</div>');
     } else {
-      const groups = new Map();
-      for (const r of filtered) {
-        if (!groups.has(r.group)) groups.set(r.group, []);
-        groups.get(r.group).push(r);
-      }
-      for (const [gName, items] of groups) {
-        const isOpen = !apiState.collapsedGroups.has(gName);
-        parts.push(`
-          <div class="section-header" role="button" tabindex="0" data-api-group="${esc(gName)}">
-            <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
-            <span class="tree-name">${esc(gName)}</span>
-            <span class="section-count">${items.length}</span>
-          </div>
-        `);
-        if (isOpen) {
-          for (const item of items) {
-            parts.push(`
-              <div class="api-req-row" role="button" tabindex="0" data-api-open="${esc(item.relPath)}" title="${esc(item.method)} ${esc(item.url)} (${esc(item.relPath)})">
-                <span class="api-method-tag ${methodClass(item.method)}">${esc(shortMethod(item.method))}</span>
-                <span class="tree-name">${esc(item.name)}</span>
-                <span class="row-actions">
-                  <button type="button" class="row-action-btn" data-api-del="${esc(item.relPath)}" title="Delete Request File" aria-label="Delete ${esc(item.name)}">${API_ICONS.trash}</button>
-                </span>
-              </div>
-            `);
-          }
+      const linkedByRootName = new Map();
+      for (const col of apiState.collections || []) {
+        if (!col.linked) continue;
+        const rootName = String(col.label || '').split('/')[0];
+        const rootId = String(col.id || '').split('/')[0];
+        if (rootName && rootId && !linkedByRootName.has(rootName)) {
+          linkedByRootName.set(rootName, rootId);
         }
+      }
+
+      const rootTree = { name: '', path: '', children: new Map(), items: [], count: 0 };
+      for (const r of filtered) {
+        const segs = String(r.group || 'Requests').split('/').filter(Boolean);
+        let node = rootTree;
+        let curPath = '';
+        for (const seg of segs) {
+          curPath = curPath ? `${curPath}/${seg}` : seg;
+          if (!node.children.has(seg)) {
+            node.children.set(seg, { name: seg, path: curPath, children: new Map(), items: [], count: 0 });
+          }
+          node = node.children.get(seg);
+          node.count++;
+        }
+        node.items.push(r);
+      }
+
+      let renderedReqs = 0;
+      const MAX_FILTER_ROWS = 200;
+      const renderTreeNode = (node, depth) => {
+        for (const child of node.children.values()) {
+          const isOpen = q ? true : apiState.expandedPaths.has(child.path);
+          const pad = 8 + depth * 12;
+          const linkedId = depth === 0 ? linkedByRootName.get(child.name) || '' : '';
+          parts.push(`
+            <div class="api-folder-row${depth === 0 ? ' is-root' : ''}" role="button" tabindex="0" data-api-group="${esc(child.path)}" style="padding-left:${pad}px" title="${esc(child.path)}">
+              <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
+              <span class="api-folder-icon">${isOpen ? API_ICONS.folderOpen : API_ICONS.folder}</span>
+              <span class="tree-name">${esc(child.name)}</span>
+              <span class="sk-count-badge">${child.count}</span>
+              ${
+                linkedId
+                  ? `<span class="row-actions"><button type="button" class="row-action-btn" data-api-unlink="${esc(linkedId)}" title="Unlink collection folder (keeps files on disk)" aria-label="Unlink ${esc(child.name)}">${API_ICONS.unlink}</button></span>`
+                  : ''
+              }
+            </div>
+          `);
+          if (isOpen) {
+            renderTreeNode(child, depth + 1);
+            for (const item of child.items) {
+              if (q && renderedReqs >= MAX_FILTER_ROWS) break;
+              renderedReqs++;
+              parts.push(`
+                <div class="api-req-row" role="button" tabindex="0" data-api-open="${esc(item.relPath)}" style="padding-left:${pad + 14}px" title="${esc(item.method)} ${esc(item.url)} (${esc(item.relPath)})">
+                  <span class="api-method-tag ${methodClass(item.method)}">${esc(shortMethod(item.method))}</span>
+                  <span class="tree-name">${esc(item.name)}</span>
+                  <span class="row-actions">
+                    <button type="button" class="row-action-btn" data-api-del="${esc(item.relPath)}" title="Delete Request File" aria-label="Delete ${esc(item.name)}">${API_ICONS.trash}</button>
+                  </span>
+                </div>
+              `);
+            }
+          }
+          if (q && renderedReqs >= MAX_FILTER_ROWS) break;
+        }
+      };
+
+      renderTreeNode(rootTree, 0);
+      if (q && filtered.length > MAX_FILTER_ROWS) {
+        parts.push(`<div class="sidebar-empty">Showing ${MAX_FILTER_ROWS} of ${filtered.length} matches — refine filter.</div>`);
       }
     }
 
     // Recent History section
     if (apiState.history.length > 0) {
       const hKey = '__history__';
-      const hOpen = !apiState.collapsedGroups.has(hKey);
+      const hOpen = apiState.expandedPaths.has(hKey);
       parts.push(`
         <div class="section-header" role="button" tabindex="0" data-api-group="${hKey}">
           <span class="tree-chevron">${hOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
@@ -476,8 +580,8 @@ export function createApiController({
             : ''
         }
         ${
-          activeEnv?.source === 'bru'
-            ? `<button type="button" id="btnApiEditEnv" class="btn-sm secondary" title="Edit .bru Environment">Edit</button>`
+          activeEnv?.source === 'bru' || activeEnv?.source === 'opencollection'
+            ? `<button type="button" id="btnApiEditEnv" class="btn-sm secondary" title="Edit Environment">Edit</button>`
             : ''
         }
         <button type="button" id="btnApiNewEnv" class="btn-sm secondary" title="Create .bru Environment">+ Env</button>
@@ -523,7 +627,7 @@ export function createApiController({
       };
     }
     const editEnvBtn = document.getElementById('btnApiEditEnv');
-    if (editEnvBtn && activeEnv?.source === 'bru') {
+    if (editEnvBtn && (activeEnv?.source === 'bru' || activeEnv?.source === 'opencollection')) {
       editEnvBtn.onclick = async () => {
         try {
           const data = await callTool('sidekick_api', {
@@ -678,28 +782,59 @@ export function createApiController({
         apiState.importFormat = e.target.value;
         rerenderSidebar();
       };
-      document.getElementById('aiText').oninput = (e) => {
-        apiState.importText = e.target.value;
-      };
-      document.getElementById('aiFile').onchange = async (e) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        apiState.importFileName = file.name;
-        apiState.importText = await file.text();
-        if (file.name.toLowerCase().endsWith('.bru')) apiState.importFormat = 'bru';
-        else if (file.name.toLowerCase().endsWith('.json')) apiState.importFormat = 'postman';
-        rerenderSidebar();
-      };
+      const fPathInp = document.getElementById('aiFolderPath');
+      if (fPathInp) {
+        fPathInp.oninput = (e) => {
+          apiState.importFolderPath = e.target.value;
+        };
+      }
+      const fModeSel = document.getElementById('aiFolderMode');
+      if (fModeSel) {
+        fModeSel.onchange = (e) => {
+          apiState.importFolderMode = e.target.value;
+          rerenderSidebar();
+        };
+      }
+      const aiTextEl = document.getElementById('aiText');
+      if (aiTextEl) {
+        aiTextEl.oninput = (e) => {
+          apiState.importText = e.target.value;
+        };
+      }
+      const aiFileEl = document.getElementById('aiFile');
+      if (aiFileEl) {
+        aiFileEl.onchange = async (e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          apiState.importFileName = file.name;
+          apiState.importText = await file.text();
+          const low = file.name.toLowerCase();
+          if (low.endsWith('.bru')) apiState.importFormat = 'bru';
+          else if (low.endsWith('.yml') || low.endsWith('.yaml')) apiState.importFormat = 'opencollection';
+          else if (low.endsWith('.json')) apiState.importFormat = 'postman';
+          rerenderSidebar();
+        };
+      }
       impForm.onsubmit = async (e) => {
         e.preventDefault();
-        const rawText = document.getElementById('aiText')?.value || apiState.importText;
-        apiState.importText = rawText;
         let fmt = apiState.importFormat;
-        if (rawText.trim().toLowerCase().startsWith('curl ')) fmt = 'curl';
-        if (!rawText.trim()) {
-          apiState.importError = 'Paste JSON, .bru, or cURL text, or choose a file above.';
-          rerenderSidebar();
-          return;
+        const folderPath = document.getElementById('aiFolderPath')?.value?.trim() || apiState.importFolderPath.trim();
+        const rawText = document.getElementById('aiText')?.value || apiState.importText;
+        if (fmt === 'folder') {
+          apiState.importFolderPath = folderPath;
+          if (!folderPath) {
+            apiState.importError = 'Enter an absolute path to a Bruno or OpenCollection folder.';
+            rerenderSidebar();
+            return;
+          }
+        } else {
+          apiState.importText = rawText;
+          if (rawText.trim().toLowerCase().startsWith('curl ')) fmt = 'curl';
+          if (!rawText.trim()) {
+            apiState.importError = 'Paste JSON, .bru, .yml, or cURL text, or choose a file above.';
+            rerenderSidebar();
+            return;
+          }
         }
         apiState.importBusy = true;
         apiState.importError = null;
@@ -709,15 +844,26 @@ export function createApiController({
             action: 'import',
             workspace: getWorkspace(),
             format: fmt,
-            rawText,
+            folderPath: fmt === 'folder' ? folderPath : undefined,
+            importMode: fmt === 'folder' ? apiState.importFolderMode : undefined,
+            rawText: fmt === 'folder' ? undefined : rawText,
             fileName: apiState.importFileName || undefined,
           });
           apiState.requests = res.requests || apiState.requests;
+          apiState.collections = res.collections || apiState.collections;
           apiState.environments = res.environments || apiState.environments;
+          if (fmt === 'folder' && res.linked?.name) {
+            apiState.expandedPaths.add(res.linked.name);
+          }
           apiState.importText = '';
           apiState.importFileName = '';
+          apiState.importFolderPath = '';
           apiState.importOpen = false;
-          showToast(`Imported ${res.imported} item(s)`);
+          showToast(
+            fmt === 'folder' && apiState.importFolderMode === 'link'
+              ? `Opened ${res.linked?.name || 'collection'} (${res.imported} request(s))`
+              : `Imported ${res.imported} item(s)`,
+          );
           if (res.savedRelPath) {
             const found = apiState.requests.find((r) => r.relPath === res.savedRelPath);
             if (found) openSavedRequest(found);
@@ -763,7 +909,27 @@ export function createApiController({
     // Wire collection tree & history clicks
     const listEl = document.getElementById('apiList');
     if (listEl) {
-      listEl.onclick = (e) => {
+      listEl.onclick = async (e) => {
+        const unlinkBtn = e.target.closest('[data-api-unlink]');
+        if (unlinkBtn) {
+          e.stopPropagation();
+          const colId = unlinkBtn.dataset.apiUnlink;
+          try {
+            const res = await callTool('sidekick_api', {
+              action: 'unlink_collection',
+              workspace: getWorkspace(),
+              collectionId: colId,
+            });
+            apiState.requests = res.requests || [];
+            apiState.collections = res.collections || [];
+            apiState.environments = res.environments || [];
+            showToast('Unlinked collection folder');
+            rerenderSidebar();
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+          return;
+        }
         const delBtn = e.target.closest('[data-api-del]');
         if (delBtn) {
           e.stopPropagation();
@@ -775,8 +941,8 @@ export function createApiController({
         const grp = e.target.closest('[data-api-group]');
         if (grp) {
           const k = grp.dataset.apiGroup;
-          if (apiState.collapsedGroups.has(k)) apiState.collapsedGroups.delete(k);
-          else apiState.collapsedGroups.add(k);
+          if (apiState.expandedPaths.has(k)) apiState.expandedPaths.delete(k);
+          else apiState.expandedPaths.add(k);
           renderApiSidebarBody(container);
           return;
         }
@@ -802,11 +968,8 @@ export function createApiController({
   }
 
   // ---- Main Left Pane: Postman-Style Request Builder + Response Viewer ----
-  function renderKvTableHtml(kind, rows) {
-    const isMultipart = kind === 'multipart';
-    const rowsHtml = rows
-      .map(
-        (r, i) => `
+  function renderKvRowHtml(kind, r, i, isMultipart) {
+    return `
       <div class="api-kv-row" data-kv-kind="${kind}" data-kv-idx="${i}">
         <input type="checkbox" data-kv-enabled="${i}" ${r.enabled !== false ? 'checked' : ''} aria-label="Enable row ${i + 1}" />
         <div class="input-wrap"><input type="text" data-kv-key="${i}" placeholder="Key" value="${esc(r.key)}" autocomplete="off" spellcheck="false" aria-label="Key ${i + 1}" /></div>
@@ -828,14 +991,32 @@ export function createApiController({
         }
         <button type="button" class="icon-btn" data-kv-del="${i}" title="Remove row" aria-label="Remove row ${i + 1}">${API_ICONS.trash}</button>
       </div>
-    `,
-      )
-      .join('');
+    `;
+  }
+
+  function renderKvTableHtml(kind, rows) {
+    if (kind === 'params') {
+      const indexed = rows.map((r, i) => ({ r, i }));
+      const queryRows = indexed.filter(({ r }) => r.in !== 'path');
+      const pathRows = indexed.filter(({ r }) => r.in === 'path');
+      return `
+        <div class="api-kv-wrap">
+          <div class="api-params-label">Query Parameters</div>
+          ${queryRows.length === 0 ? '<div class="status-muted" style="font-size:12px">No query params.</div>' : queryRows.map(({ r, i }) => renderKvRowHtml('params', r, i, false)).join('')}
+          <div><button type="button" class="btn-sm secondary" data-kv-add="params">+ Add Query Param</button></div>
+          <div class="api-params-label" style="margin-top:8px">Path Variables (e.g. :id in URL)</div>
+          ${pathRows.length === 0 ? '<div class="status-muted" style="font-size:12px">No path variables.</div>' : pathRows.map(({ r, i }) => renderKvRowHtml('params', r, i, false)).join('')}
+          <div><button type="button" class="btn-sm secondary" data-kv-add="path_params">+ Add Path Variable</button></div>
+        </div>
+      `;
+    }
+    const isMultipart = kind === 'multipart';
+    const rowsHtml = rows.map((r, i) => renderKvRowHtml(kind, r, i, isMultipart)).join('');
 
     return `
       <div class="api-kv-wrap">
         ${rows.length === 0 ? `<div class="status-muted" style="font-size:12px">No ${kind} added.</div>` : rowsHtml}
-        <div><button type="button" class="btn-sm secondary" data-kv-add="${kind}">+ Add ${kind === 'params' ? 'Param' : kind === 'headers' ? 'Header' : 'Field'}</button></div>
+        <div><button type="button" class="btn-sm secondary" data-kv-add="${kind}">+ Add ${kind === 'headers' ? 'Header' : 'Field'}</button></div>
       </div>
     `;
   }
@@ -1275,6 +1456,7 @@ export function createApiController({
     const activeHeaders = req.headers.filter((h) => h.enabled && h.key.trim()).length;
     const hasAuth = req.auth.type !== 'none';
     const hasBody = req.body.mode !== 'none';
+    const hasDocs = Boolean(req.docs && req.docs.trim());
 
     const saveStripHtml = a.savePromptOpen
       ? `
@@ -1317,19 +1499,28 @@ export function createApiController({
     } else if (a.reqSubTab === 'headers') {
       reqTabBodyHtml = renderKvTableHtml('headers', req.headers);
     } else if (a.reqSubTab === 'auth') {
+      const inheritedDesc =
+        req.auth.type === 'inherit'
+          ? req.effectiveAuth && req.effectiveAuth.type && req.effectiveAuth.type !== 'none'
+            ? `Inherited from ${esc(req.inheritedFrom || 'collection')}: ${esc(req.effectiveAuth.type.toUpperCase())}`
+            : `Inherited from ${esc(req.inheritedFrom || 'collection')}: No Auth`
+          : '';
       reqTabBodyHtml = `
         <div class="api-auth-panel">
-          <div class="hosts-field" style="max-width:220px">
+          <div class="hosts-field" style="max-width:260px">
             <label for="apiAuthType">Authorization Type</label>
             <select id="apiAuthType" class="hosts-select">
               <option value="none" ${req.auth.type === 'none' ? 'selected' : ''}>No Auth</option>
+              <option value="inherit" ${req.auth.type === 'inherit' ? 'selected' : ''}>Inherit (from folder / collection)</option>
               <option value="bearer" ${req.auth.type === 'bearer' ? 'selected' : ''}>Bearer Token</option>
               <option value="basic" ${req.auth.type === 'basic' ? 'selected' : ''}>Basic Auth</option>
               <option value="apikey" ${req.auth.type === 'apikey' ? 'selected' : ''}>API Key</option>
             </select>
           </div>
           ${
-            req.auth.type === 'bearer'
+            req.auth.type === 'inherit'
+              ? `<div class="status-muted" style="font-size:12px">${inheritedDesc || 'Inherits auth configuration from parent folder or collection.'}</div>`
+              : req.auth.type === 'bearer'
               ? `
           <div class="hosts-field">
             <label for="apiAuthToken">Token (use {{VAR}} from .env to keep secrets out of Git)</label>
@@ -1397,6 +1588,12 @@ export function createApiController({
                   ? renderKvTableHtml('multipart', req.body.form)
                   : `<textarea id="apiBodyRaw" class="api-body-textarea" placeholder="${req.body.mode === 'json' ? '{\n  "key": "value"\n}' : 'Request body text...'}" spellcheck="false" aria-label="Request Body">${esc(req.body.raw)}</textarea>`
           }
+        </div>
+      `;
+    } else if (a.reqSubTab === 'docs') {
+      reqTabBodyHtml = `
+        <div class="api-body-panel">
+          <textarea id="apiDocsRaw" class="api-body-textarea" placeholder="Write Markdown documentation for this endpoint..." spellcheck="false" aria-label="Request Docs">${esc(req.docs || '')}</textarea>
         </div>
       `;
     }
@@ -1496,11 +1693,8 @@ export function createApiController({
         <div class="api-url-bar">
           <div class="api-method-wrap">
             <select id="apiMethodSel" class="hosts-select api-method-sel ${methodClass(req.method)}" aria-label="Request Protocol or Method">
-              ${METHODS.map((m) => `<option value="${m}" ${m === req.method ? 'selected' : ''}>${m}</option>`).join('')}
+              ${METHODS.map((m) => `<option class="${methodClass(m)}" value="${m}" ${m === req.method ? 'selected' : ''}>${m}</option>`).join('')}
             </select>
-            <svg class="api-method-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M4.5 6.25L8 9.75L11.5 6.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
           </div>
           <div class="input-wrap api-url-input-wrap">
             <input id="apiUrlInput" type="text" placeholder="${isWs ? 'wss://echo.websocket.org  (or ws://localhost:8080/ws)' : 'https://api.example.com/v1/users  (or paste cURL)'}" value="${esc(req.url)}" autocomplete="off" spellcheck="false" aria-label="${isWs ? 'WebSocket URL' : 'Request URL or paste cURL'}" />
@@ -1510,7 +1704,7 @@ export function createApiController({
               ? `<button type="button" id="btnApiConnect" class="btn-sm ${wsActive ? 'danger' : 'primary'}">${wsActive ? 'Disconnect' : 'Connect'}</button>`
               : `<button type="button" id="btnApiSend" class="btn-sm primary" ${a.sending ? 'disabled' : ''}>${a.sending ? 'Sending…' : 'Send'}</button>`
           }
-          <button type="button" id="btnApiSave" class="btn-sm secondary" title="Save to .sidekick/api/ (.bru)">${a.dirty ? 'Save*' : 'Save'}</button>
+          <button type="button" id="btnApiSave" class="btn-sm secondary" title="Save request file">${a.dirty ? 'Save*' : 'Save'}</button>
           ${isWs ? '' : '<button type="button" id="btnApiCopyCurl" class="btn-sm secondary" title="Copy request as cURL">cURL</button>'}
         </div>
         ${saveStripHtml}
@@ -1530,6 +1724,7 @@ export function createApiController({
                 ? ''
                 : `<button type="button" class="api-subtab ${a.reqSubTab === 'body' ? 'active' : ''}" data-req-tab="body" role="tab" aria-selected="${a.reqSubTab === 'body'}">Body${hasBody ? ' ·' : ''}</button>`
             }
+            <button type="button" class="api-subtab ${a.reqSubTab === 'docs' ? 'active' : ''}" data-req-tab="docs" role="tab" aria-selected="${a.reqSubTab === 'docs'}">Docs${hasDocs ? ' ·' : ''}</button>
           </div>
           <div class="api-req-pane scroller">${reqTabBodyHtml}</div>
         </div>
@@ -1771,13 +1966,23 @@ export function createApiController({
       };
     }
 
+    const docsRaw = document.getElementById('apiDocsRaw');
+    if (docsRaw) {
+      docsRaw.oninput = () => {
+        req.docs = docsRaw.value;
+        a.dirty = true;
+      };
+    }
+
     // Wire KV tables (Params / Headers / Form)
     const getListForKind = (kind) =>
-      kind === 'params' ? req.params : kind === 'headers' ? req.headers : req.body.form;
+      kind === 'params' || kind === 'path_params' ? req.params : kind === 'headers' ? req.headers : req.body.form;
 
     body.querySelectorAll('[data-kv-add]').forEach((btn) => {
       btn.onclick = () => {
-        getListForKind(btn.dataset.kvAdd).push({ key: '', value: '', enabled: true });
+        const k = btn.dataset.kvAdd;
+        const item = k === 'path_params' ? { key: '', value: '', enabled: true, in: 'path' } : { key: '', value: '', enabled: true };
+        getListForKind(k).push(item);
         a.dirty = true;
         rerenderViewer();
       };
@@ -1871,15 +2076,16 @@ export function createApiController({
     if (!tab?.relPath) throw new Error('API request path missing');
     const ws = tab.workspace || getWorkspace();
     if (!ws) throw new Error('Workspace unavailable');
-    if (apiState.workspace !== ws || !apiState.loaded) {
-      await loadCollections({ force: true });
-    }
-    const match = apiState.requests.find((r) => r.relPath === tab.relPath);
-    if (!match?.request) {
+    const res = await callTool('sidekick_api', {
+      action: 'get',
+      workspace: ws,
+      relPath: tab.relPath,
+    });
+    if (!res?.request) {
       throw new Error(`Saved request not found: ${tab.relPath}`);
     }
-    tab.api = createTabApiState(match.request);
-    tab.name = match.request.name || tab.name;
+    tab.api = createTabApiState(res.request);
+    tab.name = res.request.name || tab.name;
     tab.stale = false;
   }
 
