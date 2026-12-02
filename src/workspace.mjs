@@ -27,6 +27,7 @@ import {
   buildHeuristicCommitMessage,
   buildPrioritizedDiffExcerpt,
   commitWarnings,
+  assetFamilies,
   detectCommitLanguage,
   filePriority,
   groupFilesByFeature,
@@ -1747,6 +1748,10 @@ export async function buildAgentCommitContext(workspaceRoot, { language = 'auto'
   const groups = groupFilesByFeature(ctx.targetFiles, ctx.numstat, { diffByFile: ctx.diffByFile, getNew: ctx.getNew });
   const diffExcerpt = buildPrioritizedDiffExcerpt(ctx.targetFiles, ctx.numstat, ctx.diffByFile, 24000);
   const { warnings, suggestSplit } = commitWarnings(root, ctx.targetFiles, groups);
+  const assetNotes = assetFamilies(ctx.targetFiles, 'en').map((fam) => {
+    const owner = groups.find((g) => g.files.includes(fam.files[0]));
+    return `${fam.label} [${fam.code === 'A' ? 'new' : fam.code === 'D' ? 'deleted' : 'modified'}]${owner ? ` in "${owner.scope}"` : ''}`;
+  });
 
   let planText = '';
   if (mode === 'plan') {
@@ -1774,6 +1779,7 @@ export async function buildAgentCommitContext(workspaceRoot, { language = 'auto'
   const text =
     `Repository: ${root}\nBranch: ${ctx.status.branch}\nChanges: ${ctx.useStaged ? 'staged (only these will be committed)' : 'working tree (nothing staged; all changes will be committed)'}\n` +
     `Feature areas: ${groups.map((g) => g.scope).join(', ')}\n` +
+    (assetNotes.length ? `Assets (binary, no text diff; density copies are one asset): ${assetNotes.join('; ')}\n` : '') +
     (warnings.length ? `Warnings for the user: ${warnings.map((w) => w.text).join('; ')}\n` : '') +
     (suggestSplit ? 'Note: the changes span many areas; mention in your chat reply that Split & Commit by Feature may be better (or call sidekick_set_commit_plan).\n' : '') +
     planText +
@@ -2786,6 +2792,74 @@ export async function resolveConversationProjectWorkspaces(
   if (conversationProjectCache.size > 200) conversationProjectCache.clear();
   conversationProjectCache.set(cacheKey, { dbSig, projPath, projSig, roots });
   return roots;
+}
+
+let conversationIndexCache = { sig: '', at: 0, value: null };
+
+/**
+ * One-pass index of every Antigravity conversation: id -> { title, roots, lastModified }.
+ * `roots` are the configured project folders (or the conversation's own workspace folders).
+ * Opens the summaries DB once (read-only) and caches the result for a few seconds.
+ */
+export async function loadConversationIndex({
+  projectsDir = DEFAULT_ANTIGRAVITY_PROJECTS_DIR,
+  summaryDbPath = DEFAULT_ANTIGRAVITY_SUMMARIES_DB,
+} = {}) {
+  const dbSig = fileStatSig(summaryDbPath);
+  if (!dbSig) return new Map();
+  const sig = `${dbSig}|${fileStatSig(`${summaryDbPath}-wal`)}|${projectsDir}`;
+  if (conversationIndexCache.value && conversationIndexCache.sig === sig && Date.now() - conversationIndexCache.at < 10_000) {
+    return conversationIndexCache.value;
+  }
+  let DatabaseSync;
+  try {
+    if (!sqliteModulePromise) sqliteModulePromise = import('node:sqlite');
+    ({ DatabaseSync } = await sqliteModulePromise);
+  } catch {
+    return new Map();
+  }
+  let rows = [];
+  let db;
+  try {
+    db = new DatabaseSync(summaryDbPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 250;');
+    rows = db
+      .prepare('SELECT conversation_id, title, project_id, workspace_uris, last_modified_time FROM conversation_summaries')
+      .all();
+  } catch {
+    return new Map();
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+  const projectFolders = new Map();
+  const index = new Map();
+  for (const row of rows) {
+    if (!row || typeof row.conversation_id !== 'string') continue;
+    let roots = [];
+    if (typeof row.project_id === 'string' && row.project_id) {
+      if (!projectFolders.has(row.project_id)) projectFolders.set(row.project_id, readProjectFoldersById(row.project_id, projectsDir));
+      roots = projectFolders.get(row.project_id);
+    }
+    if (roots.length === 0 && typeof row.workspace_uris === 'string' && row.workspace_uris) {
+      try {
+        const parsed = JSON.parse(row.workspace_uris);
+        if (Array.isArray(parsed)) {
+          roots = extractProjectResourceFolders(parsed.map((uri) => ({ folderUri: uri })), { excludeSystem: false });
+        }
+      } catch {
+        // malformed workspace_uris
+      }
+    }
+    index.set(row.conversation_id, {
+      title: typeof row.title === 'string' ? row.title : '',
+      roots,
+      lastModified: row.last_modified_time == null ? '' : String(row.last_modified_time),
+    });
+  }
+  conversationIndexCache = { sig, at: Date.now(), value: index };
+  return index;
 }
 
 /**

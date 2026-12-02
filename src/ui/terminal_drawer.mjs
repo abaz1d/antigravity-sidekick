@@ -1607,6 +1607,15 @@ export function createTerminalController({
     ];
   }
 
+  function splitSession(sessionId) {
+    if (termState.opening) return;
+    const pair = findSessionAndGroup(sessionId);
+    if (!pair) return;
+    termState.activeGroupId = pair.group.id;
+    termState.activeSessionId = pair.session.id;
+    openTerminal({ kind: 'local', split: true, targetGroupId: pair.group.id });
+  }
+
   // Daftar semua terminal untuk menu dropdown (dipakai saat sidebar sempit)
   function termListMenuItems() {
     const items = [];
@@ -1614,14 +1623,30 @@ export function createTerminalController({
     const anySplit = termState.groups.some((g) => g.panes.length > 1);
     for (const g of termState.groups) {
       g.panes.forEach((s, i) => {
+        const label = terminalLabel(s);
         const cwdHint = s.subLabel || shortPathName(s.cwd);
         items.push({
-          label: terminalLabel(s),
+          label,
           prefix: anySplit ? splitPrefix(i, g.panes.length) || '' : undefined,
           checked: s.id === termState.activeSessionId,
           hint: s.alive ? cwdHint : `Exited ${s.exitCode ?? 0}`,
-          title: `${terminalLabel(s)}${s.cwd ? ` — ${s.cwd}` : ''}${s.alive ? '' : ` (Exited ${s.exitCode ?? 0})`}`,
+          title: `${label}${s.cwd ? ` — ${s.cwd}` : ''}${s.alive ? '' : ` (Exited ${s.exitCode ?? 0})`}`,
           onClick: () => selectSession(s.id),
+          actions: [
+            {
+              icon: TERM_ICONS.split,
+              title: `Split Terminal (${IS_MAC ? '⌘\\' : 'Ctrl+Shift+5'})`,
+              ariaLabel: `Split ${label}`,
+              onClick: () => splitSession(s.id),
+            },
+            {
+              icon: TERM_ICONS.trash,
+              title: 'Kill Terminal',
+              ariaLabel: `Kill ${label}`,
+              danger: true,
+              onClick: () => closeSession(s.id),
+            },
+          ],
         });
       });
     }
@@ -1643,13 +1668,7 @@ export function createTerminalController({
         const splitBtn = e.target.closest('[data-term-split-id]');
         if (splitBtn) {
           e.stopPropagation();
-          if (termState.opening) return;
-          const pair = findSessionAndGroup(splitBtn.dataset.termSplitId);
-          if (pair) {
-            termState.activeGroupId = pair.group.id;
-            termState.activeSessionId = pair.session.id;
-            openTerminal({ kind: 'local', split: true, targetGroupId: pair.group.id });
-          }
+          splitSession(splitBtn.dataset.termSplitId);
           return;
         }
         const closeBtn = e.target.closest('[data-term-close]');

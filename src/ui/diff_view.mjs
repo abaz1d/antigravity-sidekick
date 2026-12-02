@@ -159,12 +159,44 @@ export function createDiffView(deps) {
     win.innerHTML = out.join('');
   }
 
+  function fmtBytes(n) {
+    return n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(2)} MB`;
+  }
+
+  // Before/after preview for binary images: no diff engine, just the two images with size info
+  function renderImageDiff(sides, body) {
+    const pane = (side, label) => {
+      const img = side?.image;
+      let inner;
+      if (!side?.exists) inner = '<div class="dv-img-empty">Not present</div>';
+      else if (img?.dataUrl) inner = `<img class="dv-img" src="${img.dataUrl}" alt="${esc(label)}" draggable="false">`;
+      else inner = `<div class="dv-img-empty">${img?.tooLarge ? 'Too large to preview' : 'No preview'}</div>`;
+      const meta = img?.bytes != null ? fmtBytes(img.bytes) : '';
+      return `<div class="dv-img-pane"><div class="dv-label">${esc(label || '∅')}</div><div class="dv-img-stage">${inner}</div><div class="dv-img-meta" data-meta="${esc(meta)}">${esc(meta)}</div></div>`;
+    };
+    body.innerHTML = `<div class="dv dv-imgdiff">${pane(sides.left, sides.leftLabel)}${pane(sides.right, sides.rightLabel)}</div>`;
+    // Append natural dimensions once each image has decoded
+    body.querySelectorAll('.dv-img').forEach((img) => {
+      const show = () => {
+        const meta = img.closest('.dv-img-pane')?.querySelector('.dv-img-meta');
+        if (meta && img.naturalWidth) meta.textContent = [`${img.naturalWidth} × ${img.naturalHeight}`, meta.dataset.meta].filter(Boolean).join(' · ');
+      };
+      if (img.complete) show();
+      else img.addEventListener('load', show, { once: true });
+    });
+  }
+
   function renderLegacy(tab, body, notice) {
     tab._dvLegacy = true;
     const d = tab.data;
     if (!d) return;
     const mode = d.mode;
     const sides = d.sides;
+    if (d.unsupported && (sides.left?.image || sides.right?.image)) {
+      renderImageDiff(sides, body);
+      if (notice) notice.hidden = true;
+      return;
+    }
     if (d.unsupported) {
       body.innerHTML = `<div class="sidebar-empty" style="padding:24px">${sides.left?.binary || sides.right?.binary ? 'Binary file — no text diff.' : 'File is too large for the diff editor (over 2 MB).'}</div>`;
       return;

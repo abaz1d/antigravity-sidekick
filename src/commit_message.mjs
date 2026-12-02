@@ -418,6 +418,8 @@ export function groupFilesByFeature(files, numstat = {}, { diffByFile = null, ge
     byArea.get(area).push(f);
   }
 
+  attachAssetsToCode(byArea, diffByFile);
+
   const codeGroupsSnapshot = [...byArea.entries()]
     .filter(([scope]) => !META_SCOPES.has(scope))
     .map(([scope, list]) => ({ scope, files: list }));
@@ -688,6 +690,144 @@ function isCodeFile(f) {
   return !isTestFile(f.relPath) && !isDocFile(f.relPath) && !isNoiseDiffFile(f.relPath) && !isBuildOrConfigFile(f.relPath);
 }
 
+// ---- Media assets (icons, images, fonts…): one asset = one family, however many density copies it has
+const ASSET_RE = /\.(png|jpe?g|gif|webp|bmp|ico|icns|avif|heic|svg|ttf|otf|woff2?|mp3|wav|m4a|aac|ogg|mp4|mov|webm|lottie|riv)$/i;
+export const isAssetFile = (p) => ASSET_RE.test(String(p || ''));
+
+const DENSITY_SEG_RE = /-(?:ldpi|mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi|nodpi|anydpi|tvdpi|night|land|port|v\d+|\d+dpi)\b/gi;
+const ICONSET_DIR_RE = /\.(appiconset|imageset|launchimage|iconset)$/i;
+const ASSET_KIND_WORD = {
+  en: { icon: 'icon', image: 'image', font: 'font', audio: 'audio', video: 'video', appicon: 'app icon' },
+  id: { icon: 'ikon', image: 'gambar', font: 'font', audio: 'audio', video: 'video', appicon: 'ikon aplikasi' },
+};
+
+function assetStem(relPath) {
+  return basename(relPath, extname(relPath)).toLowerCase().replace(/@\d+x$/, '').replace(/[-_]\d+x$/, '');
+}
+
+/** Same asset in other densities/scales (drawable-hdpi/x.png, x@2x.png) shares one key. */
+export function assetFamilyKey(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/');
+  const dir = dirname(norm);
+  if (ICONSET_DIR_RE.test(basename(dir))) return dir.toLowerCase();
+  const cleanDir = dir
+    .split('/')
+    .map((seg) => seg.replace(DENSITY_SEG_RE, ''))
+    .join('/');
+  return `${cleanDir.toLowerCase()}/${assetStem(norm)}`;
+}
+
+function assetKindOf(ext, tokens, dir) {
+  if (ICONSET_DIR_RE.test(basename(dir))) return /appiconset$/i.test(basename(dir)) ? 'appicon' : 'image';
+  if (/^\.(ttf|otf|woff2?)$/.test(ext)) return 'font';
+  if (/^\.(mp3|wav|m4a|aac|ogg)$/.test(ext)) return 'audio';
+  if (/^\.(mp4|mov|webm|lottie|riv)$/.test(ext)) return 'video';
+  if (['ic', 'icon', 'ico'].includes(tokens[0]) || /(^|\/)(icons?|mipmap)[^/]*$/i.test(dir)) return 'icon';
+  return 'image';
+}
+
+/** Groups asset files into families with a human label ("icon stat notifikasi"). */
+export function assetFamilies(files, lang = 'en') {
+  const words = ASSET_KIND_WORD[lang] || ASSET_KIND_WORD.en;
+  const byKey = new Map();
+  for (const f of files) {
+    if (!isAssetFile(f.relPath)) continue;
+    const key = assetFamilyKey(f.relPath);
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(f);
+  }
+  return [...byKey.entries()].map(([key, list]) => {
+    const first = list[0];
+    const dir = dirname(String(first.relPath).replace(/\\/g, '/'));
+    const isSet = ICONSET_DIR_RE.test(basename(dir));
+    const rawName = isSet ? basename(dir, extname(dir)) : assetStem(first.relPath);
+    let tokens = rawName
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[-_.\s]+/)
+      .filter(Boolean);
+    const kind = assetKindOf(extname(first.relPath).toLowerCase(), tokens, dir);
+    if (kind === 'icon' && ['ic', 'icon', 'ico'].includes(tokens[0])) tokens = tokens.slice(1);
+    const name = kind === 'appicon' ? '' : tokens.join(' ') || rawName;
+    const code = list.every((f) => f.code === 'A' || f.code === 'U') ? 'A' : list.every((f) => f.code === 'D') ? 'D' : 'M';
+    const label = [words[kind] || '', name].filter(Boolean).join(' ');
+    const variants = list.length;
+    const sizes = variants > 1 ? (lang === 'id' ? ` (${variants} ukuran)` : ` (${variants} sizes)`) : '';
+    return { key, files: list, kind, name, code, label: `${label}${sizes}`, stem: assetStem(first.relPath) };
+  });
+}
+
+/** { verb, items, phrase } for a set of asset files, e.g. "perbarui ikon stat notifikasi (5 ukuran)". */
+function assetDescribe(files, lang) {
+  const t = LANG_TEXT[lang] || LANG_TEXT.en;
+  const verbs = new Map();
+  const weight = new Map();
+  for (const fam of assetFamilies(files, lang)) {
+    const verb = fam.code === 'A' ? t.add : fam.code === 'D' ? t.remove : t.update;
+    if (!verbs.has(verb)) verbs.set(verb, []);
+    verbs.get(verb).push(fam.label);
+    weight.set(verb, (weight.get(verb) || 0) + fam.files.length);
+  }
+  const phraseFor = (verb, labels) => {
+    const shown = labels.slice(0, 3);
+    if (labels.length > 3) shown.push(t.more(labels.length - 3));
+    return `${verb} ${joinList(shown, lang)}`;
+  };
+  if (verbs.size === 1) {
+    const [[verb, labels]] = [...verbs];
+    return { verb, items: labels.slice(0, 3), phrase: phraseFor(verb, labels), asset: true };
+  }
+  // Subject: the biggest kind of change; the body bullet (`full`) lists them all
+  const ordered = [...verbs].sort((a, b) => (weight.get(b[0]) || 0) - (weight.get(a[0]) || 0));
+  const [[verb, labels]] = ordered;
+  return {
+    verb,
+    items: labels.slice(0, 3),
+    phrase: phraseFor(verb, labels),
+    full: ordered.map(([v, l]) => phraseFor(v, l)).join('; '),
+    asset: true,
+  };
+}
+
+const escapeRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Moves assets whose name appears in a changed code file's diff into that code file's group. */
+function attachAssetsToCode(byArea, diffByFile) {
+  if (!diffByFile || !diffByFile.size) return;
+  const assetFiles = [];
+  const hay = [];
+  for (const [area, list] of byArea) {
+    for (const f of list) {
+      if (isAssetFile(f.relPath)) assetFiles.push({ f, area });
+      else if (!isDocFile(f.relPath) && !isNoiseDiffFile(f.relPath)) {
+        const d = diffByFile.get(f.relPath);
+        if (d) hay.push({ area, text: d.toLowerCase() });
+      }
+    }
+  }
+  if (!assetFiles.length || !hay.length) return;
+  const families = new Map();
+  for (const a of assetFiles) {
+    const key = assetFamilyKey(a.f.relPath);
+    if (!families.has(key)) families.set(key, []);
+    families.get(key).push(a);
+  }
+  for (const members of families.values()) {
+    const stem = assetStem(members[0].f.relPath);
+    if (stem.length < 3) continue;
+    const re = new RegExp(`(^|[^a-z0-9])${escapeRe(stem)}($|[^a-z0-9])`);
+    const hit = hay.find((h) => !META_SCOPES.has(h.area) && re.test(h.text));
+    if (!hit) continue;
+    for (const { f, area } of members) {
+      if (area === hit.area) continue;
+      const from = byArea.get(area);
+      from.splice(from.indexOf(f), 1);
+      if (!from.length) byArea.delete(area);
+      byArea.get(hit.area).push(f);
+    }
+  }
+}
+
 const CSS_ASPECTS = [
   [/\b(?:display\s*:\s*(?:flex|grid)|flex-|grid-|align-|justify-|gap\s*:|position\s*:)/i, 'layout'],
   [/\b(?:padding|margin|width|height|min-|max-|inset)\b/i, 'spacing'],
@@ -818,7 +958,19 @@ function describeChange(allFiles, diffByFile, lang, type) {
   const t = LANG_TEXT[lang] || LANG_TEXT.en;
   // When code and its tests change together, the code says what the commit does
   const nonTest = allFiles.filter((f) => !isTestFile(f.relPath));
-  const files = nonTest.length ? nonTest : allFiles;
+  let files = nonTest.length ? nonTest : allFiles;
+  const assets = files.filter((f) => isAssetFile(f.relPath));
+  if (assets.length) {
+    const rest = files.filter((f) => !isAssetFile(f.relPath));
+    if (!rest.length) return assetDescribe(assets, lang);
+    // A few lines of code next to new/changed assets: the assets are the visible change
+    const codeLines = rest.reduce((n, f) => {
+      const { added, removed } = addedRemoved(diffByFile.get(f.relPath) || '');
+      return n + added.length + removed.length;
+    }, 0);
+    if (codeLines <= 30) return assetDescribe(assets, lang);
+    files = rest;
+  }
   if (files.every((f) => isStyleFile(f.relPath))) {
     const css = extractCssSummary(files, diffByFile, lang);
     if (css) return { verb: lang === 'id' ? 'rapikan tampilan' : 'refine', items: css.areas.length ? css.areas : css.aspects, phrase: css.phrase, css };
@@ -1674,6 +1826,13 @@ function formatFileBullet(f, diffByFile, lang, type, allFiles = [f]) {
 }
 
 function elaborateGroupBullet(g, diffByFile, lang, type) {
+  const groupAssets = g.files.filter((f) => isAssetFile(f.relPath));
+  const groupRest = g.files.filter((f) => !isAssetFile(f.relPath));
+  if (groupAssets.length && groupRest.length) {
+    const codePart = describeChange(groupRest, diffByFile, lang, type).phrase;
+    const ad = assetDescribe(groupAssets, lang);
+    return `- ${g.scope}: ${codePart}; ${ad.full || ad.phrase}`;
+  }
   const gd = describeChange(g.files, diffByFile, lang, type);
   const extras = [];
   const hasTests = g.files.some((f) => isTestFile(f.relPath));
@@ -1716,6 +1875,28 @@ function elaborateSingleFileBody(f, diffByFile, lang, subjectDesc) {
     lines.push(`- ${why}`);
   }
   return lines.slice(0, 4);
+}
+
+const FOOTER_BULLET_RE = /^- (\.\.\.|\d+ )/;
+
+/** Drops body bullets that only repeat the subject (or each other); an empty body is fine. */
+function tidyBody(lines, desc) {
+  const norm = (x) => String(x || '').toLowerCase().replace(/[`'"]/g, '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+  const subject = norm(desc);
+  const core = (line) => norm(line.replace(/^-\s*/, '').replace(/^[^:]{1,40}:\s+/, ''));
+  const seen = new Set();
+  const out = [];
+  for (const line of lines) {
+    if (!line.startsWith('- ') || FOOTER_BULLET_RE.test(line)) {
+      out.push(line);
+      continue;
+    }
+    const c = core(line);
+    if ((subject && c === subject) || seen.has(c)) continue;
+    seen.add(c);
+    out.push(line);
+  }
+  return out.every((l) => FOOTER_BULLET_RE.test(l)) ? [] : out;
 }
 
 /**
@@ -1809,14 +1990,23 @@ export function buildCommitSuggestions(
 
   // ---- body (what changed per area / per file / per dependency), never a plain file list
   let bodyLines = special?.body || [];
+  let groupedBody = false;
   if (!special) {
     if (featureGroups.length > 1 && forcedScope === null) {
+      groupedBody = true;
       for (const g of featureGroups.slice(0, 6)) bodyLines.push(elaborateGroupBullet(g, diffByFile, lang, typeOrder[0]));
       if (featureGroups.length > 6) bodyLines.push(`- ${t.more(featureGroups.length - 6)}`);
     } else if (files.length > 1) {
-      const shown = files.slice(0, 6);
-      for (const f of shown) bodyLines.push(formatFileBullet(f, diffByFile, lang, typeOrder[0], files));
-      if (files.length > shown.length) bodyLines.push(`- ${t.andMoreFiles(files.length - shown.length)}`);
+      // Density copies of one icon are one bullet, not five identical file lines
+      const assetFiles = files.filter((f) => isAssetFile(f.relPath));
+      const plain = assetFiles.length ? files.filter((f) => !isAssetFile(f.relPath)) : files;
+      const shown = plain.slice(0, assetFiles.length ? 5 : 6);
+      for (const f of shown) bodyLines.push(formatFileBullet(f, diffByFile, lang, typeOrder[0], plain));
+      if (plain.length > shown.length) bodyLines.push(`- ${t.andMoreFiles(plain.length - shown.length)}`);
+      if (assetFiles.length) {
+        const ad = assetDescribe(assetFiles, lang);
+        bodyLines.push(`- ${ad.full || ad.phrase}`);
+      }
     } else if (files.length === 1) {
       const f = files[0];
       const churn = (numstat[f.relPath]?.add || 0) + (numstat[f.relPath]?.del || 0);
@@ -1825,6 +2015,8 @@ export function buildCommitSuggestions(
       }
     }
   }
+  // One bullet per feature group stays even when it matches the subject; elsewhere repeats are dropped
+  if (!special) bodyLines = tidyBody(bodyLines, groupedBody ? '' : desc);
   const trailers = [ticket && !summary.ticketPrefix ? ticket.trailer : '', trailer].filter(Boolean).join('\n');
   const compose = (subject, { includeBody = true } = {}) => {
     let m = includeBody && bodyLines.length ? `${subject}\n\n${bodyLines.join('\n')}` : subject;

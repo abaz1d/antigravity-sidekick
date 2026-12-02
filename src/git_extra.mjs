@@ -3,9 +3,30 @@
 // log with outgoing markers, stashes, branch/commit operations, blame details and remote URLs.
 import { spawn } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 
 const MAX_SIDE_BYTES = 2 * 1024 * 1024;
+// Binary images get an inline preview in the diff view (kept small: bigger files only report their size)
+const MAX_IMAGE_DIFF_BYTES = 512 * 1024;
+const IMAGE_DIFF_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.avif': 'image/avif',
+};
+
+/** { image } for a binary side that is a known image type, else {}. Large images report size only. */
+function imageInfo(rel, buf) {
+  const mime = IMAGE_DIFF_MIME[extname(rel).toLowerCase()];
+  if (!mime) return {};
+  const bytes = buf.length;
+  if (bytes > MAX_IMAGE_DIFF_BYTES) return { image: { mime, bytes, tooLarge: true } };
+  return { image: { mime, bytes, dataUrl: `data:${mime};base64,${buf.toString('base64')}` } };
+}
 
 function gitError(stderr, stdout, fallback) {
   const raw = (stderr || stdout || fallback || 'Git command failed').trim();
@@ -106,7 +127,7 @@ async function showBlob(root, spec) {
   });
   if (res.tooLarge) return { exists: true, tooLarge: true, text: '' };
   if (res.code !== 0) return { exists: false, text: '' };
-  if (looksBinary(res.stdout)) return { exists: true, binary: true, text: '' };
+  if (looksBinary(res.stdout)) return { exists: true, binary: true, text: '', ...imageInfo(spec.slice(spec.indexOf(':') + 1), res.stdout) };
   return { exists: true, text: res.stdout.toString('utf8') };
 }
 
@@ -117,7 +138,7 @@ function readWorking(root, rel) {
     if (!st.isFile()) return { exists: false, text: '' };
     if (st.size > MAX_SIDE_BYTES) return { exists: true, tooLarge: true, text: '' };
     const buf = readFileSync(abs);
-    if (looksBinary(buf)) return { exists: true, binary: true, text: '' };
+    if (looksBinary(buf)) return { exists: true, binary: true, text: '', ...imageInfo(rel, buf) };
     return { exists: true, text: buf.toString('utf8') };
   } catch {
     return { exists: false, text: '' };

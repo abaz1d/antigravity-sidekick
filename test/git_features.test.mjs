@@ -27,7 +27,7 @@ import {
   hydrateAgentCommitPlan,
   getGitStatus,
 } from '../src/workspace.mjs';
-import { groupFilesByFeature, buildCommitSuggestions } from '../src/commit_message.mjs';
+import { groupFilesByFeature, buildCommitSuggestions, assetFamilyKey, assetFamilies } from '../src/commit_message.mjs';
 import { computeGraphLanes, commitLengthHint, pushCommitHistory, autolinkCommitMessage } from '../src/ui/git_ui.mjs';
 import { findConflicts, resolveConflictText } from '../src/ui/editor_git.mjs';
 import { blockActionsFor, diffModeForTab, prepareDiffModel } from '../src/ui/diff_view.mjs';
@@ -79,6 +79,28 @@ test('rows, quick diff markers and intra-line ranges', () => {
   assert.deepEqual(intraLineRange('const a = 1;', 'const b = 1;'), { left: [6, 7], right: [6, 7] });
   assert.equal(splitLines('x\n').noEol, false);
   assert.equal(splitLines('x').noEol, true);
+});
+
+test('binary image sides carry an inline preview, large ones only their size', async () => {
+  const { dir, g } = repo();
+  const png = (extra = 0) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]), Buffer.alloc(extra, 1)]);
+  writeFileSync(join(dir, 'i.png'), png());
+  writeFileSync(join(dir, 'blob.bin'), png());
+  g('add', '.');
+  g('commit', '-qm', 'init');
+  writeFileSync(join(dir, 'i.png'), png(600 * 1024)); // over the 512 KB preview cap
+  writeFileSync(join(dir, 'blob.bin'), png(4));
+
+  const sides = await gitFileSides(dir, { relPath: 'i.png', mode: 'unstaged' });
+  assert.equal(sides.left.binary, true);
+  assert.match(sides.left.image.dataUrl, /^data:image\/png;base64,/);
+  assert.equal(sides.left.image.bytes, 12);
+  assert.equal(sides.right.image.tooLarge, true);
+  assert.equal(sides.right.image.dataUrl, undefined);
+
+  const other = await gitFileSides(dir, { relPath: 'blob.bin', mode: 'unstaged' });
+  assert.equal(other.left.binary, true);
+  assert.equal(other.left.image, undefined); // non-image binaries stay "no text diff"
 });
 
 test('stage, unstage and revert single blocks with git apply', async () => {
@@ -388,4 +410,61 @@ test('smart grouping pairs tests & CSS hunks by feature, detects code-level fix 
     groups: hydrated.groups.map((gr) => ({ message: gr.message, relPaths: gr.relPaths, hunks: gr.hunks })),
   });
   assert.equal((await getGitStatus(dir)).totalChanges, 0);
+});
+
+test('assets: density copies form one family, attach to the code that references them, and read naturally', () => {
+  const res = (d, n, code = 'M') => ({ relPath: `android/app/src/main/res/${d}/${n}`, name: n, code });
+  const icons = ['drawable-mdpi', 'drawable-hdpi', 'drawable-xhdpi', 'drawable-xxhdpi', 'drawable-xxxhdpi'].map((d) => res(d, 'ic_stat_notifikasi.png'));
+  assert.equal(new Set(icons.map((f) => assetFamilyKey(f.relPath))).size, 1);
+  assert.equal(assetFamilyKey('assets/images/logo@2x.png'), assetFamilyKey('assets/images/logo@3x.png'));
+  assert.notEqual(assetFamilyKey('assets/a/logo.png'), assetFamilyKey('assets/b/logo.png'));
+  assert.equal(assetFamilyKey('ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-20@2x.png'), assetFamilyKey('ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-40.png'));
+  assert.equal(assetFamilies(icons, 'id')[0].label, 'ikon stat notifikasi (5 ukuran)');
+
+  const dart = { relPath: 'lib/shared/services/local_notification_service.dart', name: 'local_notification_service.dart', code: 'M' };
+  const logo = res('drawable-xhdpi', 'ic_notification_logo.png', 'U');
+  const files = [...icons, dart, logo];
+  const diffByFile = new Map([[dart.relPath, "@@ -20,3 +20,4 @@ class LocalNotificationService {\n-    icon: '@mipmap/ic_launcher',\n+    icon: 'ic_stat_notifikasi',\n"]]);
+
+  // the icons move into the code group that references them; the unreferenced logo stays behind
+  const groups = groupFilesByFeature(files, {}, { diffByFile });
+  const codeGroup = groups.find((g) => g.files.includes(dart));
+  assert.equal(codeGroup.files.filter((f) => f.name === 'ic_stat_notifikasi.png').length, 5);
+  assert.ok(!codeGroup.files.includes(logo));
+  assert.ok(groups.some((g) => g.files.includes(logo)));
+
+  const mixed = buildCommitSuggestions({ files, numstat: {}, diffByFile, recentSubjects: ['fix: perbaiki ikon', 'feat: tambah halaman'] }, {});
+  assert.match(mixed.message.split('\n')[0], /ikon stat notifikasi \(5 ukuran\)/);
+  assert.equal((mixed.message.match(/ic_stat_notifikasi\.png/g) || []).length, 0); // never five identical file lines
+
+  // assets only: one subject, and the body does not just repeat it
+  const only = buildCommitSuggestions({ files: icons, numstat: {}, diffByFile: new Map(), recentSubjects: ['fix: update icons'] }, { language: 'en' });
+  assert.match(only.message, /update icon stat notifikasi \(5 sizes\)/);
+  assert.equal(only.message.trim().split('\n').length, 1);
+
+  // mixed add + update: the bigger change is the subject, the body lists both
+  const both = buildCommitSuggestions({ files: [...icons, logo], numstat: {}, diffByFile: new Map(), recentSubjects: ['fix: update icons'] }, { language: 'en' });
+  assert.match(both.message.split('\n')[0], /^fix\(android\): update icon stat notifikasi \(5 sizes\)$/);
+  assert.match(both.message, /add icon notification logo/);
+});
+
+test('real repo: icon copies stay with the code that references them, in both the message and the agent context', async () => {
+  const { dir, g } = repo();
+  const png = (extra = 0) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]), Buffer.alloc(extra, 1)]);
+  mkdirSync(join(dir, 'lib'), { recursive: true });
+  for (const d of ['drawable-mdpi', 'drawable-xhdpi']) {
+    mkdirSync(join(dir, 'android/app/src/main/res', d), { recursive: true });
+    writeFileSync(join(dir, 'android/app/src/main/res', d, 'ic_stat_notifikasi.png'), png());
+  }
+  writeFileSync(join(dir, 'lib/notif_service.dart'), "class NotifService {\n  icon: '@mipmap/ic_launcher',\n}\n");
+  g('add', '.');
+  g('commit', '-qm', 'fix: perbaiki ikon notifikasi');
+  writeFileSync(join(dir, 'lib/notif_service.dart'), "class NotifService {\n  icon: 'ic_stat_notifikasi',\n}\n");
+  for (const d of ['drawable-mdpi', 'drawable-xhdpi']) writeFileSync(join(dir, 'android/app/src/main/res', d, 'ic_stat_notifikasi.png'), png(8));
+
+  const ctx = await buildAgentCommitContext(dir, {});
+  assert.match(ctx.text, /Assets \(binary[^)]*\): icon stat notifikasi \(2 sizes\) \[modified\] in "notif"/);
+  const msg = await generateCommitMessage(dir);
+  assert.match(msg.message.split('\n')[0], /ikon stat notifikasi \(2 ukuran\)/);
+  assert.doesNotMatch(msg.message, /ic_stat_notifikasi\.png/);
 });

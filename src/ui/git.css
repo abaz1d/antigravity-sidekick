@@ -427,3 +427,53 @@
 .sk-blame-card code {
   font-family: var(--sk-font-mono);
 }
+
+/* ---- Binary image diff: before / after panes -------------------------------- */
+.dv-imgdiff {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+}
+.dv-img-pane {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 12px;
+  gap: 6px;
+}
+.dv-img-pane + .dv-img-pane {
+  border-left: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+}
+.dv-img-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  background: repeating-conic-gradient(rgba(128, 128, 128, 0.18) 0% 25%, transparent 0% 50%) 50% / 16px 16px;
+  border-radius: 4px;
+}
+.dv-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  image-rendering: auto;
+}
+.dv-img-empty,
+.dv-img-meta {
+  font-size: 12px;
+  color: var(--sk-desc-fg, #8c8c8c);
+}
+.dv-img-empty {
+  padding: 24px;
+}
+.dv-img-meta {
+  text-align: center;
+}
+
+.dv-img-pane .dv-label {
+  flex: 0 0 auto;
+  padding-left: 0;
+}

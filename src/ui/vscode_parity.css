@@ -743,6 +743,60 @@ select {
   color: var(--sk-menu-sel-fg);
 }
 
+.sk-menu-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.sk-menu-row > .sk-menu-item {
+  padding-right: 54px;
+}
+
+.sk-menu-row:hover > .sk-menu-item:not(:disabled),
+.sk-menu-row:focus-within > .sk-menu-item:not(:disabled) {
+  background: var(--sk-menu-sel-bg);
+  color: var(--sk-menu-sel-fg);
+}
+
+.sk-menu-actions {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sk-menu-action-btn {
+  width: 20px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--sk-icon);
+  opacity: 0.65;
+}
+
+.sk-menu-row:hover .sk-menu-action-btn,
+.sk-menu-row:focus-within .sk-menu-action-btn {
+  color: var(--sk-menu-sel-fg);
+  opacity: 0.9;
+}
+
+.sk-menu-action-btn:hover {
+  opacity: 1 !important;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.sk-menu-action-btn.danger:hover {
+  background: rgba(244, 71, 71, 0.85);
+  color: #ffffff;
+}
+
 .sk-menu-sep {
   height: 1px;
   margin: 5px 10px;

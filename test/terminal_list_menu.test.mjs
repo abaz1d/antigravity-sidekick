@@ -172,6 +172,18 @@ test('the narrow-panel terminal dropdown lists every terminal with aligned names
     assert.ok(rows.every((r) => typeof r.hint === 'string' && r.hint.length > 0));
     assert.ok(rows.every((r) => !/[●┌├└]/.test(r.label)));
     assert.equal(menu.at(-1).label, 'New Terminal');
+
+    // Every terminal item in the dropdown exposes inline Split and Kill actions
+    assert.ok(rows.every((r) => r.actions?.length === 2));
+    rows[0].actions[0].onClick();
+    await new Promise((r) => setTimeout(r, 20));
+    rows = open();
+    assert.equal(rows.length, 4, 'split action from dropdown adds a split pane');
+
+    rows[3].actions[1].onClick();
+    await new Promise((r) => setTimeout(r, 20));
+    rows = open();
+    assert.equal(rows.length, 3, 'kill action from dropdown removes that terminal');
   } finally {
     env.restore();
   }
