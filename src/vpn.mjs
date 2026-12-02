@@ -24,6 +24,13 @@ import {
   setKeychainSecret,
   writeJsonAtomic,
 } from './shared.mjs';
+import {
+  findStaleVpnDns,
+  readDnsBackup,
+  readNetworkDns,
+  recordVpnActivation,
+  repairVpnDns,
+} from './network_dns.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(__dirname, '..');
@@ -40,6 +47,9 @@ let activeVpnDataDir = DEFAULT_DATA_DIR;
 
 const execFileAsync = promisify(execFile);
 const SCUTIL = '/usr/sbin/scutil';
+// A tunnel that was just toggled is still writing/restoring DNS: don't call that "stale" until it settles
+const STALE_DNS_SETTLE_MS = 20_000;
+const STALE_DNS_TTL_MS = 30_000;
 const KEYCHAIN_VPN_SERVICE = 'sidekick.wireguard.conf';
 const KEYCHAIN_VPN_AUTH_SERVICE = 'sidekick.vpn.auth';
 // RFC 8410 PKCS#8 DER prefix for a raw 32-byte X25519 private key
@@ -1088,12 +1098,95 @@ export function getVpnToggleError(tunnelId, now = Date.now()) {
 }
 
 export class TunnelStore {
-  constructor(dataDir, { wgRunDir = '/var/run/wireguard' } = {}) {
+  constructor(
+    dataDir,
+    {
+      wgRunDir = '/var/run/wireguard',
+      listSystemServices = listSystemScutilServices,
+      wgAppInstalled = isWireGuardAppInstalled,
+    } = {},
+  ) {
     this.dataDir = dataDir;
     this.dir = join(dataDir, 'wireguard');
     this.filePath = join(this.dir, 'tunnels.json');
     this.wgRunDir = wgRunDir;
+    this._listSystemServices = listSystemServices;
+    this._wgAppInstalled = wgAppInstalled;
+    this._lastToggleAt = 0;
+    this._staleDnsCache = null;
     activeVpnDataDir = dataDir;
+  }
+
+  /** DNS servers Sidekick-managed WireGuard profiles write via wg-quick, including since-deleted profiles. */
+  collectVpnDns(saved = this.loadSaved()) {
+    const fromProfiles = saved.flatMap((t) => (Array.isArray(t.interface?.dns) ? t.interface.dns : []));
+    return [...fromProfiles, ...readDnsBackup(this.dataDir).vpnDns];
+  }
+
+  /** True while any wireguard-go is running, including tunnels Sidekick did not start. */
+  hasRunningWgQuickTunnel() {
+    try {
+      return readdirSync(this.wgRunDir).some((f) => f.endsWith('.sock'));
+    } catch {
+      return false;
+    }
+  }
+
+  /** VPN DNS left on network services while no tunnel is up (see network_dns.mjs). Cached, macOS only. */
+  async detectStaleDns(tunnels) {
+    if (process.platform !== 'darwin') return [];
+    if (Date.now() - this._lastToggleAt < STALE_DNS_SETTLE_MS) return [];
+    if (tunnels.some((t) => t.state === 'connected' || t.state === 'connecting')) return [];
+    if (this.hasRunningWgQuickTunnel()) return [];
+    const vpnDns = this.collectVpnDns();
+    if (vpnDns.length === 0) return [];
+    const now = Date.now();
+    if (this._staleDnsCache && now - this._staleDnsCache.at < STALE_DNS_TTL_MS) {
+      return this._staleDnsCache.value;
+    }
+    const value = findStaleVpnDns(await readNetworkDns(), vpnDns);
+    this._staleDnsCache = { at: now, value };
+    return value;
+  }
+
+  /**
+   * wg-quick records whatever DNS is set at `up` as the "original" and restores it on `down`, so DNS
+   * left behind by an earlier unclean exit would be restored forever. Clean it first. Callers must not
+   * let a failure or a cancelled password prompt block connecting.
+   */
+  async healStaleDnsBeforeUp({ execFn, runPrivileged, interfaces } = {}) {
+    if (this.hasRunningWgQuickTunnel()) return null;
+    const vpnDns = this.collectVpnDns();
+    if (vpnDns.length === 0) return null;
+    return repairVpnDns({ vpnDns, dataDir: this.dataDir, execFn, runPrivileged, interfaces });
+  }
+
+  /** Remember the pre-VPN DNS right before wg-quick up, so a failed `down` can be undone later. */
+  async rememberDnsBeforeUp(target) {
+    if (process.platform !== 'darwin') return;
+    const dns = Array.isArray(target.interface?.dns) ? target.interface.dns : [];
+    if (dns.length === 0) return; // no DNS line: wg-quick leaves system DNS alone
+    recordVpnActivation(this.dataDir, await readNetworkDns(), dns);
+  }
+
+  /** Resets DNS left behind by a VPN (asks for the admin password). Refuses while any tunnel is up. */
+  async repairNetwork({ execFn, runPrivileged } = {}) {
+    if (process.platform !== 'darwin') {
+      throw new Error('Network repair is only supported on macOS.');
+    }
+    const snap = await this.getSnapshot();
+    const busy = snap.tunnels.some((t) => t.state === 'connected' || t.state === 'connecting');
+    if (busy || this.hasRunningWgQuickTunnel()) {
+      throw new Error('Disconnect the VPN first, then repair the network.');
+    }
+    const res = await repairVpnDns({
+      vpnDns: this.collectVpnDns(),
+      dataDir: this.dataDir,
+      execFn,
+      runPrivileged,
+    });
+    this._staleDnsCache = null;
+    return res;
   }
 
   loadSaved() {
@@ -1112,11 +1205,11 @@ export class TunnelStore {
 
   async getSnapshot({ ensureMenuBar = false } = {}) {
     const saved = this.loadSaved();
-    const systemServices = saved.length > 0 ? await listSystemScutilServices() : [];
+    const systemServices = saved.length > 0 ? await this._listSystemServices() : [];
     const wgQuickBin = findWgQuickBin();
     const openVpnBin = findOpenVpnBin();
     const brewBin = findBrewBin();
-    const wgAppInstalled = isWireGuardAppInstalled();
+    const wgAppInstalled = this._wgAppInstalled();
     const sysByName = new Map(systemServices.map((s) => [s.name, s]));
 
     const tunnels = [];
@@ -1209,6 +1302,7 @@ export class TunnelStore {
       tunnels[0] ||
       null;
     const anyActive = tunnels.some((t) => t.state === 'connected' || t.state === 'connecting');
+    const staleDns = await this.detectStaleDns(tunnels).catch(() => []);
     const menuBar = await getMenuBarVpnStatus(this.dataDir, {
       autoStart: Boolean(ensureMenuBar || anyActive),
     });
@@ -1223,6 +1317,7 @@ export class TunnelStore {
       // Installed on first WireGuard activation: lets admin users run wg-quick via sudo without a password
       rootHelperInstalled: process.platform === 'darwin' && hasPasswordlessWgRoot(),
       rootHelperPaths: { helper: WG_ROOT_HELPER, sudoers: WG_SUDOERS_FILE },
+      staleDns,
     };
   }
 
@@ -1537,6 +1632,8 @@ export class TunnelStore {
             : 'stop';
 
     recordVpnToggleError(target.id, null);
+    this._lastToggleAt = Date.now();
+    this._staleDnsCache = null;
 
     // wg-quick "up" succeeds without a peer or address, which would show a bogus "connected" timer
     if (
@@ -1746,6 +1843,10 @@ export class TunnelStore {
     writeFileSync(confPath, confText, { mode: 0o600 });
     const wgVerb = verb === 'start' ? 'up' : 'down';
     recordVpnToggleError(target.id, null);
+    if (wgVerb === 'up') {
+      await this.healStaleDnsBeforeUp().catch(() => {});
+      await this.rememberDnsBeforeUp(target).catch(() => {});
+    }
 
     if (hasPasswordlessWgRoot()) {
       if (synchronous) {

@@ -49,6 +49,10 @@ export function createVpnController({
     editorError: null,
     editorBusy: false,
     confirmDeleteId: null,
+
+    // VPN DNS left on network services while no tunnel is active (see network_dns.mjs)
+    staleDns: [],
+    repairBusy: false,
   };
 
   function protocolShortTag(t) {
@@ -74,6 +78,7 @@ export function createVpnController({
     vpnState.wgQuickAvailable = Boolean(snap.wgQuickAvailable);
     vpnState.rootHelperInstalled = Boolean(snap.rootHelperInstalled);
     vpnState.rootHelperPaths = snap.rootHelperPaths || null;
+    vpnState.staleDns = Array.isArray(snap.staleDns) ? snap.staleDns : [];
     vpnState.error = null;
     vpnState.loaded = true;
     if (
@@ -132,6 +137,26 @@ export function createVpnController({
     } finally {
       vpnState.menuBarBusy = false;
       rerenderChrome();
+      rerenderSidebar();
+    }
+  }
+
+  async function repairNetwork() {
+    if (vpnState.repairBusy) return;
+    vpnState.repairBusy = true;
+    rerenderSidebar();
+    try {
+      const res = await callTool('sidekick_vpn', { action: 'repair_network' });
+      applySnapshot(res);
+      const n = res.repairedNetwork?.repaired?.length || 0;
+      showToast(
+        n ? `Reset DNS on ${n} network service${n === 1 ? '' : 's'}` : 'No leftover VPN DNS found',
+        n ? 'success' : 'info',
+      );
+    } catch (err) {
+      showToast(`Could not repair network: ${err.message}`, 'error');
+    } finally {
+      vpnState.repairBusy = false;
       rerenderSidebar();
     }
   }
@@ -583,8 +608,18 @@ export function createVpnController({
         ? '<div class="wg-card-note wg-warn-box">VPN tunnel activation and Menu Bar integration are only supported on macOS.</div>'
         : '';
 
+    const staleDnsHtml = vpnState.staleDns?.length
+      ? `<div class="wg-card-note wg-warn-box" role="alert">
+          DNS on ${esc(vpnState.staleDns.map((s) => s.service).join(', '))} is still set to your VPN's DNS
+          (<code>${esc([...new Set(vpnState.staleDns.flatMap((s) => s.servers))].join(', '))}</code>)
+          but no tunnel is active, so websites may not load without the VPN.
+          <button type="button" class="btn-sm primary" id="btnVpnRepairDns" ${vpnState.repairBusy ? 'disabled' : ''}>${vpnState.repairBusy ? 'Repairing…' : 'Repair network'}</button>
+        </div>`
+      : '';
+
     container.innerHTML = `
       ${unsupportedHtml}
+      ${staleDnsHtml}
       ${menuBarHtml}
       ${inlinePanelHtml}
       <div id="vpnTunnelList" class="tree-list scroller">${listHtml}</div>
@@ -594,6 +629,8 @@ export function createVpnController({
     if (mbBtn) mbBtn.onclick = () => toggleMenuBarIcon();
     const macSetBtn = document.getElementById('btnVpnMacSettings');
     if (macSetBtn) macSetBtn.onclick = () => openMacOsSettings();
+    const repairDnsBtn = document.getElementById('btnVpnRepairDns');
+    if (repairDnsBtn) repairDnsBtn.onclick = () => repairNetwork();
 
     const retryBtn = document.getElementById('btnVpnRetry');
     if (retryBtn) retryBtn.onclick = () => refresh({ silent: false });
