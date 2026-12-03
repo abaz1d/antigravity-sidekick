@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -101,10 +101,20 @@ function listFor(kind, tm) {
 }
 
 // Needs the current server: only it records sessions that were closed on purpose (the UI warns when it is older)
-for (const serverKind of ['current']) test(`random user actions in this view and another view never make the real server add, flatten or merge terminals on their own [${serverKind} server]`, { skip: skipDom }, async () => {
+for (const rootsKind of ['single', 'multi']) for (const serverKind of ['current']) test(`[${rootsKind}-root] random user actions in this view and another view never make the real server add, flatten or merge terminals on their own [${serverKind} server]`, { skip: skipDom }, async () => {
   const env = setupDom();
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sk-invariants-')));
-  const roots = [dir];
+  // "multi": a multi-root workspace, three sibling repos under one folder (like komcad-2026/*)
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'sk-invariants-')));
+  const dirs =
+    rootsKind === 'multi'
+      ? ['web', 'pim', 'pub'].map((n) => {
+          const d = join(base, 'ws', n);
+          mkdirSync(d, { recursive: true });
+          return d;
+        })
+      : [base];
+  const dir = dirs[0];
+  const roots = dirs;
   let tm = new TerminalManager();
   try {
     const esbuild = (await import('esbuild')).default;
@@ -220,6 +230,8 @@ for (const serverKind of ['current']) test(`random user actions in this view and
       // automatic syncs may attach the other view's sessions, never create PTYs of their own
       const cap = op === 'restart' ? mid.panes : mid.server;
       if (after.server > cap) violations.push(`#${i} ${op}: server ${mid.server}->${after.server}`);
+      // a wake sync must not bring back sessions that are alive on the server but not part of this view
+      if ((op === 'wake' || op === 'pullMine') && after.panes > mid.panes) violations.push(`#${i} ${op}: panes ${mid.panes}->${after.panes} (sessions not in this view were attached)`);
       if (op === 'restart' && after.panes !== mid.panes) violations.push(`#${i} restart: panes ${mid.panes}->${after.panes}`);
       if (after.panes > after.server) violations.push(`#${i} ${op}: ${after.panes} panes for ${after.server} sessions`);
       if (op === 'pullOther' && published) { for (const g of published.groups) { const where = new Set(g.panes.map((p) => ctrl.getLayout().groups.findIndex((x) => x.panes.some((q) => q.sessionId === p.sessionId))).filter((x) => x >= 0)); if (where.size > 1) violations.push(`#${i} pullOther: a split group was torn apart`); } }

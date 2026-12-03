@@ -250,11 +250,15 @@ test('terminal drawer does not restore all old panes when closed, ignores double
     assert.equal(ctrl.isOpen(), false);
     assert.equal(ctrl.getCounts().total, 0);
 
-    // Toggling drawer opens exactly 1 terminal, NOT the stale closed multi-pane layout
+    // The closed drawer keeps its saved split, so the next save does not wipe it; panes of other projects stay out.
+    assert.equal(ctrl.getLayout().groups.length, 2);
+    // Toggling the drawer brings back that project's split, nothing was spawned before it was opened
+    assert.equal(openCalls, 0);
     await ctrl.toggleDrawer();
     assert.equal(ctrl.isOpen(), true);
-    assert.equal(ctrl.getCounts().total, 1);
-    assert.equal(openCalls, 1);
+    assert.equal(ctrl.getCounts().total, 2);
+    assert.equal(ctrl.getCounts().groups, 1);
+    assert.equal(openCalls, 2);
 
     // Double-clicking Split while first split is in flight spawns only 1 new pane
     blockNextOpen = true;
@@ -268,8 +272,8 @@ test('terminal drawer does not restore all old panes when closed, ignores double
     blockNextOpen = false;
     releaseOpen?.();
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(openCalls, 2);
-    assert.equal(ctrl.getCounts().total, 2);
+    assert.equal(openCalls, 3);
+    assert.equal(ctrl.getCounts().total, 3);
     assert.equal(ctrl.getCounts().groups, 1);
 
     // Compact terminal dropdown keeps hints short (folder name) with full cwd in title tooltip
@@ -282,10 +286,10 @@ test('terminal drawer does not restore all old panes when closed, ignores double
     assert.equal(menuItems[0].label, 'zsh');
     assert.equal(menuItems[0].prefix, '┌');
     assert.equal(menuItems[0].checked, false);
-    assert.equal(menuItems[1].label, 'zsh');
-    assert.equal(menuItems[1].prefix, '└');
-    assert.equal(menuItems[1].checked, true);
-    assert.equal(menuItems[1].hint, 'app-a');
+    assert.equal(menuItems[2].label, 'zsh');
+    assert.equal(menuItems[2].prefix, '└');
+    assert.equal(menuItems[2].checked, true);
+    assert.equal(menuItems[2].hint, 'app-a');
 
     // Remote sync with empty groups (from another panel closing tabs) detaches local panes
     // and never spawns duplicate sessions from fromRemote
@@ -297,7 +301,7 @@ test('terminal drawer does not restore all old panes when closed, ignores double
     });
     assert.equal(ctrl.isOpen(), false);
     assert.equal(ctrl.getCounts().total, 0);
-    assert.equal(openCalls, 2);
+    assert.equal(openCalls, 3);
 
     // Sash resize falls back to parent container height when #editorPane uses display: contents (0 rect)
     await ctrl.toggleDrawer();

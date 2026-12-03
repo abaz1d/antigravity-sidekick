@@ -12,6 +12,7 @@ import {
 import { ci } from './codicons.mjs';
 import { VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import { attachShellIntegration } from './terminal_shell_integration.mjs';
+import { wireSashDrag } from './sash_drag.mjs';
 
 const TERM_ICONS = {
   prompt: ci('terminal'),
@@ -699,6 +700,7 @@ export function createTerminalController({
     targetGroupId = null,
     shell,
     slotKey = '',
+    autoDefault = false,
   } = {}) {
     if (open) termState.open = true;
     termState.opening = true;
@@ -840,6 +842,8 @@ export function createTerminalController({
         flushTimer: null,
         recovering: false,
         disposed: false,
+        // a stand-in terminal opened only because no saved layout was known yet; the user has not used it
+        autoDefault: Boolean(autoDefault),
       };
 
       paneEl.addEventListener('mousedown', () => {
@@ -928,6 +932,7 @@ export function createTerminalController({
       });
 
       xterm.onData((data) => {
+        session.autoDefault = false;
         writeToSession(session, data);
       });
 
@@ -1209,10 +1214,10 @@ export function createTerminalController({
     if (typeof restoreMaximized === 'boolean') {
       termState.maximized = restoreMaximized;
     }
-    if (restoreOpen === false) {
-      pendingRestoreLayout = null;
-    } else if (restoreLayout !== undefined) {
-      pendingRestoreLayout = restoreOpen === true && restoreLayout?.groups?.length ? restoreLayout : null;
+    // The saved layout stays known while the drawer is closed: reopening it (or saving the session meanwhile)
+    // must give back the split, not an empty drawer that then overwrites the layout.
+    if (restoreLayout !== undefined) {
+      pendingRestoreLayout = restoreLayout?.groups?.length ? restoreLayout : null;
     }
     if (syncingServer || termState.opening) {
       if (fromRemote) {
@@ -1242,15 +1247,19 @@ export function createTerminalController({
     syncingServer = true;
     const prevRestoring = restoringLayout;
     restoringLayout = true;
+    // Only an empty drawer (first open of this view) may pick up sessions it knows nothing about. Once it shows
+    // terminals, new ones arrive through the shared layout; attaching every live session on each wake brought
+    // back leftover sessions and other conversations' terminals as if they had been created on their own.
+    const drawerWasEmpty = termState.groups.length === 0;
     try {
       const res = await callTool('sidekick_term_io', { action: 'list' });
-      const serverList = Array.isArray(res?.sessions) ? res.sessions : [];
+      let serverList = Array.isArray(res?.sessions) ? res.sessions : [];
       const closedIds = new Set(Array.isArray(res?.closedSessionIds) ? res.closedSessionIds : []);
       if (res && !Array.isArray(res.closedSessionIds) && !warnedOldServer) {
         warnedOldServer = true;
         showToast('Sidekick server is older than this UI. Restart the "sidekick_sidekick" MCP server so terminals stop duplicating.', 'error');
       }
-      const serverById = new Map(serverList.map((s) => [s.sessionId, s]));
+      let serverById = new Map(serverList.map((s) => [s.sessionId, s]));
       const targetRoots = (Array.isArray(workspaces) && workspaces.length ? workspaces : activeWsList())
         .map(normPath)
         .filter(Boolean);
@@ -1259,6 +1268,24 @@ export function createTerminalController({
       for (const grp of restoreLayout?.groups || []) {
         for (const p of grp?.panes || []) {
           if (p?.sessionId) wantedIds.add(p.sessionId);
+        }
+      }
+
+      // The saved layout can arrive after the first sync already opened a stand-in terminal. If nothing of the
+      // layout is running and the stand-in was never used, swap it for the saved panes (split included).
+      let replacedStandIn = false;
+      if (restoreOpen === true && restoreLayout?.groups?.length) {
+        const mounted = allSessions().filter((x) => x.kind === 'local' && !x.disposed);
+        const layoutRunning =
+          [...wantedIds].some((id) => findSessionAndGroup(id) || serverById.get(id)?.alive) ||
+          mounted.some((x) => !x.autoDefault);
+        if (mounted.length > 0 && !layoutRunning) {
+          for (const x of mounted) {
+            closeSession(x.id);
+            serverList = serverList.filter((sv) => sv.sessionId !== x.id);
+          }
+          serverById = new Map(serverList.map((sv) => [sv.sessionId, sv]));
+          replacedStandIn = true;
         }
       }
 
@@ -1360,6 +1387,7 @@ export function createTerminalController({
 
       const attachUnlistedLive =
         !fromRemote &&
+        drawerWasEmpty &&
         restoreOpen !== false &&
         (termState.open || restoreOpen === true) &&
         (!restoreLayout?.groups?.length || !hasWantedLiveMatch);
@@ -1379,7 +1407,7 @@ export function createTerminalController({
 
       if (liveMatches.length > 0) {
         pendingRestoreLayout = null;
-      } else if (!fromRemote && restoreOpen === true && termState.groups.length === 0 && primaryWorkspace) {
+      } else if ((!fromRemote || replacedStandIn) && restoreOpen === true && termState.groups.length === 0 && primaryWorkspace) {
         const restored = await restorePendingTerminalLayout();
         if (!restored) {
           await openTerminal({
@@ -1387,6 +1415,7 @@ export function createTerminalController({
             cwd: primaryWorkspace,
             projectRoot: primaryWorkspace,
             open: true,
+            autoDefault: true,
           });
         }
       }
@@ -1505,7 +1534,7 @@ export function createTerminalController({
     if (termState.groups.length === 0) {
       const restored = await restorePendingTerminalLayout();
       if (!restored) {
-        await openTerminal({ kind: 'local' });
+        await openTerminal({ kind: 'local', autoDefault: true });
       }
     } else {
       scheduleFitActive({ focus: true });
@@ -1747,36 +1776,26 @@ export function createTerminalController({
     // Horizontal resize sash for terminal drawer
     const sash = $('termSash');
     if (sash) {
-      let dragging = false;
-      sash.onpointerdown = (e) => {
-        dragging = true;
-        sash.classList.add('dragging');
-        sash.setPointerCapture(e.pointerId);
-      };
-      sash.onpointermove = (e) => {
-        if (!dragging) return;
-        const pane = $('editorPane');
-        if (!pane) return;
-        let rect = pane.getBoundingClientRect();
-        // When narrow-sidebar uses display: contents on #editorPane, measure #workbenchContent instead
-        if (rect.height === 0 && pane.parentElement) {
-          rect = pane.parentElement.getBoundingClientRect();
-        }
-        const maxH = Math.max(160, Math.floor(rect.height * 0.8));
-        const nextH = Math.max(120, Math.min(maxH, Math.floor(rect.bottom - e.clientY)));
-        termState.height = nextH;
-        $('terminalDrawer').style.height = `${nextH}px`;
-        scheduleFitActive();
-      };
-      sash.onpointerup = (e) => {
-        dragging = false;
-        sash.classList.remove('dragging');
-        try {
-          sash.releasePointerCapture(e.pointerId);
-        } catch {}
-        scheduleFitActive({ focus: true });
-        notifyChange();
-      };
+      wireSashDrag(sash, {
+        move: (e) => {
+          const pane = $('editorPane');
+          if (!pane) return;
+          let rect = pane.getBoundingClientRect();
+          // When narrow-sidebar uses display: contents on #editorPane, measure #workbenchContent instead
+          if (rect.height === 0 && pane.parentElement) {
+            rect = pane.parentElement.getBoundingClientRect();
+          }
+          const maxH = Math.max(160, Math.floor(rect.height * 0.8));
+          const nextH = Math.max(120, Math.min(maxH, Math.floor(rect.bottom - e.clientY)));
+          termState.height = nextH;
+          $('terminalDrawer').style.height = `${nextH}px`;
+          scheduleFitActive();
+        },
+        end: () => {
+          scheduleFitActive({ focus: true });
+          notifyChange();
+        },
+      });
     }
 
     const viewport = $('termViewport');

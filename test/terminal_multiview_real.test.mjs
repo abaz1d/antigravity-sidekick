@@ -353,3 +353,169 @@ for (const serverKind of KINDS) test(`switching to a conversation whose saved la
     env.restore();
   }
 });
+
+for (const serverKind of KINDS) test(`a split pair does not grow when leftover sessions of the project are alive and the window wakes up [${serverKind} server]`, { skip: skipDom }, async () => {
+  const env = setupDom();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sk-second-view-')));
+  const tm = new TerminalManager();
+  try {
+    const esbuild = (await import('esbuild')).default;
+    const bundled = await esbuild.build({
+      entryPoints: [join(process.cwd(), 'src/ui/terminal_drawer.mjs')],
+      bundle: true,
+      format: 'esm',
+      write: false,
+      plugins: [
+        {
+          name: 'stub-xterm',
+          setup(build) {
+            build.onResolve({ filter: /^@xterm\/(xterm|addon-fit)$/ }, (args) => ({
+              path: args.path,
+              namespace: 'stub-xterm',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'stub-xterm' }, (args) => ({
+              contents:
+                args.path === '@xterm/xterm'
+                  ? `export class Terminal {
+                      constructor() { this.cols = 80; this.rows = 24; this.options = {}; }
+                      loadAddon() {}
+                      open(el) { el.innerHTML = '<div class="xterm"></div>'; }
+                      write() {}
+                      focus() {}
+                      reset() {}
+                      dispose() {}
+                      hasSelection() { return false; }
+                      attachCustomKeyEventHandler(fn) { (globalThis.__skKeyHandlers ||= []).push(fn); }
+                      onData() {}
+                    }`
+                  : `export class FitAddon { fit() {} }`,
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const modUrl = `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text, 'utf8').toString('base64')}`;
+    const { createTerminalController } = await import(modUrl);
+    const roots = [dir];
+    // conversation A already runs a split (2 panes) and a second tab
+    const a1 = await tm.openSession({ kind: 'local', cwd: dir, projectRoot: dir, projectRoots: roots, forceNew: true });
+    const a2 = await tm.openSession({ kind: 'local', cwd: dir, projectRoot: dir, projectRoots: roots, forceNew: true });
+    const a3 = await tm.openSession({ kind: 'local', cwd: dir, projectRoot: dir, projectRoots: roots, forceNew: true });
+    const saved = {
+      groups: [
+        { panes: [{ kind: 'local', cwd: dir, projectRoot: dir, sessionId: a1.sessionId }, { kind: 'local', cwd: dir, projectRoot: dir, sessionId: a2.sessionId }] },
+        { panes: [{ kind: 'local', cwd: dir, projectRoot: dir, sessionId: a3.sessionId }] },
+      ],
+      activeGroupIdx: 0,
+    };
+    // this view shows only the split pair (a1, a2); a3 and a4 are leftovers nobody has in a layout
+    const a4 = await tm.openSession({ kind: 'local', cwd: dir, projectRoot: dir, projectRoots: roots, forceNew: true });
+    const ctrl = createTerminalController({
+      callTool: async (name, a) => {
+        if (name === 'sidekick_term_io') return a.action === 'list' ? listFor(serverKind, tm) : {};
+        if (name === 'sidekick_term_open') {
+          const { wsUrl, ...rest } = await tm.openSession(openArgsFor(serverKind, a));
+          return { ...rest, wsUrl: 'ws://x' };
+        }
+        return {};
+      },
+      getWorkspace: () => dir, getWorkspaces: () => roots, getDefaultTerminalCwd: () => dir,
+      getSettings: () => ({}), showToast: () => {}, onStateChange: () => {},
+    });
+    ctrl.mount();
+    const pair = { groups: [{ panes: [{ kind: 'local', cwd: dir, projectRoot: dir, sessionId: a1.sessionId }, { kind: 'local', cwd: dir, projectRoot: dir, sessionId: a2.sessionId }] }], activeGroupIdx: 0 };
+    await ctrl.syncWithServer({ workspaces: roots, restoreOpen: true, restoreLayout: pair });
+    assert.equal(ctrl.getCounts().total, 2);
+    for (let i = 0; i < 3; i++) {
+      await ctrl.syncWithServer({ workspaces: roots });
+      await ctrl.syncWithServer({ workspaces: roots, restoreOpen: true });
+    }
+    assert.equal(ctrl.getCounts().total, 2, 'waking up does not add the leftover sessions to the drawer');
+    assert.equal(ctrl.getCounts().groups, 1);
+    assert.equal(tm.sessions.size, 4, 'nothing was spawned or killed on the server');
+    assert.ok(tm.sessions.has(a3.sessionId) && tm.sessions.has(a4.sessionId));
+  } finally {
+    await tm.disposeAll();
+    env.restore();
+  }
+});
+
+for (const serverKind of KINDS) test(`a view whose drawer is still empty picks up the terminals the project already runs [${serverKind} server]`, { skip: skipDom }, async () => {
+  const env = setupDom();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sk-second-view-')));
+  const tm = new TerminalManager();
+  try {
+    const esbuild = (await import('esbuild')).default;
+    const bundled = await esbuild.build({
+      entryPoints: [join(process.cwd(), 'src/ui/terminal_drawer.mjs')],
+      bundle: true,
+      format: 'esm',
+      write: false,
+      plugins: [
+        {
+          name: 'stub-xterm',
+          setup(build) {
+            build.onResolve({ filter: /^@xterm\/(xterm|addon-fit)$/ }, (args) => ({
+              path: args.path,
+              namespace: 'stub-xterm',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'stub-xterm' }, (args) => ({
+              contents:
+                args.path === '@xterm/xterm'
+                  ? `export class Terminal {
+                      constructor() { this.cols = 80; this.rows = 24; this.options = {}; }
+                      loadAddon() {}
+                      open(el) { el.innerHTML = '<div class="xterm"></div>'; }
+                      write() {}
+                      focus() {}
+                      reset() {}
+                      dispose() {}
+                      hasSelection() { return false; }
+                      attachCustomKeyEventHandler(fn) { (globalThis.__skKeyHandlers ||= []).push(fn); }
+                      onData() {}
+                    }`
+                  : `export class FitAddon { fit() {} }`,
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const modUrl = `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text, 'utf8').toString('base64')}`;
+    const { createTerminalController } = await import(modUrl);
+    const roots = [dir];
+    // conversation A already runs a split (2 panes) and a second tab
+    const a1 = await tm.openSession({ kind: 'local', cwd: dir, projectRoot: dir, projectRoots: roots, forceNew: true });
+    const a2 = await tm.openSession({ kind: 'local', cwd: dir, projectRoot: dir, projectRoots: roots, forceNew: true });
+    const a3 = await tm.openSession({ kind: 'local', cwd: dir, projectRoot: dir, projectRoots: roots, forceNew: true });
+    const saved = {
+      groups: [
+        { panes: [{ kind: 'local', cwd: dir, projectRoot: dir, sessionId: a1.sessionId }, { kind: 'local', cwd: dir, projectRoot: dir, sessionId: a2.sessionId }] },
+        { panes: [{ kind: 'local', cwd: dir, projectRoot: dir, sessionId: a3.sessionId }] },
+      ],
+      activeGroupIdx: 0,
+    };
+    // this view shows only the split pair (a1, a2); a3 and a4 are leftovers nobody has in a layout
+    const a4 = await tm.openSession({ kind: 'local', cwd: dir, projectRoot: dir, projectRoots: roots, forceNew: true });
+    const ctrl = createTerminalController({
+      callTool: async (name, a) => {
+        if (name === 'sidekick_term_io') return a.action === 'list' ? listFor(serverKind, tm) : {};
+        if (name === 'sidekick_term_open') {
+          const { wsUrl, ...rest } = await tm.openSession(openArgsFor(serverKind, a));
+          return { ...rest, wsUrl: 'ws://x' };
+        }
+        return {};
+      },
+      getWorkspace: () => dir, getWorkspaces: () => roots, getDefaultTerminalCwd: () => dir,
+      getSettings: () => ({}), showToast: () => {}, onStateChange: () => {},
+    });
+    ctrl.mount();
+    await ctrl.syncWithServer({ workspaces: roots, restoreOpen: true });
+    assert.equal(ctrl.getCounts().total, 4, 'first open shows every live terminal of the project');
+    assert.equal(tm.sessions.size, 4);
+  } finally {
+    await tm.disposeAll();
+    env.restore();
+  }
+});

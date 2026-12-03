@@ -68,6 +68,9 @@ export function createVpnController({
   }
 
   let followupTimers = [];
+  let pendingSelectTimer = null;
+  let lastRowClick = null;
+  let lastDblToggle = null;
 
   function applySnapshot(snap) {
     if (!snap) return;
@@ -592,8 +595,11 @@ export function createVpnController({
           const failed = vpnState.busyId !== t.id && t.state === 'disconnected' && Boolean(t.lastError);
           const st = vpnState.busyId === t.id ? 'connecting' : failed ? 'failed' : t.state;
           const tag = protocolShortTag(t);
+          const toggleHint = vpnState.supported
+            ? ` · Double-click to ${t.state === 'connected' ? 'disconnect' : 'connect'}`
+            : '';
           return `
-            <button type="button" class="vpn-tunnel-row ${isSelected ? 'selected' : ''}" data-vpn-select="${esc(t.id)}" title="${esc(t.name)} · ${esc(t.protocolLabel || tag)} (${esc(t.status)})">
+            <button type="button" class="vpn-tunnel-row ${isSelected ? 'selected' : ''}" data-vpn-select="${esc(t.id)}" title="${esc(t.name)} · ${esc(t.protocolLabel || tag)} (${esc(t.status)})${esc(toggleHint)}">
               <span class="vpn-dot ${esc(st)}" aria-hidden="true"></span>
               <span class="tree-name">${esc(t.name)}</span>
               <span class="host-meta-tag">${esc(tag)}</span>
@@ -730,14 +736,53 @@ export function createVpnController({
       btn.onclick = () => importFromSystem(btn.dataset.vpnImpSys);
     });
 
-    // Wire tunnel list selection
+    // Wire tunnel list selection (single click) and direct toggle (double click)
     const listEl = document.getElementById('vpnTunnelList');
     if (listEl) {
+      const clearPendingSelect = () => {
+        if (pendingSelectTimer) {
+          clearTimeout(pendingSelectTimer);
+          pendingSelectTimer = null;
+        }
+      };
+      const triggerDoubleToggle = (id) => {
+        clearPendingSelect();
+        lastRowClick = null;
+        lastDblToggle = { id, t: Date.now() };
+        if (vpnState.supported) toggleTunnel(id, 'toggle');
+      };
       listEl.onclick = (e) => {
         const row = e.target.closest('[data-vpn-select]');
         if (!row) return;
-        const t = vpnState.tunnels.find((x) => x.id === row.dataset.vpnSelect);
-        if (t) selectTunnel(t);
+        const id = row.dataset.vpnSelect;
+        const t = vpnState.tunnels.find((x) => x.id === id);
+        if (!t) return;
+        if (e.detail === 0) {
+          clearPendingSelect();
+          lastRowClick = null;
+          selectTunnel(t);
+          return;
+        }
+        const now = Date.now();
+        if (lastRowClick && lastRowClick.id === id && now - lastRowClick.t < 400) {
+          triggerDoubleToggle(id);
+          return;
+        }
+        clearPendingSelect();
+        lastRowClick = { id, t: now };
+        pendingSelectTimer = setTimeout(() => {
+          pendingSelectTimer = null;
+          lastRowClick = null;
+          const cur = vpnState.tunnels.find((x) => x.id === id);
+          if (cur) selectTunnel(cur);
+        }, 240);
+      };
+      listEl.ondblclick = (e) => {
+        const row = e.target.closest('[data-vpn-select]');
+        if (!row) return;
+        const id = row.dataset.vpnSelect;
+        if (lastDblToggle && lastDblToggle.id === id && Date.now() - lastDblToggle.t < 250) return;
+        triggerDoubleToggle(id);
       };
     }
   }

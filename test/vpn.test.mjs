@@ -707,3 +707,89 @@ test('controlTunnel refuses to start a WireGuard profile that has no Peer/Addres
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('VPN sidebar list toggles tunnel on double-click without opening detail tab, while single-click selects it', async () => {
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM(
+    '<!doctype html><html><body><div id="sidebar"></div></body></html>',
+    { pretendToBeVisual: true, url: 'http://localhost/' },
+  );
+  const g = globalThis;
+  const prevWin = Object.getOwnPropertyDescriptor(g, 'window');
+  const prevDoc = Object.getOwnPropertyDescriptor(g, 'document');
+  Object.defineProperty(g, 'window', { value: dom.window, configurable: true, writable: true });
+  Object.defineProperty(g, 'document', { value: dom.window.document, configurable: true, writable: true });
+  try {
+    const sidebarEl = dom.window.document.getElementById('sidebar');
+    const openedTabs = [];
+    const calls = [];
+    let tunnels = [
+      { id: 'wg_1', name: 'alpha', protocol: 'wireguard', hasConf: true, state: 'disconnected', status: 'Inactive' },
+      { id: 'wg_2', name: 'beta', protocol: 'wireguard', hasConf: true, state: 'connected', status: 'Active' },
+    ];
+
+    const ctrl = createVpnController({
+      callTool: async (_name, args) => {
+        calls.push(args);
+        if (args.action === 'toggle') {
+          tunnels = tunnels.map((t) =>
+            t.id === args.id
+              ? { ...t, state: t.state === 'connected' ? 'disconnected' : 'connected', status: t.state === 'connected' ? 'Inactive' : 'Active' }
+              : t,
+          );
+          const hit = tunnels.find((t) => t.id === args.id);
+          return {
+            supported: true,
+            action: hit.state === 'connected' ? 'start' : 'stop',
+            targetName: hit.name,
+            tunnels,
+            primary: tunnels[0],
+            menuBar: { supported: true, visible: false },
+          };
+        }
+        return { supported: true, tunnels, primary: tunnels[0], menuBar: { supported: true, visible: false } };
+      },
+      ICONS: { plus: '+', refresh: 'r', clear: 'x' },
+      showToast: () => {},
+      openVpnTabInWorkbench: (t) => openedTabs.push(t.id),
+      closeVpnTabById: () => {},
+      rerenderSidebar: () => ctrl.renderVpnSidebarBody(sidebarEl),
+      rerenderViewer: () => {},
+      rerenderChrome: () => {},
+    });
+
+    await ctrl.refresh({ silent: false });
+    ctrl.renderVpnSidebarBody(sidebarEl);
+
+    const row1 = sidebarEl.querySelector('[data-vpn-select="wg_1"]');
+    assert.ok(row1.getAttribute('title').includes('Double-click to connect'));
+    // Two rapid clicks trigger direct toggle without opening the detail tab
+    row1.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, detail: 1 }));
+    row1.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, detail: 1 }));
+    await new Promise((r) => setTimeout(r, 280));
+    assert.deepEqual(openedTabs, []);
+    assert.deepEqual(
+      calls.filter((c) => c.action === 'toggle'),
+      [{ action: 'toggle', id: 'wg_1' }],
+    );
+
+    // Native dblclick on connected tunnel toggles it off directly
+    const row2 = sidebarEl.querySelector('[data-vpn-select="wg_2"]');
+    assert.ok(row2.getAttribute('title').includes('Double-click to disconnect'));
+    row2.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(openedTabs, []);
+    assert.deepEqual(
+      calls.filter((c) => c.action === 'toggle'),
+      [{ action: 'toggle', id: 'wg_1' }, { action: 'toggle', id: 'wg_2' }],
+    );
+
+    // Single click selects and opens the detail tab after the double-click window
+    sidebarEl.querySelector('[data-vpn-select="wg_2"]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, detail: 1 }));
+    await new Promise((r) => setTimeout(r, 280));
+    assert.deepEqual(openedTabs, ['wg_2']);
+  } finally {
+    if (prevWin) Object.defineProperty(g, 'window', prevWin);
+    if (prevDoc) Object.defineProperty(g, 'document', prevDoc);
+  }
+});
