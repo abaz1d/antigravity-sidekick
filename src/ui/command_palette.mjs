@@ -99,12 +99,14 @@ export function buildCommandPaletteItems(ctx) {
     { id: 'api.newWs', category: 'API Client', label: 'New WebSocket Request', when: hasWorkspaces, run: () => actions.newApiWs?.() },
     { id: 'db.refresh', category: 'Database', label: 'Refresh Database Connections', keywords: 'db', run: () => actions.refreshDb?.() },
     { id: 'services.refresh', category: 'Services', label: 'Refresh Tasks, Ports & Docker', run: () => actions.refreshServices?.() },
+    { id: 'services.usage', category: 'Services', label: 'Open Usage (AI Quota, Tokens & System)', keywords: 'quota cpu ram memory ai usage', run: () => actions.openUsage?.() },
     { id: 'terminal.new', category: 'Terminal', label: 'Create New Terminal', run: () => actions.newTerminal?.() },
     { id: 'terminal.monitor', category: 'Terminal', label: 'Monitor Terminal Sessions', keywords: 'sessions limit kill', run: () => actions.monitorTerminals?.() },
 
     // Preferences & Developer
     { id: 'prefs.settings', category: 'Preferences', label: 'Open Settings', shortcut: k('⌘,', 'Ctrl+,'), run: () => actions.openSettings?.() },
     { id: 'prefs.themeDark', category: 'Preferences', label: 'Color Theme: Dark', run: () => actions.setTheme?.('dark') },
+    { id: 'prefs.themeBlack', category: 'Preferences', label: 'Color Theme: Black (OLED)', run: () => actions.setTheme?.('black') },
     { id: 'prefs.themeLight', category: 'Preferences', label: 'Color Theme: Light', run: () => actions.setTheme?.('light') },
     { id: 'prefs.themeAuto', category: 'Preferences', label: 'Color Theme: Auto (Follow Host)', run: () => actions.setTheme?.('auto') },
     { id: 'dev.checkUpdate', category: 'Sidekick', label: 'Check for Updates', run: () => actions.checkUpdates?.() },

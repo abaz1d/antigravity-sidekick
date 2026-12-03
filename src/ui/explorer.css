@@ -569,3 +569,69 @@ body[data-indent-guides="always"] .tree-guide.active {
 .settings-text:focus {
   border-color: var(--sk-focus);
 }
+
+/* ---- Error dialog (error_center.mjs) -------------------------------------------- */
+.sk-error-backdrop {
+  z-index: 1100;
+}
+
+.sk-error {
+  width: min(520px, calc(100vw - 24px));
+  max-height: 76vh;
+}
+
+.sk-error .sk-dialog-icon {
+  color: var(--sk-error-fg, #f85149);
+}
+
+.sk-error .sk-dialog-icon:has(.codicon-warning) {
+  color: var(--sk-warning-fg);
+}
+
+.sk-error .sk-dialog-detail {
+  word-break: break-word;
+}
+
+.sk-error-details {
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.sk-error-details summary {
+  cursor: pointer;
+}
+
+.sk-error-details pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  max-height: 30vh;
+  overflow: auto;
+  border: 1px solid var(--sk-widget-border);
+  border-radius: 4px;
+  background: var(--sk-input-bg);
+  font-family: var(--sk-font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.sk-error-spacer {
+  flex: 1;
+}
+
+.sk-tab-error {
+  padding: 24px;
+}
+
+.sk-tab-error pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  font-family: var(--sk-font-mono);
+  font-size: 12px;
+}
+
+.sk-tab-error .btn-sm {
+  margin-right: 8px;
+}

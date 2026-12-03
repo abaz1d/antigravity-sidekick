@@ -15,7 +15,11 @@ import { createSshTabController } from './ssh_tab.mjs';
 import { createServicesController } from './services_view.mjs';
 import { createSystemMonitor } from './system_monitor.mjs';
 import {
+  collectPreviewLineMarkers,
+  computeEditorScrollTarget,
+  computePreviewScrollTop,
   getPreviewKind,
+  isMediaOnlyPreviewKind,
   renderRichPreviewBody,
   shouldDefaultToPreview,
 } from './rich_preview.mjs';
@@ -40,7 +44,7 @@ import {
   createSettingsController,
   resolveXtermTheme,
 } from './settings_view.mjs';
-import { installClipboardBridge, isTerminalFindShortcut } from './terminal_copy.mjs';
+import { copyTextReliable, installClipboardBridge, isTerminalFindShortcut } from './terminal_copy.mjs';
 import { ci } from './codicons.mjs';
 import { fileIconFor, folderIconFor } from './file_icons.mjs';
 import { createToastManager } from './toast.mjs';
@@ -49,6 +53,8 @@ import {
   filterCommandItems,
   isCommandPaletteShortcut,
 } from './command_palette.mjs';
+import { wireSashDrag } from './sash_drag.mjs';
+import { createErrorCenter, createServerWatch, describeCalls, describeError, isConnectionError } from './error_center.mjs';
 
 const $ = (id) => document.getElementById(id);
 const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || '');
@@ -190,13 +196,16 @@ function isTransientFetchError(err) {
 
 // In-flight calls, so a server restart can fail them fast instead of leaving them stuck in the queue.
 const inFlightCalls = new Set();
+// Set up right after the toast manager; callTool uses it to check on a server that looks stuck.
+let serverWatch = null;
+const SLOW_CALL_MS = 20000;
 
 /**
  * Call a Sidekick tool through the host. opts.timeoutMs bounds the request; opts.priority skips the
  * 3-slot queue (used by the reload flow, which must not wait behind calls stuck on a dead server).
  */
 function callTool(name, args = {}, opts = {}) {
-  const { timeoutMs = 0, priority = false } = opts;
+  const { timeoutMs = 0, priority = false, probe = false } = opts;
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
@@ -216,6 +225,7 @@ function callTool(name, args = {}, opts = {}) {
           `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for ${name} (in flight: ${busy || 'none'}; queued: ${callQueue.length})`,
         );
         finish(reject, err);
+        if (!probe) serverWatch?.suspect(err.message);
         try {
           controller?.abort(err);
         } catch {
@@ -234,6 +244,8 @@ function callTool(name, args = {}, opts = {}) {
       controller = new AbortController();
       const entry = { name, controller, startedAt: Date.now() };
       inFlightCalls.add(entry);
+      // Many calls are legitimately slow (push, rebuild, queries): this only probes the server, see createServerWatch
+      const slowTimer = probe ? null : setTimeout(() => serverWatch?.suspect(`${name} has not answered for ${SLOW_CALL_MS / 1000}s`), SLOW_CALL_MS);
       const reqOpts = { signal: controller.signal };
       if (timeoutMs > 0) reqOpts.timeout = timeoutMs;
       try {
@@ -259,8 +271,11 @@ function callTool(name, args = {}, opts = {}) {
           finish(resolve, res?.structuredContent ?? {});
         }
       } catch (err) {
-        finish(reject, controller.signal.aborted && controller.signal.reason instanceof Error ? controller.signal.reason : err);
+        const failure = controller.signal.aborted && controller.signal.reason instanceof Error ? controller.signal.reason : err;
+        if (!probe && !controller.signal.aborted && isConnectionError(failure)) serverWatch?.suspect(`${name} failed: ${failure.message}`);
+        finish(reject, failure);
       } finally {
+        clearTimeout(slowTimer);
         inFlightCalls.delete(entry);
         inFlight--;
         const next = callQueue.shift();
@@ -297,7 +312,59 @@ const toastMgr = createToastManager({
 });
 
 function showToast(msg, opts) {
+  const text = msg instanceof Error ? msg.message : String(msg ?? '');
+  const type = typeof opts === 'string' ? opts : opts?.type;
+  // A long failure (git, build, SSH output) does not fit a toast: offer the whole text in the error dialog
+  if (type === 'error' && !opts?.action && (text.length > 140 || text.trim().includes('\n'))) {
+    const action = { label: 'Details', onClick: () => errorCenter.report({ force: true, title: 'Operation failed', reason: text.trim().split('\n')[0].slice(0, 300), detail: text }) };
+    return toastMgr.showToast(msg, { ...(typeof opts === 'object' ? opts : { type }), action });
+  }
   return toastMgr.showToast(msg, opts);
+}
+
+const errorCenter = createErrorCenter({
+  copyText: async (text) => {
+    if (!(await copyTextReliable(text))) throw new Error('Clipboard blocked');
+  },
+  getContext: () => {
+    const tab = state.tabs.find((t) => t.key === state.activeTabKey);
+    return [tab ? `Active tab: ${tab.kind} ${tab.relPath || tab.name || ''}` : 'Active tab: none', describeCalls([...inFlightCalls], callQueue.length)].join('\n');
+  },
+});
+
+const restartAction = {
+  label: 'Restart Server',
+  run: async () => {
+    await reloadPlugin({ rebuild: false, restartServer: true });
+    return !serverWatch.isDown(); // keep the dialog while the server is still gone
+  },
+};
+
+serverWatch = createServerWatch({
+  ping: () => callTool('sidekick_settings', { action: 'get' }, { priority: true, probe: true, timeoutMs: 8000 }),
+  isPaused: () => !appConnected || reloadingPlugin || updateState.updating || document.visibilityState === 'hidden',
+  onDown: (why, err) =>
+    errorCenter.report({
+      key: 'server-down',
+      force: true,
+      title: 'Sidekick server is not responding',
+      reason: `${why}. Two follow-up checks also got no answer. This dialog closes by itself if the server comes back.`,
+      detail: `First symptom: ${why}\nLast check: ${err.message}`,
+      actions: [restartAction, { label: 'Try Again', run: () => serverWatch.retry() }],
+    }),
+  onUp: () => {
+    errorCenter.resolve('server-down');
+    showToast('Sidekick server is responding again', 'success');
+  },
+});
+
+if (typeof window !== 'undefined') {
+  errorCenter.install({
+    signal: windowAbort.signal,
+    actions: [{ label: 'Reload Sidekick', run: () => reloadPlugin({ rebuild: false, restartServer: false }) }],
+    onConnectionError: (err) => serverWatch.suspect(err.message),
+  });
+  window.addEventListener('sidekick:slow', (e) => errorCenter.note(String(e.detail)), { signal: windowAbort.signal });
 }
 
 let lastHostTheme = 'dark';
@@ -311,11 +378,11 @@ function applyTheme(ctx) {
     lastHostVars = ctx.styles.variables;
   }
   const pref = typeof settingsCtrl !== 'undefined' ? settingsCtrl.getSettings().theme : 'auto';
-  const effectiveTheme = pref === 'light' || pref === 'dark' ? pref : lastHostTheme;
+  const effectiveTheme = pref !== 'auto' ? pref : lastHostTheme;
   if (ctx?.theme || pref !== 'auto' || !ctx) {
     const mode = effectiveTheme === 'light' ? 'light' : 'dark';
     applyDocumentTheme(mode);
-    document.documentElement.dataset.theme = mode;
+    document.documentElement.dataset.theme = effectiveTheme;
     document.documentElement.style.background = '';
     document.documentElement.style.colorScheme = mode;
     if (document.body) {
@@ -895,6 +962,7 @@ const servicesCtrl = createServicesController({
   openExternalUrl,
   showToast,
   openTerminalMonitor: () => termMonitorCtrl.openTerminalMonitorTab(),
+  openUsage: () => systemMonitor.openTab(),
   rerenderSidebar: () => {
     if (state.activeView === 'services') renderSidebar();
   },
@@ -3850,6 +3918,7 @@ const codeEditorCtrl = createCodeEditorController({
     scheduleSplitPreviewRefresh();
   },
   onOpenCommandPalette: () => openCommandPalette(),
+  onEditorScroll: (tab) => syncSplitPreviewFromEditor(tab),
 });
 
 async function openVirtualDiffTab({ key, name, workspace = null, relPath = '', badge = 'COMPARE', tooltip = '', compareSpec = null, load = null }) {
@@ -5161,7 +5230,7 @@ function renderTabs() {
                       : t.kind === 'settings'
                         ? ci('settings-gear')
                         : t.kind === 'system'
-                        ? ci('server-process')
+                        ? ci('device-desktop')
                         : t.kind === 'terminals'
                           ? ci('terminal')
                           : fileIconSvg(t.relPath || t.name, ext);
@@ -5445,7 +5514,7 @@ function renderBreadcrumbs(activeTab) {
     }
   }
   const previewKind = activeTab.kind === 'file' && !activeTab.untitled ? getPreviewKind(activeTab.relPath, activeTab.data) : null;
-  if (previewKind && !['image', 'audio', 'video', 'pdf'].includes(previewKind)) {
+  if (previewKind && !isMediaOnlyPreviewKind(previewKind)) {
     const isPreviewing = Boolean(activeTab.previewMode);
     const isSplitPreview = Boolean(activeTab.splitPreview);
     actions.push(
@@ -5633,6 +5702,57 @@ function previewRenderOpts(activeTab) {
   };
 }
 
+let splitScrollSyncSuppressPreview = false;
+let splitScrollSyncRaf = 0;
+
+function getSplitPreviewScroller(rightHost) {
+  return rightHost?.querySelector('.rich-doc-shell, .rich-csv-wrap, .rich-media-stage') || rightHost || null;
+}
+
+function syncSplitPreviewFromEditor(tab = null) {
+  const activeTab = state.tabs.find((t) => t.key === state.activeTabKey);
+  if (!activeTab || (tab && tab !== activeTab) || !activeTab.splitPreview) return;
+  const rightHost = document.getElementById('skSplitPreviewHost');
+  const scroller = getSplitPreviewScroller(rightHost);
+  if (!scroller || !scroller.isConnected) return;
+  const edInfo = codeEditorCtrl.getScrollLineInfo();
+  if (!edInfo) return;
+  const maxPreviewScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const markers = collectPreviewLineMarkers(scroller);
+  const target = computePreviewScrollTop({ ...edInfo, markers, maxPreviewScroll });
+  if (Math.abs(scroller.scrollTop - target) < 0.5) return;
+  const prevTop = scroller.scrollTop;
+  scroller.scrollTop = target;
+  if (scroller.scrollTop !== prevTop) {
+    splitScrollSyncSuppressPreview = true;
+    if (splitScrollSyncRaf) cancelAnimationFrame(splitScrollSyncRaf);
+    splitScrollSyncRaf = requestAnimationFrame(() => {
+      splitScrollSyncRaf = 0;
+      splitScrollSyncSuppressPreview = false;
+    });
+  }
+}
+
+function bindSplitPreviewScrollSync(activeTab, rightHost) {
+  const scroller = getSplitPreviewScroller(rightHost);
+  if (!scroller) return;
+  scroller.onscroll = () => {
+    if (splitScrollSyncSuppressPreview) return;
+    const cur = state.tabs.find((t) => t.key === state.activeTabKey);
+    if (!cur || cur !== activeTab || !cur.splitPreview) return;
+    const maxPreviewScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const markers = collectPreviewLineMarkers(scroller);
+    const lineCount = codeEditorCtrl.getScrollLineInfo()?.lineCount || 1;
+    const target = computeEditorScrollTarget({
+      previewScrollTop: scroller.scrollTop,
+      maxPreviewScroll,
+      lineCount,
+      markers,
+    });
+    codeEditorCtrl.scrollToLinePosition(target.exactLine, { ratio: target.ratio });
+  };
+}
+
 function scheduleSplitPreviewRefresh() {
   if (splitPreviewTimer) clearTimeout(splitPreviewTimer);
   splitPreviewTimer = setTimeout(() => {
@@ -5641,6 +5761,8 @@ function scheduleSplitPreviewRefresh() {
     const rightHost = document.getElementById('skSplitPreviewHost');
     if (!activeTab?.splitPreview || !rightHost?.isConnected) return;
     renderRichPreviewBody(activeTab, rightHost, previewRenderOpts(activeTab));
+    bindSplitPreviewScrollSync(activeTab, rightHost);
+    syncSplitPreviewFromEditor(activeTab);
   }, 180);
 }
 
@@ -5835,7 +5957,14 @@ function renderViewer() {
     return;
   }
   if (activeTab.error) {
-    body.innerHTML = `<div class="sidebar-empty">Error: ${esc(activeTab.error)}</div>`;
+    body.innerHTML = `<div class="sidebar-empty sk-tab-error"><div>Could not open ${esc(activeTab.name || activeTab.relPath || 'this tab')}</div><pre>${esc(activeTab.error)}</pre><button type="button" class="btn-sm primary" data-tab-retry>Try Again</button><button type="button" class="btn-sm secondary" data-tab-details>Details</button></div>`;
+    body.querySelector('[data-tab-retry]').onclick = () => {
+      activeTab.error = null;
+      activeTab.stale = true;
+      renderViewer();
+    };
+    body.querySelector('[data-tab-details]').onclick = () =>
+      errorCenter.report({ force: true, title: `Could not open ${activeTab.name || 'tab'}`, reason: activeTab.error.slice(0, 300), detail: `${activeTab.kind} ${activeTab.relPath || ''}\n${activeTab.error}` });
     return;
   }
 
@@ -5852,7 +5981,7 @@ function renderViewer() {
     if (previewKind && activeTab.previewMode === undefined) {
       activeTab.previewMode = shouldDefaultToPreview(previewKind);
     }
-    const mediaOnlyPreview = previewKind === 'image' || previewKind === 'audio' || previewKind === 'video' || previewKind === 'pdf';
+    const mediaOnlyPreview = isMediaOnlyPreviewKind(previewKind);
     if (previewKind && (mediaOnlyPreview || activeTab.previewMode)) {
       body.classList.add('scroller'); // restore after renderEditableCodeBody removes it
       renderRichPreviewBody(activeTab, body, previewRenderOpts(activeTab));
@@ -5874,7 +6003,9 @@ function renderViewer() {
       }
       renderCodeBody(activeTab, leftHost, notice);
       renderRichPreviewBody(activeTab, rightHost, previewRenderOpts(activeTab));
+      bindSplitPreviewScrollSync(activeTab, rightHost);
       codeEditorCtrl.relayout({ forceRedraw: false });
+      requestAnimationFrame(() => syncSplitPreviewFromEditor(activeTab));
     } else {
       renderCodeBody(activeTab, body, notice);
     }
@@ -6130,7 +6261,7 @@ function openCommandPalette(initialQuery = '') {
         ((activeTab.kind === 'file' && !activeTab.data?.binary) || activeTab.kind === 'api'),
     ),
     canRevealActiveTab: Boolean(activeTab?.workspace && activeTab?.relPath),
-    canTogglePreview: Boolean(pk && !['image', 'audio', 'video', 'pdf'].includes(pk)),
+    canTogglePreview: Boolean(pk && !isMediaOnlyPreviewKind(pk)),
     isTextEditorTab,
     actions: {
       showView: (view) => activateSidebarView(view),
@@ -6172,7 +6303,7 @@ function openCommandPalette(initialQuery = '') {
       goToLine: () => codeEditorCtrl.openGoToLineInEditor(),
       formatDocument: () => codeEditorCtrl.runEditorAction('editor.action.formatDocument'),
       togglePreview: () => {
-        if (!activeTab || !pk || ['image', 'audio', 'video', 'pdf'].includes(pk)) return;
+        if (!activeTab || !pk || isMediaOnlyPreviewKind(pk)) return;
         activeTab.previewMode = !activeTab.previewMode;
         if (activeTab.previewMode) activeTab.splitPreview = false;
         renderViewer();
@@ -6180,7 +6311,7 @@ function openCommandPalette(initialQuery = '') {
         scheduleUiSessionSave();
       },
       toggleSplitPreview: () => {
-        if (!activeTab || !pk || ['image', 'audio', 'video', 'pdf'].includes(pk)) return;
+        if (!activeTab || !pk || isMediaOnlyPreviewKind(pk)) return;
         activeTab.splitPreview = !activeTab.splitPreview;
         if (activeTab.splitPreview) activeTab.previewMode = false;
         renderViewer();
@@ -6214,6 +6345,7 @@ function openCommandPalette(initialQuery = '') {
       },
       newTerminal: () => terminalCtrl.openTerminal({ kind: 'local', forceNew: true }),
       monitorTerminals: () => termMonitorCtrl.openTerminalMonitorTab(),
+      openUsage: () => systemMonitor.openTab(),
       openSettings: () => settingsCtrl.openSettingsTab(),
       setTheme: (theme) => settingsCtrl.updateSetting('theme', theme),
       checkUpdates: () => checkForUpdates({ force: true, silent: false }),
@@ -6793,29 +6925,16 @@ function wireEvents() {
     renderAll();
   };
 
-  const sash = $('resizeSash');
-  let dragging = false;
-  sash.onpointerdown = (e) => {
-    dragging = true;
-    sash.classList.add('dragging');
-    sash.setPointerCapture(e.pointerId);
-  };
-  sash.onpointermove = (e) => {
-    if (!dragging) return;
-    const activityWidth = 48;
-    const nextWidth = Math.max(200, Math.min(560, window.innerWidth - e.clientX - activityWidth));
-    state.sidebarWidth = nextWidth;
-    $('sidebar').style.width = `${nextWidth}px`;
-    document.querySelectorAll('.scm-msg-input').forEach(autoGrowTextarea);
-  };
-  sash.onpointerup = (e) => {
-    dragging = false;
-    sash.classList.remove('dragging');
-    try {
-      sash.releasePointerCapture(e.pointerId);
-    } catch {}
-    scheduleUiSessionSave();
-  };
+  wireSashDrag($('resizeSash'), {
+    move: (e) => {
+      const activityWidth = 48;
+      const nextWidth = Math.max(200, Math.min(560, window.innerWidth - e.clientX - activityWidth));
+      state.sidebarWidth = nextWidth;
+      $('sidebar').style.width = `${nextWidth}px`;
+      document.querySelectorAll('.scm-msg-input').forEach(autoGrowTextarea);
+    },
+    end: () => scheduleUiSessionSave(),
+  });
 
   $('paletteClose').onclick = closePalette;
   $('paletteBackdrop').onclick = (e) => {
@@ -7166,7 +7285,7 @@ function wireEvents() {
     } else if (mod && e.shiftKey && key === 'v') {
       const activeTab = state.tabs.find((t) => t.key === state.activeTabKey);
       const pk = activeTab?.kind === 'file' ? getPreviewKind(activeTab.relPath, activeTab.data) : null;
-      if (pk && !['image', 'audio', 'video', 'pdf'].includes(pk)) {
+      if (pk && !isMediaOnlyPreviewKind(pk)) {
         e.preventDefault();
         activeTab.previewMode = !activeTab.previewMode;
         if (activeTab.previewMode) activeTab.splitPreview = false;
@@ -7525,6 +7644,7 @@ async function boot() {
     clearTimeout(fallbackReveal);
     $('emptyWorkspace').textContent = `Bridge error: ${err.message}`;
     revealWorkbench();
+    errorCenter.report({ key: 'boot', title: 'Sidekick could not start', reason: `${err.message}. Close and reopen the Sidekick panel to try again.`, detail: describeError(err) });
   }
 }
 

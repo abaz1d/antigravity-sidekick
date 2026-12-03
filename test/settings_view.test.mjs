@@ -77,8 +77,10 @@ test('loadSettings and saveSettings persist values and sync legacy wordWrap key'
 
   assert.equal(resolveXtermTheme('auto', 'light').background, TERMINAL_THEMES.light.theme.background);
   assert.equal(resolveXtermTheme('auto', 'dark').background, TERMINAL_THEMES.dark.theme.background);
+  assert.equal(resolveXtermTheme('auto', 'black').background, TERMINAL_THEMES.black.theme.background);
   assert.equal(resolveXtermTheme('black', 'dark').background, '#000000');
   assert.equal(resolveXtermTheme('dracula', 'light').background, TERMINAL_THEMES.dracula.theme.background);
+  assert.equal(sanitizeSettings({ theme: 'black' }).theme, 'black');
   assert.equal(sanitizeSettings({ terminalTheme: 'invalid-theme' }).terminalTheme, 'auto');
   assert.equal(sanitizeSettings({ terminalTheme: 'tokyo-night' }).terminalTheme, 'tokyo-night');
   assert.equal(sanitizeSettings({ terminalTheme: 'black' }).terminalTheme, 'black');

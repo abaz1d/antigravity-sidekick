@@ -2,6 +2,7 @@ import { esc } from '../highlight.mjs';
 import { copyTextReliable, formatHostSshConfig } from './terminal_copy.mjs';
 import { ci } from './codicons.mjs';
 import { createSshAdminPanels } from './ssh_admin.mjs';
+import { wireSashDrag } from './sash_drag.mjs';
 
 function splitTags(text) {
   return String(text || '')
@@ -2962,32 +2963,16 @@ export function createHostsAndSftpController({
         sashEl.setAttribute('aria-valuenow', String(Math.round(s.splitPct)));
         saveSplitPct(s.splitPct);
       };
-      let draggingSash = false;
-      sashEl.onpointerdown = (e) => {
-        e.preventDefault();
-        draggingSash = true;
-        sashEl.classList.add('dragging');
-        sashEl.setPointerCapture?.(e.pointerId);
-      };
-      sashEl.onpointermove = (e) => {
-        if (!draggingSash) return;
-        const rect = panesEl.getBoundingClientRect();
-        const isStacked = window.getComputedStyle?.(panesEl)?.flexDirection === 'column';
-        const span = isStacked ? rect.height : rect.width;
-        if (span <= 0) return;
-        const pos = isStacked ? e.clientY - rect.top : e.clientX - rect.left;
-        applySplit((pos / span) * 100);
-      };
-      const endSashDrag = (e) => {
-        if (!draggingSash) return;
-        draggingSash = false;
-        sashEl.classList.remove('dragging');
-        try {
-          sashEl.releasePointerCapture?.(e.pointerId);
-        } catch {}
-      };
-      sashEl.onpointerup = endSashDrag;
-      sashEl.onpointercancel = endSashDrag;
+      wireSashDrag(sashEl, {
+        move: (e) => {
+          const rect = panesEl.getBoundingClientRect();
+          const isStacked = window.getComputedStyle?.(panesEl)?.flexDirection === 'column';
+          const span = isStacked ? rect.height : rect.width;
+          if (span <= 0) return;
+          const pos = isStacked ? e.clientY - rect.top : e.clientX - rect.left;
+          applySplit((pos / span) * 100);
+        },
+      });
       sashEl.ondblclick = () => applySplit(50);
       sashEl.onkeydown = (e) => {
         if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {

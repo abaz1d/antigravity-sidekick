@@ -58,6 +58,8 @@ test('buildCommandPaletteItems gates contextual commands and dispatches actions'
     toggleWordWrap: () => calls.push(['wrap']),
     goToLine: () => calls.push(['goto']),
     openSettings: () => calls.push(['settings']),
+    openUsage: () => calls.push(['usage']),
+    setTheme: (t) => calls.push(['theme', t]),
   };
 
   const withoutEditor = filterCommandItems(
@@ -97,5 +99,13 @@ test('buildCommandPaletteItems gates contextual commands and dispatches actions'
   assert.equal(dbViewCmd.shortcut, 'Ctrl+Shift+D');
   dbViewCmd.run();
 
-  assert.deepEqual(calls, [['wrap'], ['view', 'db']]);
+  const usageCmd = withEditor.find((c) => c.id === 'services.usage');
+  assert.ok(usageCmd);
+  usageCmd.run();
+
+  const blackCmd = withEditor.find((c) => c.id === 'prefs.themeBlack');
+  assert.ok(blackCmd);
+  blackCmd.run();
+
+  assert.deepEqual(calls, [['wrap'], ['view', 'db'], ['usage'], ['theme', 'black']]);
 });

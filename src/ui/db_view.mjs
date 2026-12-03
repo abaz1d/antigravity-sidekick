@@ -1,6 +1,6 @@
 import { esc } from '../highlight.mjs';
 import { ci } from './codicons.mjs';
-import { getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
+import { currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import {
   analyzeSqlStatements,
   buildInsertStatements,
@@ -16,6 +16,7 @@ import {
 } from './db_sql_tools.mjs';
 import { createMongoView } from './mongo_view.mjs';
 import { renderMermaidSvg } from './rich_preview.mjs';
+import { wireSashDrag } from './sash_drag.mjs';
 
 const DB_ICONS = {
   add: ci('add'),
@@ -1511,10 +1512,6 @@ export function createDbController({
   }
 
   // ---- Query editor (Monaco, like the IDE's own editor; plain textarea while it unpacks or in tests) ----
-  function currentThemeKind() {
-    return document.documentElement?.dataset?.theme === 'light' ? 'light' : 'dark';
-  }
-
   function queryLanguage(driver) {
     return driver === 'mongodb' ? 'javascript' : 'sql';
   }
@@ -2099,24 +2096,20 @@ export function createDbController({
     const handle = body.querySelector('.db-sql-resizer');
     const wrap = body.querySelector('.db-sql-editor-wrap');
     if (!handle || !wrap) return;
-    handle.onpointerdown = (e) => {
-      e.preventDefault();
-      const startY = e.clientY;
-      const startH = wrap.getBoundingClientRect().height;
-      handle.setPointerCapture?.(e.pointerId);
-      const move = (ev) => {
+    let startY = 0;
+    let startH = 0;
+    wireSashDrag(handle, {
+      start: (e) => {
+        startY = e.clientY;
+        startH = wrap.getBoundingClientRect().height;
+      },
+      move: (ev) => {
         const h = Math.max(70, Math.min(window.innerHeight * 0.75, startH + ev.clientY - startY));
         q.editorHeight = Math.round(h);
         wrap.style.height = `${q.editorHeight}px`;
-      };
-      const up = () => {
-        handle.removeEventListener('pointermove', move);
-        handle.removeEventListener('pointerup', up);
-        onSessionChange?.();
-      };
-      handle.addEventListener('pointermove', move);
-      handle.addEventListener('pointerup', up);
-    };
+      },
+      end: () => onSessionChange?.(),
+    });
   }
 
   // pgAdmin-style: results of a plain single-table SELECT that include the primary key are editable in place.

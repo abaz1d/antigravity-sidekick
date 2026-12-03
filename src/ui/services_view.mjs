@@ -9,6 +9,7 @@ const SVC_ICONS = {
   shell: ci('terminal'),
   external: ci('link-external'),
   kill: ci('trash'),
+  usage: ci('device-desktop'),
 };
 
 export function createServicesController({
@@ -21,6 +22,7 @@ export function createServicesController({
   rerenderSidebar,
   onBadgeChange,
   openTerminalMonitor,
+  openUsage,
 }) {
   const svcState = {
     loaded: false,
@@ -184,12 +186,19 @@ export function createServicesController({
   function renderSidebarHeader(actionsEl) {
     actionsEl.innerHTML = `
       ${
+        openUsage
+          ? `<button type="button" class="icon-btn" id="btnSvcUsage" title="Open Usage (AI Quota, Tokens & System)" aria-label="Open Usage">${SVC_ICONS.usage}</button>`
+          : ''
+      }
+      ${
         openTerminalMonitor
           ? `<button type="button" class="icon-btn" id="btnSvcTermMonitor" title="Monitor Terminal Sessions" aria-label="Monitor Terminal Sessions">${SVC_ICONS.shell}</button>`
           : ''
       }
       <button type="button" class="icon-btn" id="btnSvcRefresh" title="Refresh Services, Ports & Tasks" aria-label="Refresh Services, Ports and Tasks">${ICONS.refresh}</button>
     `;
+    const usageBtn = actionsEl.querySelector('#btnSvcUsage');
+    if (usageBtn && openUsage) usageBtn.onclick = () => openUsage();
     const termBtn = actionsEl.querySelector('#btnSvcTermMonitor');
     if (termBtn && openTerminalMonitor) termBtn.onclick = () => openTerminalMonitor();
     const btn = actionsEl.querySelector('#btnSvcRefresh');

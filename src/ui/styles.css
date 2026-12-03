@@ -211,6 +211,39 @@
   --sk-statusbar-hover-fg: #000000;
 }
 
+:root[data-theme="black"] {
+  --sk-button-secondary-bg: #161616;
+  --sk-button-secondary-hover-bg: #222222;
+  --sk-dropdown-bg: #111111;
+  --sk-dropdown-border: #2c2c2c;
+  --sk-list-inactive-bg: #19191d;
+  --sk-widget-bg: #0a0a0a;
+  --sk-widget-border: #262626;
+  --sk-toast-bg: #0a0a0a;
+  --sk-toast-border: #2a2a2a;
+  --sk-settings-row-hover: rgba(255, 255, 255, 0.04);
+  --sk-settings-row-focus: rgba(255, 255, 255, 0.08);
+  --sk-editor-bg: #000000;
+  --sk-sidebar-bg: #000000;
+  --sk-activity-bg: #000000;
+  --sk-tabbar-bg: #000000;
+  --sk-statusbar-bg: #000000;
+  --sk-border: #1e1e1e;
+  --sk-border-strong: #2c2c2c;
+  --sk-hover: #141414;
+  --sk-selected: #1c1c21;
+  --sk-selected-inactive: #19191d;
+  --sk-input-bg: #111111;
+  --sk-input-border: #2c2c2c;
+  --sk-menu-bg: #0a0a0a;
+  --sk-menu-border: #2a2a2a;
+  --sk-quick-input-bg: #0a0a0a;
+  --sk-hover-widget-bg: #0a0a0a;
+  --sk-hover-widget-border: #2a2a2a;
+  --sk-panel-bg: #000000;
+  --sk-button-border: rgba(255, 255, 255, 0.12);
+}
+
 *,
 *::before,
 *::after {
@@ -7216,6 +7249,27 @@ select.db-field-input {
   font-family: var(--sk-font-mono);
 }
 
+.rich-preview-toolbar--compact {
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  gap: 10px;
+}
+
+.rich-preview-toolbar--compact .rich-preview-controls {
+  order: 0;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+.rich-preview-toolbar--compact .rich-preview-meta {
+  order: 1;
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .rich-preview-controls {
   display: flex;
   align-items: center;
@@ -7271,11 +7325,119 @@ select.db-field-input {
   outline: none;
 }
 
+.rich-pdf-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: #2b2b2b;
+  display: flex;
+  flex-direction: column;
+}
+
+.rich-pdf-stage > .rich-media-fallback {
+  margin: auto;
+}
+
 .rich-pdf-frame {
+  flex: 1;
   width: 100%;
-  height: 100%;
+  min-height: 0;
   border: 0;
-  background: #1e1e1e;
+  background: #2b2b2b;
+}
+
+/* .docx rendered in-process (docx-preview): white pages on the dark stage, scrollable both ways */
+.rich-docx-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.rich-docx-pages {
+  min-width: min-content;
+}
+
+.rich-docx-pages .docx-wrapper {
+  background: transparent !important;
+  padding: 12px !important;
+}
+
+.rich-docx-pages .docx-wrapper > section.docx {
+  color: #000;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  margin-bottom: 10px !important;
+}
+
+.rich-pdf-note {
+  color: var(--sk-text-muted);
+  font-style: italic;
+}
+
+.rich-pdf-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  min-width: min-content;
+}
+
+.rich-pdf-page {
+  position: relative;
+  flex: 0 0 auto;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.rich-pdf-page canvas {
+  display: block;
+}
+
+.rich-pdf-page.is-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #6b6b6b;
+  font-size: 12.5px;
+}
+
+.rich-pdf-zoom {
+  cursor: pointer;
+  min-width: 42px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--sk-text-muted);
+  font-family: var(--sk-font-mono);
+}
+
+.rich-office-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 420px;
+  text-align: center;
+}
+
+.rich-office-title {
+  font-size: 14px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.rich-office-sub {
+  font-size: 12px;
+  color: var(--sk-text-muted);
+}
+
+.rich-office-open {
+  padding: 6px 16px;
+}
+
+.rich-pdf-stage > .rich-office-card {
+  margin: auto;
+  padding: 24px;
 }
 
 .md-img {

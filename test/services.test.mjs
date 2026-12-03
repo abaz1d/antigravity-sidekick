@@ -152,6 +152,7 @@ test('services_view controller renders expanded sections, hides kill for PID 0/s
   };
   let badgeData = null;
   let monOpened = 0;
+  let usageOpened = 0;
 
   const ctrl = createServicesController({
     callTool: async (name, args) => {
@@ -197,17 +198,24 @@ test('services_view controller renders expanded sections, hides kill for PID 0/s
     openTerminalMonitor: () => {
       monOpened++;
     },
+    openUsage: () => {
+      usageOpened++;
+    },
   });
 
   const termMonBtn = { onclick: null };
+  const usageBtn = { onclick: null };
   const actionsEl = {
     innerHTML: '',
-    querySelector: (sel) => (sel === '#btnSvcTermMonitor' ? termMonBtn : null),
+    querySelector: (sel) => (sel === '#btnSvcTermMonitor' ? termMonBtn : sel === '#btnSvcUsage' ? usageBtn : null),
   };
   ctrl.renderSidebarHeader(actionsEl);
   assert.ok(actionsEl.innerHTML.includes('id="btnSvcTermMonitor"'));
+  assert.ok(actionsEl.innerHTML.includes('id="btnSvcUsage"'));
   termMonBtn.onclick();
+  usageBtn.onclick();
   assert.equal(monOpened, 1);
+  assert.equal(usageOpened, 1);
 
   await ctrl.refresh();
   assert.deepEqual(badgeData, { ports: 3, runningContainers: 1 });

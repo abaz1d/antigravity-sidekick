@@ -348,7 +348,9 @@ export const TERMINAL_THEMES = Object.freeze({
 
 export function resolveXtermTheme(themeId, docTheme = 'dark') {
   if (!themeId || themeId === 'auto') {
-    return docTheme === 'light' ? TERMINAL_THEMES.light.theme : TERMINAL_THEMES.dark.theme;
+    if (docTheme === 'light') return TERMINAL_THEMES.light.theme;
+    if (docTheme === 'black') return TERMINAL_THEMES.black.theme;
+    return TERMINAL_THEMES.dark.theme;
   }
   return TERMINAL_THEMES[themeId]?.theme || TERMINAL_THEMES.dark.theme;
 }
@@ -365,7 +367,7 @@ export function isSensitiveHeaderKey(headerName) {
   return SENSITIVE_HEADER_RE.test(String(headerName || '').trim());
 }
 
-const THEME_OPTIONS = new Set(['auto', 'dark', 'light']);
+const THEME_OPTIONS = new Set(['auto', 'dark', 'black', 'light']);
 const TERMINAL_THEME_OPTIONS = new Set(['auto', ...Object.keys(TERMINAL_THEMES)]);
 const EDITOR_FONT_SIZES = new Set([12, 13, 13.5, 14, 15, 16]);
 const TERMINAL_FONT_SIZES = new Set([11, 12, 12.5, 13, 14, 15]);
@@ -498,11 +500,12 @@ const SETTINGS_SCHEMA = [
       {
         key: 'theme',
         label: 'Color Theme',
-        description: 'Follow host theme automatically or force Dark / Light mode.',
+        description: 'Follow host theme automatically or force Dark, Black (OLED), or Light mode.',
         type: 'select',
         options: [
           { value: 'auto', label: 'Auto (Follow Host)' },
           { value: 'dark', label: 'Dark' },
+          { value: 'black', label: 'Black (OLED)' },
           { value: 'light', label: 'Light' },
         ],
       },
