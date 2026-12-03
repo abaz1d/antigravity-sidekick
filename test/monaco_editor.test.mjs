@@ -156,3 +156,18 @@ test('db query Monaco host stays bounded inside .db-sql-editor-slot and attaches
   const createIdx = dbSrc.indexOf('monaco.editor.create(host');
   assert.ok(attachIdx > 0 && createIdx > attachIdx, 'host is attached to slot before monaco.editor.create');
 });
+
+test('currentThemeKind resolves light, black, and dark fallback from document dataset.theme', async () => {
+  const { currentThemeKind } = await import('../src/ui/monaco_host.mjs');
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.document = { documentElement: { dataset: { theme: 'black' } } };
+    assert.equal(currentThemeKind(), 'black');
+    globalThis.document.documentElement.dataset.theme = 'light';
+    assert.equal(currentThemeKind(), 'light');
+    globalThis.document.documentElement.dataset.theme = 'other';
+    assert.equal(currentThemeKind(), 'dark');
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

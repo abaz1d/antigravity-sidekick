@@ -1,5 +1,5 @@
 import { esc } from '../highlight.mjs';
-import { getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
+import { currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import { isSensitiveFilePath } from './settings_view.mjs';
 
 // ---- Search view match highlights in the editor (VS Code findMatchHighlight) ----
@@ -86,6 +86,7 @@ export function createCodeEditorController({
   getSelectedExplorerTargetDir,
   onDraftChange,
   onOpenCommandPalette,
+  onEditorScroll,
 }) {
   let wordWrap = (() => {
     try {
@@ -106,6 +107,8 @@ export function createCodeEditorController({
   let modelSeq = 0;
   let themeKind = null;
   let suppressContentEvents = false;
+  let suppressScrollNotify = false;
+  let suppressScrollRaf = 0;
   let statusRaf = 0;
   let layoutRaf = 0;
   let needsLayoutOnVisible = false;
@@ -137,6 +140,11 @@ export function createCodeEditorController({
     const activeTab = state.tabs.find((t) => t.key === state.activeTabKey);
     if (activeTab) renderBreadcrumbs(activeTab);
     renderStatusBar();
+    if (edTab && isHostVisible() && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (edTab && isHostVisible()) onEditorScroll?.(edTab);
+      });
+    }
     if (!silent) showToast(`Word Wrap: ${wordWrap ? 'On' : 'Off'}`);
   }
 
@@ -462,10 +470,6 @@ export function createCodeEditorController({
 
   // ---- Monaco editor -------------------------------------------------------------------------------
 
-  function currentThemeKind() {
-    return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
-  }
-
   function syncTheme() {
     if (!rt) return;
     const kind = currentThemeKind();
@@ -485,13 +489,11 @@ export function createCodeEditorController({
       ...editorFontOptions(),
       automaticLayout: true,
       fixedOverflowWidgets: true,
-      // Gutter geometry measured from Antigravity IDE: glyph margin (18px) · 3-digit line numbers ·
-      // decorations widened for its comment glyphs (VS Code's comments controller: 10 − 11 + 24)
-      glyphMargin: true,
+      // Compact gutter: 3-digit line numbers + 12px decorations (folding + git quick-diff)
+      glyphMargin: false,
       lineNumbers: 'on',
       lineNumbersMinChars: 3,
-      lineDecorationsWidth: 23,
-      extraEditorClassName: 'inline-comment',
+      lineDecorationsWidth: 12,
       folding: true,
       showFoldingControls: 'mouseover',
       minimap: { enabled: true },
@@ -599,6 +601,11 @@ export function createCodeEditorController({
 
     ed.onDidChangeModelContent(onContentChanged);
     ed.onDidChangeCursorSelection(onSelectionChanged);
+    ed.onDidScrollChange((e) => {
+      if (e.scrollTopChanged && !suppressScrollNotify && edTab && isHostVisible()) {
+        onEditorScroll?.(edTab);
+      }
+    });
     ed.onDidFocusEditorText(() => {
       if (!edTab) return;
       if (!edTab.blameLoaded && !edTab.blameLoading) loadTabBlame(edTab);
@@ -826,6 +833,7 @@ export function createCodeEditorController({
       }
     }
     refreshAfterModelSwap(tab);
+    if (isHostVisible()) onEditorScroll?.(tab);
     if (hadFocus || tab._focusOnMount) {
       tab._focusOnMount = false;
       if (isHostVisible()) ed.focus();
@@ -1421,6 +1429,56 @@ export function createCodeEditorController({
     }
   }
 
+  function getScrollLineInfo() {
+    if (!ed || !edTab || !isHostVisible()) return null;
+    const model = ed.getModel();
+    if (!model) return null;
+    const scrollTop = ed.getScrollTop();
+    const layout = ed.getLayoutInfo();
+    const maxScrollTop = Math.max(0, ed.getScrollHeight() - layout.height);
+    const lineCount = model.getLineCount();
+    const ranges = ed.getVisibleRanges();
+    let topLine = ranges?.[0]?.startLineNumber || 1;
+    while (topLine > 1 && ed.getTopForLineNumber(topLine) > scrollTop) topLine--;
+    while (topLine < lineCount && ed.getTopForLineNumber(topLine + 1) <= scrollTop) topLine++;
+    const lineTop = ed.getTopForLineNumber(topLine);
+    const nextTop = topLine < lineCount ? ed.getTopForLineNumber(topLine + 1) : ed.getBottomForLineNumber(topLine);
+    const span = Math.max(1, nextTop - lineTop);
+    const frac = Math.max(0, Math.min(1, (scrollTop - lineTop) / span));
+    return { scrollTop, maxScrollTop, exactLine: topLine + frac, lineCount };
+  }
+
+  function scrollToLinePosition(exactLine, { ratio = null } = {}) {
+    if (!ed || !edTab || !isHostVisible()) return;
+    const model = ed.getModel();
+    if (!model) return;
+    const layout = ed.getLayoutInfo();
+    const maxScrollTop = Math.max(0, ed.getScrollHeight() - layout.height);
+    let targetTop;
+    if (typeof exactLine === 'number' && Number.isFinite(exactLine)) {
+      const lineCount = model.getLineCount();
+      const clamped = Math.max(1, Math.min(lineCount + 1, exactLine));
+      const line = Math.min(lineCount, Math.floor(clamped));
+      const frac = clamped - line;
+      const lineTop = ed.getTopForLineNumber(line);
+      const nextTop = line < lineCount ? ed.getTopForLineNumber(line + 1) : ed.getBottomForLineNumber(line);
+      targetTop = lineTop + frac * Math.max(0, nextTop - lineTop);
+    } else if (typeof ratio === 'number' && Number.isFinite(ratio)) {
+      targetTop = ratio * maxScrollTop;
+    } else {
+      return;
+    }
+    targetTop = Math.max(0, Math.min(maxScrollTop, targetTop));
+    if (Math.abs(ed.getScrollTop() - targetTop) < 0.5) return;
+    suppressScrollNotify = true;
+    if (suppressScrollRaf) cancelAnimationFrame(suppressScrollRaf);
+    ed.setScrollTop(targetTop);
+    suppressScrollRaf = requestAnimationFrame(() => {
+      suppressScrollRaf = 0;
+      suppressScrollNotify = false;
+    });
+  }
+
   return {
     setEditorDecorator: (fn) => {
       editorDecorator = fn;
@@ -1435,6 +1493,8 @@ export function createCodeEditorController({
     applySettings,
     saveViewState,
     relayout,
+    getScrollLineInfo,
+    scrollToLinePosition,
     isTabDirty,
     hasAnyDirtyTab,
     evictTab,

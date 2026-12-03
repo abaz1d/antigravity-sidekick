@@ -8,6 +8,11 @@ let runtime = null;
 /** VS Code's editor defaults on macOS (Menlo 12px, line height 1.5×), Dark/Light Modern. */
 export const VSCODE_EDITOR_FONT = "Menlo, Monaco, 'Courier New', monospace";
 
+export function currentThemeKind() {
+  const t = typeof document !== 'undefined' ? document.documentElement?.dataset?.theme : '';
+  return t === 'light' || t === 'black' ? t : 'dark';
+}
+
 function decodeBase64(b64) {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);

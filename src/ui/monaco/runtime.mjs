@@ -9,6 +9,7 @@ import { INITIAL, Registry } from '@shikijs/vscode-textmate';
 import { createJavaScriptRegexEngine } from '@shikijs/engine-javascript';
 import { jsonSymbols } from './json_outline.mjs';
 import { toLanguageConfiguration } from './language_config.mjs';
+import { fixGrammar } from './grammar_fixes.mjs';
 
 // Bit layout shared by Monaco (MetadataConsts) and vscode-textmate (EncodedTokenAttributes)
 const LANGUAGE_MASK = 0xff;
@@ -95,7 +96,7 @@ export function boot(monaco, assets) {
   const registry = new Registry({
     onigLib: { createOnigScanner: (patterns) => engine.createScanner(patterns), createOnigString: (str) => engine.createString(str) },
     loadGrammar: (scopeName) => {
-      const src = grammarSource[scopeName];
+      const src = fixGrammar(scopeName, grammarSource[scopeName]);
       if (!src) return null;
       return typeof src === 'string' ? JSON.parse(src) : src;
     },
@@ -161,7 +162,23 @@ export function boot(monaco, assets) {
   }
 
   // ---- Themes ------------------------------------------------------------------------------------
-  for (const kind of ['dark', 'light']) assets.themes[kind].colors = withWorkbenchDefaults(assets.themes[kind].colors, kind);
+  const THEME_KINDS = ['dark', 'light', 'black'];
+  assets.themes.black = {
+    ...assets.themes.dark,
+    name: 'Sidekick Black (OLED)',
+    colors: {
+      ...assets.themes.dark.colors,
+      'editor.background': '#000000',
+      'editorWidget.background': '#0a0a0a',
+      'peekViewEditor.background': '#0a0a0a',
+      'peekViewResult.background': '#0a0a0a',
+      'menu.background': '#0a0a0a',
+      'dropdown.listBackground': '#0a0a0a',
+      'quickInput.background': '#0a0a0a',
+      'widget.border': '#262626',
+    },
+  };
+  for (const kind of THEME_KINDS) assets.themes[kind].colors = withWorkbenchDefaults(assets.themes[kind].colors, kind);
   // Colors Monaco does not register itself still reach CSS (dirty diff bars, merge conflicts)
   const varsStyle = document.createElement('style');
   varsStyle.id = 'skMonacoThemeVars';
@@ -175,7 +192,7 @@ export function boot(monaco, assets) {
   let currentKind = 'dark';
   const grammarCache = new Map();
   const tmThemes = {};
-  for (const kind of ['dark', 'light']) {
+  for (const kind of THEME_KINDS) {
     const t = assets.themes[kind];
     tmThemes[kind] = {
       name: t.name,
@@ -187,7 +204,7 @@ export function boot(monaco, assets) {
   }
 
   function defineThemes() {
-    for (const kind of ['dark', 'light']) {
+    for (const kind of THEME_KINDS) {
       registry.setTheme(tmThemes[kind]);
       monaco.editor.defineTheme(`sk-${kind}`, toMonacoTheme(assets.themes[kind], registry.getColorMap()));
     }
@@ -267,7 +284,13 @@ export function boot(monaco, assets) {
           if (line.length >= MAX_TOKENIZE_LINE) {
             return { tokens: new Uint32Array([0, monacoMetadata(lang)]), endState: state };
           }
+          const startedAt = performance.now();
           const r = grammar.tokenizeLine2(line, state.stack, 500);
+          const took = performance.now() - startedAt;
+          if (took > 1000) {
+            // Names the culprit in the "not responding" dialog: one regex cannot be interrupted by the time limit
+            globalThis.dispatchEvent(new CustomEvent('sidekick:slow', { detail: `Syntax highlighting took ${(took / 1000).toFixed(1)}s on a ${languageId} line (${line.length} chars): ${line.trim().slice(0, 80)}` }));
+          }
           if (r.stoppedEarly) {
             return { tokens: new Uint32Array([0, monacoMetadata(lang)]), endState: state };
           }
@@ -295,7 +318,7 @@ export function boot(monaco, assets) {
   }
 
   function setThemeKind(kind) {
-    const next = kind === 'light' ? 'light' : 'dark';
+    const next = kind === 'light' || kind === 'black' ? kind : 'dark';
     if (next !== currentKind) {
       currentKind = next;
       registry.setTheme(tmThemes[currentKind]);
@@ -323,7 +346,7 @@ export function boot(monaco, assets) {
     ensureLanguage,
     setThemeKind,
     languageName,
-    themeColors: (kind) => assets.themes[kind === 'light' ? 'light' : 'dark'].colors,
+    themeColors: (kind) => assets.themes[kind === 'light' || kind === 'black' ? kind : 'dark'].colors,
     themeColor: (id) => assets.themes[currentKind].colors[id],
     scopeInfo,
   };

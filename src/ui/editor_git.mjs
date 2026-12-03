@@ -308,7 +308,8 @@ export function createEditorGit(deps) {
     });
     // Click on a dirty-diff bar opens the change (VS Code opens its peek view there)
     surface.onGutterMouseDown(({ tab, line, offsetX, event }) => {
-      if (!tab?._qd?.marks?.size || offsetX < 18 || offsetX > 34) return;
+      if (!tab?._qd?.marks?.size || offsetX < 0 || offsetX > 16) return;
+      if (event?.target?.closest?.('.codicon-folding-expanded, .codicon-folding-collapsed')) return;
       const marks = tab._qd.marks;
       const has = marks.has(line - 1) || marks.get(line) === 'del-above';
       if (!has) return;

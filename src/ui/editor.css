@@ -17,7 +17,7 @@
   margin: 0;
   height: 100%;
   overflow: hidden;
-  padding: 0 0 0 62px;
+  padding: 0 0 0 36px;
   font-family: Menlo, Monaco, 'Courier New', monospace;
   font-size: var(--sk-code-font-size);
   line-height: var(--sk-code-line-height);
@@ -38,16 +38,6 @@
 
 :root[data-theme="light"] .monaco-editor .sk-gitlens-blame::after {
   color: rgba(153, 153, 153, 0.6);
-}
-
-/* Antigravity IDE editors carry VS Code's `inline-comment` gutter (comment glyph room) */
-.monaco-editor.inline-comment .margin-view-overlays .codicon-folding-expanded,
-.monaco-editor.inline-comment .margin-view-overlays .codicon-folding-collapsed {
-  margin-left: 11px;
-}
-
-.monaco-editor.inline-comment .margin-view-overlays .dirty-diff-glyph {
-  margin-left: 25px;
 }
 
 /* ---- SCM dirty diff decorations (copied from VS Code's workbench CSS, scm.diffDecorationsGutterWidth 3) ---- */
