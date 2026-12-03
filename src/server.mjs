@@ -91,6 +91,8 @@ export async function writeSystemClipboard(text, { platform = process.platform, 
 }
 import { HostStore, SnippetStore, exportHosts, getHostPassword, listLocalSshKeys, parseQuickConnect } from './ssh_hosts.mjs';
 import { PortForwardManager } from './port_forward.mjs';
+import { convertOfficeToPdf, isOfficeConvertible } from './office_pdf.mjs';
+import { PublicFileShare } from './public_share.mjs';
 import { defaultKnownHostsFile, listKnownHosts, removeKnownHostLine } from './known_hosts.mjs';
 import { generateSshKey, importSshKey } from './ssh_keys.mjs';
 import { TerminalManager, resolveTerminalDefaultCwd } from './terminal.mjs';
@@ -926,6 +928,109 @@ export function createSidekickServer(
       res.end();
     }
   });
+  // Office files (docx/xlsx/pptx/…) → PDF through a local LibreOffice, cached; the UI shows the PDF with pdf.js
+  termManager.registerHttpHandler('/office-pdf', async (url, req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+    try {
+      const ws = resolveWorkspaceRoot(url.searchParams.get('workspace') || '');
+      const relPath = url.searchParams.get('relPath') || '';
+      const target = resolveInsideWorkspace(ws, relPath);
+      if (!isOfficeConvertible(target)) {
+        res.writeHead(415);
+        res.end();
+        return;
+      }
+      if (!statSync(target).isFile()) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      let pdfPath;
+      try {
+        pdfPath = await convertOfficeToPdf(target);
+      } catch (err) {
+        res.writeHead(err?.code === 'NO_SOFFICE' ? 501 : 500, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'no-store',
+        });
+        res.end(String(err?.message || 'Conversion failed').slice(0, 400));
+        return;
+      }
+      serveStreamWithRanges(req, res, {
+        size: statSync(pdfPath).size,
+        mime: 'application/pdf',
+        createStream: (opts) => createReadStream(pdfPath, opts),
+      });
+    } catch {
+      if (!res.headersSent) res.writeHead(404);
+      res.end();
+    }
+  });
+  // Raw bytes of a .docx so the UI can render it in-process (no LibreOffice, no network)
+  termManager.registerHttpHandler('/office-raw', (url, req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+    try {
+      const ws = resolveWorkspaceRoot(url.searchParams.get('workspace') || '');
+      const target = resolveInsideWorkspace(ws, url.searchParams.get('relPath') || '');
+      if (!/\.(docx|docm)$/i.test(target)) {
+        res.writeHead(415);
+        res.end();
+        return;
+      }
+      const st = statSync(target);
+      if (!st.isFile()) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      serveStreamWithRanges(req, res, {
+        size: st.size,
+        mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        createStream: (opts) => createReadStream(target, opts),
+      });
+    } catch {
+      if (!res.headersSent) res.writeHead(404);
+      res.end();
+    }
+  });
+  // Opt-in: temporary public link (Cloudflare tunnel) so Microsoft's online viewer can fetch one Office file
+  const publicShare = new PublicFileShare();
+  process.once('exit', () => publicShare.stop());
+  termManager.registerHttpHandler('/office-share', async (url, req, res) => {
+    if (req.method !== 'GET') {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+    const json = (status, body) => {
+      res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const ws = resolveWorkspaceRoot(url.searchParams.get('workspace') || '');
+      const target = resolveInsideWorkspace(ws, url.searchParams.get('relPath') || '');
+      if (!isOfficeConvertible(target) || !statSync(target).isFile()) {
+        json(415, { error: 'Not an Office file.' });
+        return;
+      }
+      json(200, await publicShare.share(target));
+    } catch (err) {
+      json(err?.code === 'NO_CLOUDFLARED' ? 501 : err?.code ? 502 : 404, { error: String(err?.message || 'Share failed').slice(0, 400) });
+    }
+  });
   const sftpManager = extSftpManager || new SftpManager();
   const MAX_SFTP_IMAGE_STREAM_BYTES = 25 * 1024 * 1024;
   termManager.registerHttpHandler('/sftp-media', async (url, req, res) => {
@@ -1015,7 +1120,12 @@ export function createSidekickServer(
     return {
       ui: {
         prefersBorder: false,
-        ...(origin ? { csp: { connectDomains: [origin], resourceDomains: [httpOrigin] } } : {}),
+        ...(origin ? { csp: {
+          connectDomains: [origin, httpOrigin],
+          resourceDomains: [httpOrigin],
+          // local PDF viewer + (opt-in) Microsoft's online Office viewer, which redirects between regional hosts
+          frameDomains: [httpOrigin, 'https://*.officeapps.live.com'],
+        } } : {}),
       },
     };
   };
@@ -1179,12 +1289,20 @@ export function createSidekickServer(
       try {
         const root = resolveWorkspaceRoot(workspace);
         const data = readWorkspaceFile(root, relPath);
-        if (data.language === 'audio' || data.language === 'video' || data.language === 'pdf') {
+        const officeConvertible = isOfficeConvertible(data.name || relPath);
+        if (data.language === 'audio' || data.language === 'video' || data.language === 'pdf' || officeConvertible) {
           try {
             const srv = await termManager.ensureWsServer();
             if (srv?.origin) {
               const httpOrigin = srv.origin.replace(/^ws:/, 'http:');
-              data.mediaUrl = `${httpOrigin}/media?token=${encodeURIComponent(srv.token)}&workspace=${encodeURIComponent(data.workspace)}&relPath=${encodeURIComponent(data.relPath)}`;
+              const route = officeConvertible ? 'office-pdf' : 'media';
+              data.mediaUrl = `${httpOrigin}/${route}?token=${encodeURIComponent(srv.token)}&workspace=${encodeURIComponent(data.workspace)}&relPath=${encodeURIComponent(data.relPath)}`;
+              if (officeConvertible && /\.(docx|docm)$/i.test(data.name || relPath)) {
+                data.officeRawUrl = `${httpOrigin}/office-raw?token=${encodeURIComponent(srv.token)}&workspace=${encodeURIComponent(data.workspace)}&relPath=${encodeURIComponent(data.relPath)}`;
+              }
+              if (officeConvertible) {
+                data.officeShareUrl = `${httpOrigin}/office-share?token=${encodeURIComponent(srv.token)}&workspace=${encodeURIComponent(data.workspace)}&relPath=${encodeURIComponent(data.relPath)}`;
+              }
             }
           } catch {
             // Leave mediaUrl unset if local server cannot bind

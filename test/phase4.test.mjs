@@ -285,7 +285,17 @@ test('MCP stdio server exposes WS CSP connectDomains on ui resource and serves P
     const item = resRead.result.contents[0];
     assert.ok(item.text.includes('terminalDrawer'));
     const domains = item._meta?.ui?.csp?.connectDomains || [];
-    assert.ok(domains.length === 1 && domains[0].startsWith('ws://127.0.0.1:'), `Expected ws connectDomains, got ${JSON.stringify(domains)}`);
+    // ws:// for the terminal socket, plus the matching http:// origin so the PDF viewer can fetch() from /media
+    assert.ok(
+      domains.length === 2 &&
+        domains[0].startsWith('ws://127.0.0.1:') &&
+        domains[1] === domains[0].replace(/^ws:/, 'http:'),
+      `Expected ws + http connectDomains, got ${JSON.stringify(domains)}`,
+    );
+
+    // nested frames are allowed for the same local origin so the browser PDF viewer can load /media
+    const frames = item._meta?.ui?.csp?.frameDomains || [];
+    assert.deepEqual(frames, [domains[0].replace(/^ws:/, 'http:'), 'https://*.officeapps.live.com']);
 
     // SSH hosts tool CRUD
     const saveHost = await rpc('tools/call', {

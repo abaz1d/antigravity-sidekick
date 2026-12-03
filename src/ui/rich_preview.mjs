@@ -1,4 +1,7 @@
 import { esc, highlightLine } from '../highlight.mjs';
+import { clampDocxZoom, mountDocxViewer } from './docx_host.mjs';
+import { mountMicrosoftViewer } from './office_viewer.mjs';
+import { clampPdfZoom, mountNativePdf, mountPdfViewer, readPdfMode } from './pdf_host.mjs';
 
 const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.mdx']);
 const MERMAID_EXTS = new Set(['.mmd', '.mermaid']);
@@ -6,6 +9,39 @@ const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.
 const CSV_EXTS = new Set(['.csv', '.tsv']);
 const AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.aac', '.flac']);
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v']);
+
+// Microsoft Office files: no inline renderer, they open in Microsoft's own apps (Word / Excel / PowerPoint).
+const OFFICE_APP_BY_EXT = {
+  '.doc': 'Word',
+  '.docx': 'Word',
+  '.docm': 'Word',
+  '.dot': 'Word',
+  '.dotx': 'Word',
+  '.xls': 'Excel',
+  '.xlsx': 'Excel',
+  '.xlsm': 'Excel',
+  '.xlsb': 'Excel',
+  '.xlt': 'Excel',
+  '.xltx': 'Excel',
+  '.ppt': 'PowerPoint',
+  '.pptx': 'PowerPoint',
+  '.pptm': 'PowerPoint',
+  '.pps': 'PowerPoint',
+  '.ppsx': 'PowerPoint',
+  '.pot': 'PowerPoint',
+  '.potx': 'PowerPoint',
+};
+const OFFICE_KIND_LABEL = { Word: 'Word document', Excel: 'Excel workbook', PowerPoint: 'PowerPoint presentation' };
+
+/** Microsoft app name ('Word' | 'Excel' | 'PowerPoint') for an Office file path, or null. */
+export function getOfficeApp(relPath) {
+  return OFFICE_APP_BY_EXT[extOf(relPath)] || null;
+}
+
+/** Preview kinds that render a standalone surface (no source/preview toggle, no split view). */
+export function isMediaOnlyPreviewKind(kind) {
+  return kind === 'image' || kind === 'audio' || kind === 'video' || kind === 'pdf' || kind === 'office';
+}
 
 function extOf(pathStr) {
   const s = String(pathStr || '').toLowerCase();
@@ -19,6 +55,7 @@ export function getPreviewKind(relPath, data = null) {
   if (AUDIO_EXTS.has(ext) || data?.language === 'audio') return 'audio';
   if (VIDEO_EXTS.has(ext) || data?.language === 'video') return 'video';
   if (ext === '.pdf' || data?.language === 'pdf') return 'pdf';
+  if (OFFICE_APP_BY_EXT[ext]) return 'office';
   if (ext === '.svg') return 'svg';
   if (MERMAID_EXTS.has(ext)) return 'mermaid';
   if (CSV_EXTS.has(ext)) return 'csv';
@@ -32,6 +69,7 @@ export function shouldDefaultToPreview(kind) {
     kind === 'audio' ||
     kind === 'video' ||
     kind === 'pdf' ||
+    kind === 'office' ||
     kind === 'svg' ||
     kind === 'mermaid' ||
     kind === 'csv'
@@ -606,10 +644,11 @@ function renderInlineMarkdown(raw) {
   return text.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || '');
 }
 
-export function renderMarkdownHtml(mdText) {
+export function renderMarkdownHtml(mdText, { sourceLines = false } = {}) {
   const lines = String(mdText || '').split(/\r?\n/);
   const out = [];
   let i = 0;
+  const lineAttr = (ln) => (sourceLines ? ` data-md-line="${ln}"` : '');
 
   while (i < lines.length) {
     const line = lines[i];
@@ -617,6 +656,7 @@ export function renderMarkdownHtml(mdText) {
     // Fenced code block
     const fence = line.match(/^(`{3,}|~{3,})\s*([a-zA-Z0-9_-]*)/);
     if (fence) {
+      const startLine = i + 1;
       const marker = fence[1];
       const lang = (fence[2] || '').toLowerCase();
       const buf = [];
@@ -628,10 +668,11 @@ export function renderMarkdownHtml(mdText) {
       if (i < lines.length) i++;
       const codeStr = buf.join('\n');
       if (lang === 'mermaid') {
-        out.push(renderMermaidSvg(codeStr).html);
+        const mmdHtml = renderMermaidSvg(codeStr).html;
+        out.push(sourceLines ? mmdHtml.replace(/^(<[a-z]+)/i, `$1 data-md-line="${startLine}"`) : mmdHtml);
       } else {
         const highlighted = buf.map((l) => highlightLine(l, lang || 'text')).join('\n');
-        out.push(`<pre class="md-pre" data-lang="${esc(lang || 'text')}"><code>${highlighted}</code></pre>`);
+        out.push(`<pre class="md-pre"${lineAttr(startLine)} data-lang="${esc(lang || 'text')}"><code>${highlighted}</code></pre>`);
       }
       continue;
     }
@@ -646,14 +687,14 @@ export function renderMarkdownHtml(mdText) {
     const h = line.match(/^(#{1,6})\s+(.+)$/);
     if (h) {
       const lvl = h[1].length;
-      out.push(`<h${lvl}>${renderInlineMarkdown(h[2].trim())}</h${lvl}>`);
+      out.push(`<h${lvl}${lineAttr(i + 1)}>${renderInlineMarkdown(h[2].trim())}</h${lvl}>`);
       i++;
       continue;
     }
 
     // Horizontal rule
     if (/^(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line.trim())) {
-      out.push('<hr />');
+      out.push(`<hr${lineAttr(i + 1)} />`);
       i++;
       continue;
     }
@@ -664,6 +705,7 @@ export function renderMarkdownHtml(mdText) {
       i + 1 < lines.length &&
       /^\s*\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?\s*$/.test(lines[i + 1])
     ) {
+      const startLine = i + 1;
       const splitRow = (r) =>
         r
           .trim()
@@ -680,55 +722,60 @@ export function renderMarkdownHtml(mdText) {
       }
       const thead = `<thead><tr>${headers.map((c) => `<th>${renderInlineMarkdown(c)}</th>`).join('')}</tr></thead>`;
       const tbody = `<tbody>${bodyRows
-        .map((r) => `<tr>${headers.map((_, ci) => `<td>${renderInlineMarkdown(r[ci] || '')}</td>`).join('')}</tr>`)
+        .map((r, ri) => `<tr${lineAttr(startLine + 2 + ri)}>${headers.map((_, ci) => `<td>${renderInlineMarkdown(r[ci] || '')}</td>`).join('')}</tr>`)
         .join('')}</tbody>`;
-      out.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+      out.push(`<div class="md-table-wrap"${lineAttr(startLine)}><table class="md-table">${thead}${tbody}</table></div>`);
       continue;
     }
 
     // Blockquote
     if (/^\s*>\s?/.test(line)) {
+      const startLine = i + 1;
       const qLines = [];
       while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
         qLines.push(lines[i].replace(/^\s*>\s?/, ''));
         i++;
       }
-      out.push(`<blockquote>${qLines.map(renderInlineMarkdown).join('<br />')}</blockquote>`);
+      out.push(`<blockquote${lineAttr(startLine)}>${qLines.map(renderInlineMarkdown).join('<br />')}</blockquote>`);
       continue;
     }
 
     // Unordered / Task List
     if (/^\s*[-*+]\s+/.test(line)) {
+      const startLine = i + 1;
       const items = [];
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const itemLine = i + 1;
         const content = lines[i].replace(/^\s*[-*+]\s+/, '');
         const task = content.match(/^\[([ xX])\]\s+(.*)$/);
         if (task) {
           const checked = task[1].toLowerCase() === 'x';
           items.push(
-            `<li class="md-task"><input type="checkbox" disabled ${checked ? 'checked' : ''} aria-label="Task item" /> ${renderInlineMarkdown(task[2])}</li>`,
+            `<li class="md-task"${lineAttr(itemLine)}><input type="checkbox" disabled ${checked ? 'checked' : ''} aria-label="Task item" /> ${renderInlineMarkdown(task[2])}</li>`,
           );
         } else {
-          items.push(`<li>${renderInlineMarkdown(content)}</li>`);
+          items.push(`<li${lineAttr(itemLine)}>${renderInlineMarkdown(content)}</li>`);
         }
         i++;
       }
-      out.push(`<ul>${items.join('')}</ul>`);
+      out.push(`<ul${lineAttr(startLine)}>${items.join('')}</ul>`);
       continue;
     }
 
     // Ordered List
     if (/^\s*\d+\.\s+/.test(line)) {
+      const startLine = i + 1;
       const items = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+        items.push(`<li${lineAttr(i + 1)}>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
         i++;
       }
-      out.push(`<ol>${items.join('')}</ol>`);
+      out.push(`<ol${lineAttr(startLine)}>${items.join('')}</ol>`);
       continue;
     }
 
     // Paragraph
+    const startLine = i + 1;
     const pLines = [];
     while (
       i < lines.length &&
@@ -738,7 +785,7 @@ export function renderMarkdownHtml(mdText) {
       pLines.push(lines[i]);
       i++;
     }
-    out.push(`<p>${pLines.map(renderInlineMarkdown).join(' ')}</p>`);
+    out.push(`<p${lineAttr(startLine)}>${pLines.map(renderInlineMarkdown).join(' ')}</p>`);
   }
 
   return out.join('\n');
@@ -753,6 +800,226 @@ function formatBytes(bytes) {
   return `${bytes} B`;
 }
 
+function renderPdfPreview(activeTab, body, ps, { openExternalUrl, openWithSystemApp, openRelativeLink }, variant = null) {
+    const mediaUrl = activeTab.data?.mediaUrl || '';
+    const absPath =
+      activeTab.workspace && activeTab.relPath ? `${activeTab.workspace}/${activeTab.relPath}` : '';
+    const sizeText = formatBytes(activeTab.data?.size);
+    if (!ps.pdfMode) ps.pdfMode = readPdfMode();
+    const isOffice = Boolean(variant?.office);
+    // Converted Office files are always shown with the built-in viewer (the browser viewer is only for real PDFs)
+    const canvasMode = isOffice || ps.pdfMode === 'canvas';
+    body.innerHTML = `
+      <div class="rich-preview-shell">
+        <div class="rich-preview-toolbar rich-preview-toolbar--compact">
+          <div class="rich-preview-meta">${esc([sizeText, isOffice ? variant.label : 'PDF'].filter(Boolean).join(' · '))}<span id="richPdfPageInfo"></span>${ps.pdfFallbackNote ? ` · <span class="rich-pdf-note">${esc(ps.pdfFallbackNote)}</span>` : ''}</div>
+          <div class="rich-preview-controls">
+            ${mediaUrl && canvasMode ? `<button type="button" class="action-chip" id="btnPdfZoomOut" title="Zoom Out" aria-label="Zoom Out">−</button><span class="rich-pdf-zoom" id="richPdfZoom" title="Click to reset zoom">100%</span><button type="button" class="action-chip" id="btnPdfZoomIn" title="Zoom In" aria-label="Zoom In">+</button>` : ''}
+            ${absPath ? `<button type="button" class="action-chip" id="btnPreviewOpenApp">${isOffice ? `Open in ${esc(variant.app)}` : 'Open in Default App'}</button>` : ''}
+          </div>
+        </div>
+        <div class="rich-pdf-stage" id="richPdfStage">
+          ${
+            mediaUrl
+              ? `<div class="rich-media-fallback" id="richPdfLoading">${isOffice ? 'Converting to PDF… (the first open of a large file can take a while)' : 'Loading PDF…'}</div>`
+              : `<div class="rich-media-fallback">${activeTab.remote ? 'PDF stream unavailable (download it from the SFTP pane).' : `Inline PDF stream unavailable.${absPath ? ' Use Open in Default App above.' : ''}`}</div>`
+          }
+        </div>
+      </div>
+    `;
+    const openAppBtn = body.querySelector('#btnPreviewOpenApp');
+    if (openAppBtn && absPath) openAppBtn.onclick = () => openWithSystemApp?.(absPath);
+    // A re-render of this tab replaces the DOM; drop the previous viewer so its frame/canvases/doc are released.
+    activeTab.pdfViewer?.destroy?.();
+    activeTab.pdfViewer = null;
+    if (!mediaUrl) return;
+
+    const stage = body.querySelector('#richPdfStage');
+    const token = Symbol('pdf');
+    activeTab.pdfViewToken = token;
+    const current = () => activeTab.pdfViewToken === token && stage.isConnected;
+    const rerender = () => renderRichPreviewBody(activeTab, body, { openExternalUrl, openWithSystemApp, openRelativeLink });
+    const goMicrosoft = () => {
+      ps.officeMs = 'consent';
+      rerender();
+    };
+
+    if (!canvasMode) {
+      mountNativePdf(stage, mediaUrl)
+        .then((viewer) => {
+          if (!current()) viewer.destroy();
+          else activeTab.pdfViewer = viewer;
+        })
+        .catch((err) => {
+          if (!current()) return;
+          // The host refused the browser viewer: switch to the built-in renderer for this session
+          ps.pdfMode = 'canvas';
+          ps.pdfFallbackNote = `browser viewer unavailable (${err?.message || 'blocked'})`;
+          rerender();
+        });
+      return;
+    }
+
+    const pageInfo = body.querySelector('#richPdfPageInfo');
+    const zoomLabel = body.querySelector('#richPdfZoom');
+    const showZoom = (z) => {
+      if (zoomLabel) zoomLabel.textContent = `${Math.round(z * 100)}%`;
+    };
+    showZoom(ps.pdfZoom ?? 1);
+    mountPdfViewer(stage, mediaUrl, {
+      zoom: ps.pdfZoom ?? 1,
+      onPage: (cur, total) => {
+        if (pageInfo) pageInfo.textContent = ` · ${cur} / ${total}`;
+      },
+    })
+      .then((viewer) => {
+        if (!current()) {
+          viewer.destroy();
+          return;
+        }
+        activeTab.pdfViewer = viewer;
+        const applyZoom = (z) => {
+          ps.pdfZoom = viewer.setZoom(clampPdfZoom(z));
+          showZoom(ps.pdfZoom);
+        };
+        const zin = body.querySelector('#btnPdfZoomIn');
+        const zout = body.querySelector('#btnPdfZoomOut');
+        const zfit = body.querySelector('#richPdfZoom');
+        if (zin) zin.onclick = () => applyZoom(viewer.getZoom() * 1.25);
+        if (zout) zout.onclick = () => applyZoom(viewer.getZoom() / 1.25);
+        if (zfit) zfit.onclick = () => applyZoom(1);
+      })
+      .catch((err) => {
+        if (!current()) return;
+        const msg = err?.message || 'Unknown error';
+        stage.innerHTML = `<div class="rich-media-fallback">${isOffice ? 'Could not preview this document' : 'Could not display this PDF'} (${esc(msg)}).${absPath ? (isOffice ? ` Use Open in ${esc(variant.app)} above.` : ' Use Open in Default App above.') : ''}${isOffice && activeTab.data?.officeShareUrl ? `<div><button type="button" class="action-chip rich-office-open" id="btnMsFromError">Preview with Microsoft Online</button></div>` : ''}</div>`;
+        const msErr = stage.querySelector('#btnMsFromError');
+        if (msErr) msErr.onclick = goMicrosoft;
+      });
+    return;
+}
+
+function renderDocxPreview(activeTab, body, ps, { openExternalUrl, openWithSystemApp, openRelativeLink }, app) {
+  const absPath = activeTab.workspace && activeTab.relPath ? `${activeTab.workspace}/${activeTab.relPath}` : '';
+  const sizeText = formatBytes(activeTab.data?.size);
+  body.innerHTML = `
+    <div class="rich-preview-shell">
+      <div class="rich-preview-toolbar rich-preview-toolbar--compact">
+        <div class="rich-preview-meta">${esc([sizeText, 'Word document'].filter(Boolean).join(' · '))}</div>
+        <div class="rich-preview-controls">
+          <button type="button" class="action-chip" id="btnDocxZoomOut" title="Zoom Out" aria-label="Zoom Out">−</button><span class="rich-pdf-zoom" id="richDocxZoom" title="Click to reset zoom">100%</span><button type="button" class="action-chip" id="btnDocxZoomIn" title="Zoom In" aria-label="Zoom In">+</button>
+          ${absPath ? `<button type="button" class="action-chip" id="btnPreviewOpenApp">Open in ${esc(app)}</button>` : ''}
+        </div>
+      </div>
+      <div class="rich-pdf-stage" id="richDocxStage"><div class="rich-media-fallback">Rendering document…</div></div>
+    </div>
+  `;
+  const openAppBtn = body.querySelector('#btnPreviewOpenApp');
+  if (openAppBtn && absPath) openAppBtn.onclick = () => openWithSystemApp?.(absPath);
+  const goMicrosoft = () => {
+    ps.officeMs = 'consent';
+    renderRichPreviewBody(activeTab, body, { openExternalUrl, openWithSystemApp, openRelativeLink });
+  };
+
+  activeTab.pdfViewer?.destroy?.();
+  activeTab.pdfViewer = null;
+  const stage = body.querySelector('#richDocxStage');
+  const token = Symbol('docx');
+  activeTab.pdfViewToken = token;
+  const current = () => activeTab.pdfViewToken === token && stage.isConnected;
+  const zoomLabel = body.querySelector('#richDocxZoom');
+  const showZoom = (z) => {
+    if (zoomLabel) zoomLabel.textContent = `${Math.round(z * 100)}%`;
+  };
+  showZoom(ps.docxZoom ?? 1);
+  mountDocxViewer(stage, activeTab.data.officeRawUrl, { zoom: ps.docxZoom ?? 1 })
+    .then((viewer) => {
+      if (!current()) {
+        viewer.destroy();
+        return;
+      }
+      activeTab.pdfViewer = viewer;
+      const apply = (z) => {
+        ps.docxZoom = viewer.setZoom(clampDocxZoom(z));
+        showZoom(ps.docxZoom);
+      };
+      const zin = body.querySelector('#btnDocxZoomIn');
+      const zout = body.querySelector('#btnDocxZoomOut');
+      const zfit = body.querySelector('#richDocxZoom');
+      if (zin) zin.onclick = () => apply(viewer.getZoom() * 1.25);
+      if (zout) zout.onclick = () => apply(viewer.getZoom() / 1.25);
+      if (zfit) zfit.onclick = () => apply(1);
+    })
+    .catch((err) => {
+      if (!current()) return;
+      const msg = err?.message || 'Unknown error';
+      stage.innerHTML = `<div class="rich-media-fallback">Could not render this document (${esc(msg)}).${absPath ? ` Use Open in ${esc(app)} above.` : ''}${activeTab.data?.officeShareUrl ? `<div><button type="button" class="action-chip rich-office-open" id="btnMsFromError">Preview with Microsoft Online</button></div>` : ''}</div>`;
+      const msErr = stage.querySelector('#btnMsFromError');
+      if (msErr) msErr.onclick = goMicrosoft;
+    });
+}
+
+function renderOfficeMicrosoft(activeTab, body, ps, { openExternalUrl, openWithSystemApp, openRelativeLink }, variant) {
+  const absPath = activeTab.workspace && activeTab.relPath ? `${activeTab.workspace}/${activeTab.relPath}` : '';
+  const sizeText = formatBytes(activeTab.data?.size);
+  const on = ps.officeMs === 'on';
+  activeTab.pdfViewer?.destroy?.();
+  activeTab.pdfViewer = null;
+  body.innerHTML = `
+    <div class="rich-preview-shell">
+      <div class="rich-preview-toolbar">
+        <div class="rich-preview-meta">${esc(activeTab.name)}${sizeText ? ` · ${esc(sizeText)}` : ''} · Microsoft Online viewer</div>
+        <div class="rich-preview-controls">
+          <button type="button" class="action-chip" id="btnOfficeLocal" title="Back to the local preview">Local preview</button>
+          ${absPath ? `<button type="button" class="action-chip" id="btnPreviewOpenApp">Open in ${esc(variant.app)}</button>` : ''}
+        </div>
+      </div>
+      <div class="rich-pdf-stage" id="richPdfStage">
+        ${
+          on
+            ? `<div class="rich-media-fallback">Creating a temporary link and loading Microsoft’s viewer…</div>`
+            : `<div class="rich-office-card">
+                <div class="rich-office-title">Preview with Microsoft Online?</div>
+                <div class="rich-media-fallback">This makes <b>${esc(activeTab.name)}</b> available through a temporary public link (Cloudflare tunnel, about 10 minutes) so Microsoft’s server can download and render it. Microsoft may keep a cached copy for a while, and its viewer can refuse files over roughly 10 MB. Use it only for documents you are fine sharing.</div>
+                <div><button type="button" class="action-chip rich-office-open" id="btnMsGo">Continue</button> <button type="button" class="action-chip" id="btnMsCancel">Cancel</button></div>
+              </div>`
+        }
+      </div>
+    </div>
+  `;
+  const rerender = () => renderRichPreviewBody(activeTab, body, { openExternalUrl, openWithSystemApp, openRelativeLink });
+  const openAppBtn = body.querySelector('#btnPreviewOpenApp');
+  if (openAppBtn && absPath) openAppBtn.onclick = () => openWithSystemApp?.(absPath);
+  const back = () => {
+    ps.officeMs = '';
+    rerender();
+  };
+  body.querySelector('#btnOfficeLocal').onclick = back;
+  const cancel = body.querySelector('#btnMsCancel');
+  if (cancel) cancel.onclick = back;
+  const go = body.querySelector('#btnMsGo');
+  if (go) {
+    go.onclick = () => {
+      ps.officeMs = 'on';
+      rerender();
+    };
+  }
+  if (!on) return;
+
+  const stage = body.querySelector('#richPdfStage');
+  const token = Symbol('ms');
+  activeTab.pdfViewToken = token;
+  mountMicrosoftViewer(stage, activeTab.data?.officeShareUrl || '')
+    .then((viewer) => {
+      if (activeTab.pdfViewToken !== token || !stage.isConnected) viewer.destroy();
+      else activeTab.pdfViewer = viewer;
+    })
+    .catch((err) => {
+      if (activeTab.pdfViewToken !== token || !stage.isConnected) return;
+      stage.innerHTML = `<div class="rich-media-fallback">Microsoft preview unavailable (${esc(err?.message || 'unknown error')}).${absPath ? ` Use Open in ${esc(variant.app)} above.` : ''}</div>`;
+    });
+}
+
 export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWithSystemApp, openRelativeLink } = {}) {
   const kind = getPreviewKind(activeTab.relPath, activeTab.data);
   const content = activeTab.editContent ?? activeTab.editorText ?? activeTab.data?.content ?? '';
@@ -762,29 +1029,66 @@ export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWi
   const ps = activeTab.previewState;
 
   if (kind === 'pdf') {
-    const mediaUrl = activeTab.data?.mediaUrl || '';
+    renderPdfPreview(activeTab, body, ps, { openExternalUrl, openWithSystemApp, openRelativeLink });
+    return;
+  }
+
+  if (kind === 'office') {
+    const app = getOfficeApp(activeTab.relPath) || 'Office';
+    if (activeTab.data?.officeShareUrl && (ps.officeMs === 'consent' || ps.officeMs === 'on')) {
+      renderOfficeMicrosoft(
+        activeTab,
+        body,
+        ps,
+        { openExternalUrl, openWithSystemApp, openRelativeLink },
+        { app },
+      );
+      return;
+    }
+    if (activeTab.data?.officeRawUrl) {
+      // .docx: rendered in-process (no LibreOffice or network needed)
+      renderDocxPreview(activeTab, body, ps, { openExternalUrl, openWithSystemApp, openRelativeLink }, app);
+      return;
+    }
+    if (activeTab.data?.mediaUrl) {
+      renderPdfPreview(
+        activeTab,
+        body,
+        ps,
+        { openExternalUrl, openWithSystemApp, openRelativeLink },
+        { office: true, app, label: `${OFFICE_KIND_LABEL[app] || 'Office file'} · converted to PDF` },
+      );
+      return;
+    }
     const absPath =
       activeTab.workspace && activeTab.relPath ? `${activeTab.workspace}/${activeTab.relPath}` : '';
     const sizeText = formatBytes(activeTab.data?.size);
+    const label = OFFICE_KIND_LABEL[app] || 'Microsoft Office file';
     body.innerHTML = `
       <div class="rich-preview-shell">
         <div class="rich-preview-toolbar">
-          <div class="rich-preview-meta">${esc(activeTab.name)}${sizeText ? ` · ${esc(sizeText)}` : ''} · PDF</div>
+          <div class="rich-preview-meta">${esc(activeTab.name)}${sizeText ? ` · ${esc(sizeText)}` : ''} · ${esc(label)}</div>
           <div class="rich-preview-controls">
-            ${absPath ? `<button type="button" class="action-chip" id="btnPreviewOpenApp">Open in Default App</button>` : ''}
+            ${absPath ? `<button type="button" class="action-chip" id="btnPreviewOpenApp">Open in ${esc(app)}</button>` : ''}
           </div>
         </div>
-        <div class="rich-media-stage bg-dark" style="padding:0">
-          ${
-            mediaUrl
-              ? `<embed id="richPdfFrame" class="rich-pdf-frame" type="application/pdf" src="${esc(mediaUrl)}" />`
-              : `<div class="rich-media-fallback">${activeTab.remote ? 'PDF stream unavailable (download it from the SFTP pane).' : `Inline PDF stream unavailable.${absPath ? ' Use Open in Default App above.' : ''}`}</div>`
-          }
+        <div class="rich-media-stage bg-dark">
+          <div class="rich-office-card">
+            <div class="rich-office-title">${esc(activeTab.name)}</div>
+            <div class="rich-office-sub">${esc(label)}${sizeText ? ` · ${esc(sizeText)}` : ''}</div>
+            ${
+              absPath
+                ? `<button type="button" class="action-chip rich-office-open" id="btnOfficeOpen">Open in ${esc(app)}</button><div class="rich-media-fallback">Opens in your installed Microsoft ${esc(app)} (or the default app for this file type).</div>`
+                : `<div class="rich-media-fallback">${activeTab.remote ? 'Download this file from the SFTP pane to open it in Microsoft ' + esc(app) + '.' : 'Preview unavailable for this file.'}</div>`
+            }
+          </div>
         </div>
       </div>
     `;
     const openAppBtn = body.querySelector('#btnPreviewOpenApp');
     if (openAppBtn && absPath) openAppBtn.onclick = () => openWithSystemApp?.(absPath);
+    const openBig = body.querySelector('#btnOfficeOpen');
+    if (openBig && absPath) openBig.onclick = () => openWithSystemApp?.(absPath);
     return;
   }
 
@@ -953,7 +1257,7 @@ export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWi
   }
 
   if (kind === 'markdown') {
-    body.innerHTML = `<article class="rich-doc-shell scroller"><div class="md-doc">${renderMarkdownHtml(content)}</div></article>`;
+    body.innerHTML = `<article class="rich-doc-shell scroller"><div class="md-doc">${renderMarkdownHtml(content, { sourceLines: true })}</div></article>`;
     body.onclick = (e) => {
       const link = e.target.closest('a[data-md-link]');
       if (link) {
@@ -968,6 +1272,89 @@ export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWi
       }
     };
   }
+}
+
+// ---- Split Preview Scroll Mapping ----
+
+export function collectPreviewLineMarkers(scroller) {
+  if (!scroller) return [];
+  const scrollerRect = scroller.getBoundingClientRect();
+  const baseTop = scroller.scrollTop - scrollerRect.top;
+  const markers = [];
+  let lastLine = 0;
+  let lastTop = 0;
+  for (const el of scroller.querySelectorAll('[data-md-line]')) {
+    const line = Number(el.dataset.mdLine);
+    if (!Number.isFinite(line) || line <= lastLine) continue;
+    const top = Math.max(lastTop, el.getBoundingClientRect().top + baseTop);
+    markers.push({ line, top });
+    lastLine = line;
+    lastTop = top;
+  }
+  return markers;
+}
+
+function buildScrollAnchors(markers, maxPreviewScroll, lineCount) {
+  const anchors = [{ line: 1, top: 0 }];
+  for (const m of markers) {
+    if (m.line <= 1) continue;
+    anchors.push(m);
+  }
+  const last = anchors[anchors.length - 1];
+  anchors.push({
+    line: Math.max((lineCount || 1) + 1, last.line + 1),
+    top: Math.max(last.top, maxPreviewScroll),
+  });
+  return anchors;
+}
+
+/** Maps editor scroll state to preview scrollTop using source-line markers when available. */
+export function computePreviewScrollTop({
+  scrollTop = 0,
+  maxScrollTop = 0,
+  exactLine = 1,
+  lineCount = 1,
+  markers = [],
+  maxPreviewScroll = 0,
+}) {
+  if (maxPreviewScroll <= 0 || scrollTop <= 0) return 0;
+  if (maxScrollTop > 0 && scrollTop >= maxScrollTop - 1) return maxPreviewScroll;
+  if (!markers.length) {
+    const ratio = maxScrollTop > 0 ? scrollTop / maxScrollTop : 0;
+    return Math.max(0, Math.min(maxPreviewScroll, ratio * maxPreviewScroll));
+  }
+  const anchors = buildScrollAnchors(markers, maxPreviewScroll, lineCount);
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const a = anchors[i];
+    const b = anchors[i + 1];
+    if (exactLine <= b.line || i === anchors.length - 2) {
+      const t = b.line > a.line ? Math.max(0, Math.min(1, (exactLine - a.line) / (b.line - a.line))) : 0;
+      return Math.max(0, Math.min(maxPreviewScroll, a.top + t * (b.top - a.top)));
+    }
+  }
+  return maxPreviewScroll;
+}
+
+/** Inverse mapping: maps preview scrollTop back to an editor fractional line and ratio. */
+export function computeEditorScrollTarget({
+  previewScrollTop = 0,
+  maxPreviewScroll = 0,
+  lineCount = 1,
+  markers = [],
+}) {
+  if (previewScrollTop <= 0) return { exactLine: markers.length ? 1 : null, ratio: 0 };
+  const ratio = maxPreviewScroll > 0 ? Math.max(0, Math.min(1, previewScrollTop / maxPreviewScroll)) : 0;
+  if (!markers.length) return { exactLine: null, ratio };
+  const anchors = buildScrollAnchors(markers, maxPreviewScroll, lineCount);
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const a = anchors[i];
+    const b = anchors[i + 1];
+    if (previewScrollTop <= b.top || i === anchors.length - 2) {
+      const t = b.top > a.top ? Math.max(0, Math.min(1, (previewScrollTop - a.top) / (b.top - a.top))) : 0;
+      return { exactLine: a.line + t * (b.line - a.line), ratio };
+    }
+  }
+  return { exactLine: lineCount, ratio };
 }
 
 function bindMediaToolbar(body, activeTab, rerender) {

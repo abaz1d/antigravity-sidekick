@@ -118,13 +118,60 @@ async function buildEditorPayload() {
   return { b64: gzipSync(payload, { level: 9 }).toString('base64'), rawKb: payload.length / 1024 };
 }
 
+// ---- PDF viewer payload (pdf.js parser + in-process worker), unpacked on first PDF open ----
+// No Web Worker: pdf.js falls back to a "fake worker" when globalThis.pdfjsWorker is present, which keeps
+// the viewer independent of the host's worker/blob CSP. Legacy build for the widest WebView support.
+async function buildPdfPayload() {
+  const entry = [
+    "import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.min.mjs';",
+    "import { WorkerMessageHandler } from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs';",
+    'globalThis.pdfjsWorker = { WorkerMessageHandler };',
+    'globalThis.__skPdfjs = pdfjs;',
+  ].join('\n');
+  const res = await esbuild.build({
+    stdin: { contents: entry, resolveDir: root, sourcefile: 'pdf-entry.js', loader: 'js' },
+    bundle: true,
+    minify: true,
+    format: 'iife',
+    target: ['es2022'],
+    write: false,
+    logLevel: 'error',
+    legalComments: 'none',
+  });
+  const js = res.outputFiles[0].text;
+  return { b64: gzipSync(js, { level: 9 }).toString('base64'), rawKb: js.length / 1024 };
+}
+
+async function buildDocxPayload() {
+  const entry = [
+    "import * as docx from 'docx-preview';",
+    'globalThis.__skDocx = docx;',
+  ].join('\n');
+  const res = await esbuild.build({
+    stdin: { contents: entry, resolveDir: root, sourcefile: 'docx-entry.js', loader: 'js' },
+    bundle: true,
+    minify: true,
+    format: 'iife',
+    platform: 'browser',
+    target: ['es2022'],
+    write: false,
+    logLevel: 'error',
+    legalComments: 'none',
+  });
+  const js = res.outputFiles[0].text;
+  return { b64: gzipSync(js, { level: 9 }).toString('base64'), rawKb: js.length / 1024 };
+}
+
 const editorPayload = await buildEditorPayload();
+const pdfPayload = await buildPdfPayload();
+const docxPayload = await buildDocxPayload();
 const htmlWithEditor = html.replace(
   '<!--__MONACO_PAYLOAD__-->',
-  () => `<script type="text/plain" id="skMonacoPayload">${editorPayload.b64}</script>`,
+  () =>
+    `<script type="text/plain" id="skMonacoPayload">${editorPayload.b64}</script>\n<script type="text/plain" id="skPdfPayload">${pdfPayload.b64}</script>\n<script type="text/plain" id="skDocxPayload">${docxPayload.b64}</script>`,
 );
 
 const outFile = join(distDir, 'app.html');
 writeFileSync(outFile, htmlWithEditor, 'utf-8');
 const kb = (Buffer.byteLength(htmlWithEditor, 'utf-8') / 1024).toFixed(1);
-console.log(`Built ${outFile} (${kb} KB; editor payload ${(editorPayload.b64.length / 1024).toFixed(0)} KB packed, ${editorPayload.rawKb.toFixed(0)} KB unpacked on first file open)`);
+console.log(`Built ${outFile} (${kb} KB; editor payload ${(editorPayload.b64.length / 1024).toFixed(0)} KB packed, ${editorPayload.rawKb.toFixed(0)} KB unpacked on first file open; PDF payload ${(pdfPayload.b64.length / 1024).toFixed(0)} KB packed, ${pdfPayload.rawKb.toFixed(0)} KB unpacked on first PDF open; Word payload ${(docxPayload.b64.length / 1024).toFixed(0)} KB packed, ${docxPayload.rawKb.toFixed(0)} KB unpacked on first .docx open)`);
