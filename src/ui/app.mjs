@@ -801,7 +801,10 @@ let dbQuerySeq = 1;
 
 function openDbTableTabInWorkbench(conn, tableObj) {
   const schema = tableObj.schema || (conn.driver === 'sqlite' ? 'main' : 'public');
-  const key = `db-table:${conn.id}:${schema}:${tableObj.name}`;
+  const database = tableObj.database || '';
+  const key = database
+    ? `db-table:${conn.id}:${database}:${schema}:${tableObj.name}`
+    : `db-table:${conn.id}:${schema}:${tableObj.name}`;
   let tab = state.tabs.find((t) => t.key === key);
   if (!tab) {
     tab = {
@@ -809,13 +812,14 @@ function openDbTableTabInWorkbench(conn, tableObj) {
       kind: 'db-table',
       workspace: conn.source === 'saved' ? null : conn.workspace || state.workspace,
       workspaceName: conn.label,
-      relPath: `${schema}.${tableObj.name}`,
+      relPath: database ? `${database}.${schema}.${tableObj.name}` : `${schema}.${tableObj.name}`,
       name: tableObj.name,
       db: {
         connId: conn.id,
         connLabel: conn.label,
         connSnapshot: conn,
         driver: conn.driver,
+        ...(database ? { database } : {}),
         schema,
         table: tableObj.name,
         limit: settingsCtrl.getSettings().dbQueryLimit || 100,
@@ -849,8 +853,15 @@ function dbQueryTabTitle(conn, mode, driver) {
 
 function openDbQueryTabInWorkbench(conn, initialSql = '', opts = {}) {
   const mode = opts?.mode === 'monitor' ? 'monitor' : opts?.mode === 'info' ? 'info' : opts?.mode === 'erd' ? 'erd' : 'query';
+  const database = opts?.database || (conn.driver === 'postgres' ? conn.database || '' : '');
   if (mode === 'info' || mode === 'erd') {
-    const existing = state.tabs.find((t) => t.kind === 'db-query' && t.dbQuery?.connId === conn.id && t.dbQuery?.mode === mode);
+    const existing = state.tabs.find(
+      (t) =>
+        t.kind === 'db-query' &&
+        t.dbQuery?.connId === conn.id &&
+        t.dbQuery?.mode === mode &&
+        (mode !== 'erd' || (t.dbQuery?.database || '') === database),
+    );
     if (existing) {
       state.activeTabKey = existing.key;
       renderAll();
@@ -864,12 +875,13 @@ function openDbQueryTabInWorkbench(conn, initialSql = '', opts = {}) {
     kind: 'db-query',
     workspace: conn.source === 'saved' ? null : conn.workspace || state.workspace,
     workspaceName: conn.label,
-    relPath: title.relPath,
-    name: title.name,
+    relPath: mode === 'erd' && database ? `${title.relPath} (${database})` : title.relPath,
+    name: mode === 'erd' && database ? `${title.name} (${database})` : title.name,
     dbQuery: {
       connId: conn.id,
       connLabel: conn.label,
       driver: conn.driver,
+      ...(database ? { database } : {}),
       mode,
       sql: initialSql,
       limit: conn.driver === 'mongodb' ? 50 : settingsCtrl.getSettings().dbQueryLimit || 100,
@@ -1403,17 +1415,19 @@ function buildRestoredTab(entry, nextWorkspaces) {
   }
   if (entry.kind === 'db-table' && entry.connId && entry.table) {
     const schema = entry.schema || (entry.driver === 'sqlite' ? 'main' : 'public');
+    const database = entry.database || '';
     return {
-      key: `db-table:${entry.connId}:${schema}:${entry.table}`,
+      key: database ? `db-table:${entry.connId}:${database}:${schema}:${entry.table}` : `db-table:${entry.connId}:${schema}:${entry.table}`,
       kind: 'db-table',
       workspace: entry.workspace || null,
       workspaceName: entry.connLabel || 'DB',
-      relPath: `${schema}.${entry.table}`,
+      relPath: database ? `${database}.${schema}.${entry.table}` : `${schema}.${entry.table}`,
       name: entry.table,
       db: {
         connId: entry.connId,
         connLabel: entry.connLabel || entry.connId,
         driver: entry.driver || '',
+        ...(database ? { database } : {}),
         schema,
         table: entry.table,
         limit: entry.limit || settingsCtrl.getSettings().dbQueryLimit || 100,
@@ -1447,6 +1461,7 @@ function buildRestoredTab(entry, nextWorkspaces) {
         connId: entry.connId,
         connLabel: label,
         driver: entry.driver || '',
+        ...(entry.database ? { database: entry.database } : {}),
         mode: restoredMode,
         ...(entry.mongoDb ? { mongoDb: entry.mongoDb } : {}),
         ...(entry.editorHeight ? { editorHeight: entry.editorHeight } : {}),
@@ -1699,6 +1714,7 @@ function serializeTabForSession(t) {
       connId: t.db.connId,
       connLabel: t.db.connLabel || t.workspaceName,
       driver: t.db.driver,
+      ...(t.db.database ? { database: t.db.database } : {}),
       schema: t.db.schema,
       table: t.db.table,
       ...(t.workspace ? { workspace: t.workspace } : {}),
@@ -1717,6 +1733,7 @@ function serializeTabForSession(t) {
       connId: t.dbQuery.connId,
       connLabel: t.dbQuery.connLabel || t.workspaceName,
       driver: t.dbQuery.driver,
+      ...(t.dbQuery.database ? { database: t.dbQuery.database } : {}),
       ...(t.workspace ? { workspace: t.workspace } : {}),
       ...(t.dbQuery.sql ? { sql: t.dbQuery.sql } : {}),
       ...(t.dbQuery.mode === 'info' ? { mode: 'info' } : {}),

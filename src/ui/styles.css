@@ -5167,7 +5167,7 @@ textarea:focus-visible,
 }
 
 .db-table-filter-wrap {
-  padding: 4px 10px 4px 24px;
+  padding: 4px 10px 4px 18px;
 }
 
 .db-table-filter {
@@ -8971,7 +8971,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   margin: 4px 8px;
 }
 .db-tree-indent {
-  padding-left: 30px !important;
+  padding-left: 48px !important;
 }
 .db-redis-db-btn {
   display: inline-flex;
@@ -9305,22 +9305,34 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .db-mongo-db-row {
   display: flex;
   align-items: center;
-  padding: 0 !important;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px 0 0 !important;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--sk-text-bright);
 }
 .db-mongo-db-main {
   flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   height: 100%;
-  padding-left: 14px;
+  padding-left: 18px;
+  font: inherit;
   color: inherit;
   text-align: left;
+  cursor: pointer;
+}
+.db-mongo-db-row .db-row-hint {
+  font-weight: 400;
 }
 .db-mongo-db-actions {
   display: none;
-  padding-right: 6px;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
 }
 .db-mongo-db-row:hover .db-mongo-db-actions,
 .db-mongo-db-row:focus-within .db-mongo-db-actions {

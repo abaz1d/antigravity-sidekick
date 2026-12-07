@@ -4006,14 +4006,14 @@ export function createSidekickServer(
           const res = await dbManager.listTables(args.connId || '', ws, {
             pattern: args.pattern,
             maxKeys: args.maxKeys,
-            database: args.mongoDb || '',
+            database: args.database || args.mongoDb || '',
           });
           return okResult(`Loaded ${res.tables.length} table(s)`, res);
         }
         if (args.action === 'table_schema') {
           const res = await dbManager.getTableSchema(
             args.connId || '',
-            { schema: args.schema || 'public', table: args.table || '' },
+            { database: args.database || '', schema: args.schema || 'public', table: args.table || '' },
             ws,
           );
           return okResult(`Loaded ${res.columns.length} column(s) for ${res.table}`, res);
@@ -4022,6 +4022,7 @@ export function createSidekickServer(
           const res = await dbManager.previewTable(
             args.connId || '',
             {
+              database: args.database || '',
               schema: args.schema || 'public',
               table: args.table || '',
               limit: args.limit,
@@ -4039,7 +4040,13 @@ export function createSidekickServer(
         }
         if (args.action === 'run_query' || args.action === 'run_script') {
           const t0 = Date.now();
-          const params = { sql: args.sql || '', limit: args.limit, readOnly: Boolean(args.readOnly), mongoDb: args.mongoDb || '' };
+          const params = {
+            sql: args.sql || '',
+            limit: args.limit,
+            readOnly: Boolean(args.readOnly),
+            mongoDb: args.mongoDb || '',
+            database: args.database || '',
+          };
           try {
             const res =
               args.action === 'run_script'
@@ -4052,25 +4059,25 @@ export function createSidekickServer(
               durationMs: res.durationMs,
               rows: res.results ? res.results.length : (res.rowCount ?? null),
               error: failed?.error,
-              db: args.mongoDb || res.db || null,
+              db: args.database || args.mongoDb || res.database || res.db || null,
             });
             return okResult(
               args.action === 'run_script' ? `Ran ${res.results.length} of ${res.statements} statement(s) (${res.durationMs} ms)` : `Query ${res.command} (${res.durationMs} ms)`,
               res,
             );
           } catch (err) {
-            dbHistory.add(args.connId || '', { sql: args.sql, ok: false, durationMs: Date.now() - t0, error: err.message, db: args.mongoDb || null });
+            dbHistory.add(args.connId || '', { sql: args.sql, ok: false, durationMs: Date.now() - t0, error: err.message, db: args.database || args.mongoDb || null });
             throw err;
           }
         }
         if (args.action === 'table_structure') {
-          const res = await dbManager.getTableStructure(args.connId || '', { schema: args.schema || 'public', table: args.table || '' }, ws);
+          const res = await dbManager.getTableStructure(args.connId || '', { database: args.database || '', schema: args.schema || 'public', table: args.table || '' }, ws);
           return okResult(`Loaded structure of ${res.table}`, res);
         }
         if (args.action === 'table_action') {
           const res = await dbManager.tableAction(
             args.connId || '',
-            { op: args.op || '', schema: args.schema || 'public', table: args.table || '', kind: args.kind || 'table', cascade: Boolean(args.cascade) },
+            { op: args.op || '', database: args.database || '', schema: args.schema || 'public', table: args.table || '', kind: args.kind || 'table', cascade: Boolean(args.cascade) },
             ws,
           );
           return okResult(`${res.op} ${res.table} completed`, res);
@@ -4078,7 +4085,7 @@ export function createSidekickServer(
         if (args.action === 'apply_changes') {
           const res = await dbManager.applyChanges(
             args.connId || '',
-            { schema: args.schema || 'public', table: args.table || '', changes: args.changes || [] },
+            { database: args.database || '', schema: args.schema || 'public', table: args.table || '', changes: args.changes || [] },
             ws,
           );
           return okResult(`Saved ${res.affected} row(s) in ${res.table}`, res);
@@ -4143,6 +4150,7 @@ export function createSidekickServer(
           const res = await dbManager.updateCell(
             args.connId || '',
             {
+              database: args.database || '',
               schema: args.schema || 'public',
               table: args.table || '',
               column: args.column || '',
@@ -4158,6 +4166,7 @@ export function createSidekickServer(
           const res = await dbManager.updateRow(
             args.connId || '',
             {
+              database: args.database || '',
               schema: args.schema || 'public',
               table: args.table || '',
               values: args.values || {},
@@ -4170,7 +4179,7 @@ export function createSidekickServer(
         if (args.action === 'insert_row') {
           const res = await dbManager.insertRow(
             args.connId || '',
-            { schema: args.schema || 'public', table: args.table || '', values: args.values || {} },
+            { database: args.database || '', schema: args.schema || 'public', table: args.table || '', values: args.values || {} },
             ws,
           );
           return okResult(`Inserted ${res.affected} row(s) into ${res.table}`, res);
@@ -4178,7 +4187,7 @@ export function createSidekickServer(
         if (args.action === 'delete_rows') {
           const res = await dbManager.deleteRows(
             args.connId || '',
-            { table: args.table || '', schema: args.schema || 'public', pkFilters: args.pkFilters || [] },
+            { database: args.database || '', table: args.table || '', schema: args.schema || 'public', pkFilters: args.pkFilters || [] },
             ws,
           );
           return okResult(`Deleted ${res.affected} row(s) from ${res.table}`, res);
@@ -4218,13 +4227,13 @@ export function createSidekickServer(
           const fmt = args.format === 'json' ? 'json' : 'csv';
           const res = await dbManager.importTableRows(
             args.connId || '',
-            { schema: args.schema || 'public', table: args.table || '', format: fmt, rawText: args.rawText || '' },
+            { database: args.database || '', schema: args.schema || 'public', table: args.table || '', format: fmt, rawText: args.rawText || '' },
             ws,
           );
           return okResult(`Imported ${res.inserted} row(s) into ${res.table}`, res);
         }
         if (args.action === 'schema_diagram') {
-          const res = await dbManager.getSchemaDiagram(args.connId || '', { schema: args.schema || '' }, ws);
+          const res = await dbManager.getSchemaDiagram(args.connId || '', { database: args.database || '', schema: args.schema || '' }, ws);
           return okResult(`Generated ER diagram (${res.tableCount} tables)`, res);
         }
         if (args.action === 'disconnect') {
@@ -4438,6 +4447,7 @@ export function createSidekickServer(
         orderBy: z.string().optional(),
         orderDir: z.enum(['ASC', 'DESC']).optional(),
         sql: z.string().optional().describe('Read-only SQL query (SELECT/WITH/SHOW/EXPLAIN/DESCRIBE), read-only mongosh command (e.g. db.users.find({ active: true }).limit(20)) or read-only Redis command.'),
+        database: z.string().optional().describe('Target PostgreSQL database (defaults to the connection database).'),
         mongoDb: z.string().optional().describe('MongoDB database for run_query (defaults to the connection database).'),
       },
     },
@@ -4453,13 +4463,13 @@ export function createSidekickServer(
           return modelResult(`Found ${data.connections.length} database connection(s)`, data);
         }
         if (args.action === 'list_tables') {
-          const res = await dbManager.listTables(args.connId || '', ws);
+          const res = await dbManager.listTables(args.connId || '', ws, { database: args.database || '' });
           return modelResult(`Loaded ${res.tables.length} table(s)/key(s)`, res);
         }
         if (args.action === 'table_schema') {
           const res = await dbManager.getTableSchema(
             args.connId || '',
-            { schema: args.schema || 'public', table: args.table || '' },
+            { database: args.database || '', schema: args.schema || 'public', table: args.table || '' },
             ws,
           );
           return modelResult(`Schema for ${res.table} (${res.columns.length} columns)`, res);
@@ -4467,7 +4477,7 @@ export function createSidekickServer(
         if (args.action === 'table_structure') {
           const res = await dbManager.getTableStructure(
             args.connId || '',
-            { schema: args.schema || 'public', table: args.table || '' },
+            { database: args.database || '', schema: args.schema || 'public', table: args.table || '' },
             ws,
           );
           return modelResult(`Structure for ${res.table}`, res);
@@ -4476,6 +4486,7 @@ export function createSidekickServer(
           const res = await dbManager.previewTable(
             args.connId || '',
             {
+              database: args.database || '',
               schema: args.schema || 'public',
               table: args.table || '',
               limit: args.limit ?? 50,

@@ -1731,6 +1731,33 @@ export class DbManager {
     return this._sqliteMod;
   }
 
+  _isConnConnected(connId) {
+    if (this.activeClients.has(connId)) return true;
+    for (const entry of this.activeClients.values()) {
+      if (entry.baseConnId === connId) return true;
+    }
+    return false;
+  }
+
+  _pgDbName(conn, database = '') {
+    return String(database || '').trim() || conn.database || 'postgres';
+  }
+
+  _pgClientKey(conn, dbName) {
+    const defDb = this._pgDbName(conn);
+    return dbName === defDb ? conn.id : `${conn.id}\0pg\0${dbName}`;
+  }
+
+  _closeTunnelIfUnused(tunnel) {
+    if (!tunnel) return;
+    for (const entry of this.activeClients.values()) {
+      if (entry.tunnel === tunnel) return;
+    }
+    try {
+      tunnel.close();
+    } catch {}
+  }
+
   listConnections(workspaces = []) {
     const discovered = discoverWorkspaceConnections(workspaces);
     this.envCache.clear();
@@ -1743,7 +1770,7 @@ export class DbManager {
       return {
         ...c,
         ...(override !== undefined ? { database: override, configuredDatabase: c.database } : {}),
-        connected: this.activeClients.has(c.id),
+        connected: this._isConnConnected(c.id),
       };
     };
     const all = [
@@ -1977,29 +2004,45 @@ export class DbManager {
     return client;
   }
 
-  async _getPgClient(conn) {
-    return this._connectDedup(conn.id, 'postgres', (e) => !e.broken, async () => {
-      const tunnel = await this._openSshTunnel(conn);
+  async _acquirePgTunnel(conn) {
+    for (const entry of this.activeClients.values()) {
+      if (entry.baseConnId === conn.id && entry.tunnel && !entry.tunnel.closed()) {
+        return entry.tunnel;
+      }
+    }
+    return this._openSshTunnel(conn);
+  }
+
+  async _getPgClient(conn, database = '') {
+    const dbName = this._pgDbName(conn, database);
+    const cacheKey = this._pgClientKey(conn, dbName);
+    return this._connectDedup(cacheKey, 'postgres', (e) => !e.broken, async () => {
+      const tunnel = await this._acquirePgTunnel(conn);
       let client;
       try {
-        client = await this._openPgClient(this._tunneledConn(conn, tunnel));
+        client = await this._openPgClient(this._tunneledConn({ ...conn, database: dbName }, tunnel));
       } catch (err) {
-        tunnel?.close();
+        this._closeTunnelIfUnused(tunnel);
         throw err;
       }
-      const entry = { driver: 'postgres', client, tunnel, timer: null, broken: false, connectedAt: Date.now() };
-      client.on('error', () => {
+      const entry = {
+        baseConnId: conn.id,
+        database: dbName,
+        driver: 'postgres',
+        client,
+        tunnel,
+        timer: null,
+        broken: false,
+        connectedAt: Date.now(),
+      };
+      const drop = () => {
         entry.broken = true;
-        if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
+        if (this.activeClients.get(cacheKey) === entry) this.activeClients.delete(cacheKey);
         if (entry.timer) clearTimeout(entry.timer);
-        tunnel?.close();
-      });
-      client.on('end', () => {
-        entry.broken = true;
-        if (this.activeClients.get(conn.id) === entry) this.activeClients.delete(conn.id);
-        if (entry.timer) clearTimeout(entry.timer);
-        tunnel?.close();
-      });
+        this._closeTunnelIfUnused(tunnel);
+      };
+      client.on('error', drop);
+      client.on('end', drop);
       return entry;
     });
   }
@@ -2157,21 +2200,26 @@ export class DbManager {
     for (const [sid, mon] of this._redisMonitors) {
       if (mon.connId === connId) this.stopRedisMonitor(sid);
     }
-    const entry = this.activeClients.get(connId);
-    if (!entry) return { disconnected: false };
-    this.activeClients.delete(connId);
-    if (entry.timer) clearTimeout(entry.timer);
-    try {
-      if (entry.driver === 'postgres' || entry.driver === 'mysql') await entry.client.end();
-      else if (entry.driver === 'mongodb') await entry.client.close();
-      else if (entry.driver === 'sqlite' || entry.driver === 'redis') entry.client.close();
-    } catch {
-      // Ignore close errors
-    } finally {
-      try {
-        entry.tunnel?.close();
-      } catch {}
+    const keys = [];
+    for (const [key, entry] of this.activeClients) {
+      if (key === connId || entry.baseConnId === connId) keys.push([key, entry]);
     }
+    if (!keys.length) return { disconnected: false };
+    for (const [key] of keys) this.activeClients.delete(key);
+    await Promise.all(
+      keys.map(async ([, entry]) => {
+        if (entry.timer) clearTimeout(entry.timer);
+        try {
+          if (entry.driver === 'postgres' || entry.driver === 'mysql') await entry.client.end();
+          else if (entry.driver === 'mongodb') await entry.client.close();
+          else if (entry.driver === 'sqlite' || entry.driver === 'redis') entry.client.close();
+        } catch {
+          // Ignore close errors
+        } finally {
+          this._closeTunnelIfUnused(entry.tunnel);
+        }
+      }),
+    );
     return { disconnected: true };
   }
 
@@ -2367,7 +2415,8 @@ export class DbManager {
     const t0 = Date.now();
     if (conn.driver === 'mongodb') return this._listMongoCollections(conn, { database, t0 });
     if (conn.driver === 'postgres') {
-      const client = await this._getPgClient(conn);
+      const targetDb = this._pgDbName(conn, database);
+      const client = await this._getPgClient(conn, targetDb);
       const res = await client.query(`
         SELECT
           t.table_schema AS schema,
@@ -2380,15 +2429,42 @@ export class DbManager {
         WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema')
         ORDER BY (CASE WHEN t.table_schema = 'public' THEN 0 ELSE 1 END), t.table_schema, t.table_type, t.table_name
       `);
+      const tables = res.rows.map((r) => ({
+        database: targetDb,
+        schema: r.schema,
+        name: r.name,
+        type: r.type === 'VIEW' ? 'view' : 'table',
+        approxRows: Number(r.approx_rows) >= 0 ? Number(r.approx_rows) : null,
+      }));
+      if (database) {
+        return { connId: conn.id, driver: 'postgres', database: targetDb, tables, durationMs: Date.now() - t0 };
+      }
+      let databases = [];
+      try {
+        const dbRes = await client.query(`
+          SELECT datname AS name, has_database_privilege(datname, 'CONNECT') AS can_connect
+          FROM pg_catalog.pg_database
+          WHERE NOT datistemplate
+          ORDER BY (datname = current_database()) DESC, datname
+        `);
+        databases = (dbRes.rows || []).map((d) => ({
+          name: String(d.name),
+          canConnect: d.can_connect !== false,
+          loaded: String(d.name) === targetDb,
+        }));
+      } catch {
+        // Fallback when pg_database is restricted (e.g. strict proxy / managed role)
+      }
+      if (!databases.some((d) => d.name === targetDb)) {
+        databases.unshift({ name: targetDb, canConnect: true, loaded: true });
+      }
       return {
         connId: conn.id,
         driver: 'postgres',
-        tables: res.rows.map((r) => ({
-          schema: r.schema,
-          name: r.name,
-          type: r.type === 'VIEW' ? 'view' : 'table',
-          approxRows: Number(r.approx_rows) >= 0 ? Number(r.approx_rows) : null,
-        })),
+        defaultDatabase: targetDb,
+        database: targetDb,
+        databases,
+        tables,
         durationMs: Date.now() - t0,
       };
     }
@@ -2510,12 +2586,12 @@ export class DbManager {
     };
   }
 
-  async _getTableSchemaForConn(conn, { schema = 'public', table }) {
+  async _getTableSchemaForConn(conn, { database = '', schema = 'public', table }) {
     const t0 = Date.now();
     if (conn.driver === 'mongodb') return this._mongoSchema(conn, { schema, table });
 
     if (conn.driver === 'postgres') {
-      const client = await this._getPgClient(conn);
+      const client = await this._getPgClient(conn, database);
       const targetSchema = schema || 'public';
       const colRes = await client.query(
         `
@@ -2649,15 +2725,16 @@ export class DbManager {
     return { connId: conn.id, schema: 'main', table, columns, durationMs: Date.now() - t0 };
   }
 
-  async getTableSchema(connId, { schema = 'public', table }, workspaces = []) {
+  async getTableSchema(connId, { database = '', schema = 'public', table }, workspaces = []) {
     if (!table) throw new Error('Table name is required.');
     const conn = this._resolveConnection(connId, workspaces);
-    return this._getTableSchemaForConn(conn, { schema, table });
+    return this._getTableSchemaForConn(conn, { database, schema, table });
   }
 
   async previewTable(
     connId,
     {
+      database = '',
       schema = 'public',
       table,
       limit = DEFAULT_PREVIEW_LIMIT,
@@ -2679,7 +2756,7 @@ export class DbManager {
     const safeDir = String(orderDir || 'ASC').toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
     const t0 = Date.now();
 
-    const schemaRes = await this._getTableSchemaForConn(conn, { schema, table });
+    const schemaRes = await this._getTableSchemaForConn(conn, { database, schema, table });
     const validCols = new Set(schemaRes.columns.map((c) => c.name));
     const orderClause =
       orderBy && validCols.has(orderBy)
@@ -2831,7 +2908,8 @@ export class DbManager {
     }
 
     if (conn.driver === 'postgres') {
-      const client = await this._getPgClient(conn);
+      const targetDb = this._pgDbName(conn, database);
+      const client = await this._getPgClient(conn, targetDb);
       const targetSchema = schema || 'public';
       const qualified = `${quoteIdent(targetSchema)}.${quoteIdent(table)}`;
       const ph = makePlaceholder('postgres');
@@ -2858,6 +2936,7 @@ export class DbManager {
       return {
         connId: conn.id,
         driver: 'postgres',
+        database: targetDb,
         schema: targetSchema,
         table,
         columns: colNames,
@@ -2928,9 +3007,9 @@ export class DbManager {
     };
   }
 
-  async _getEditContext(conn, { schema = 'public', table }) {
+  async _getEditContext(conn, { database = '', schema = 'public', table }) {
     if (!table) throw new Error('Table name is required.');
-    const schemaRes = await this._getTableSchemaForConn(conn, { schema, table });
+    const schemaRes = await this._getTableSchemaForConn(conn, { database, schema, table });
     if (!schemaRes.columns.length) {
       throw new Error(`Table "${table}" was not found or has no columns.`);
     }
@@ -2991,9 +3070,9 @@ export class DbManager {
     return out;
   }
 
-  async _execWrite(conn, sql, params, { returning = false } = {}) {
+  async _execWrite(conn, sql, params, { returning = false, database = '' } = {}) {
     if (conn.driver === 'postgres') {
-      const client = await this._getPgClient(conn);
+      const client = await this._getPgClient(conn, database);
       const res = await client.query(sql, params);
       return { affected: res.rowCount ?? 0, rows: res.rows || [] };
     }
@@ -3014,7 +3093,7 @@ export class DbManager {
 
   async updateCell(
     connId,
-    { schema = 'public', table, column, value, isNull = false, pkFilter = {} },
+    { database = '', schema = 'public', table, column, value, isNull = false, pkFilter = {} },
     workspaces = [],
   ) {
     if (!table) throw new Error('Table name is required.');
@@ -3064,7 +3143,7 @@ export class DbManager {
 
     const res = await this.updateRow(
       conn.id,
-      { schema, table, values: { [column]: isNull ? null : value }, pkFilter },
+      { database, schema, table, values: { [column]: isNull ? null : value }, pkFilter },
       workspaces,
     );
     const updatedRow = res.row || null;
@@ -3076,11 +3155,11 @@ export class DbManager {
     };
   }
 
-  async updateRow(connId, { schema = 'public', table, values = {}, pkFilter = {} }, workspaces = []) {
+  async updateRow(connId, { database = '', schema = 'public', table, values = {}, pkFilter = {} }, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
     this._assertWritable(conn, 'edit data');
     if (conn.driver === 'redis') throw new Error('Use updateCell for Redis keys.');
-    const ctx = { ...(await this._getEditContext(conn, { schema, table })), table };
+    const ctx = { ...(await this._getEditContext(conn, { database, schema, table })), table };
     const entries = this._normalizeValues(ctx, conn.driver, values);
     if (!entries.length) throw new Error('No column values to update.');
 
@@ -3096,7 +3175,7 @@ export class DbManager {
     params.push(...where.params);
     const returning = conn.driver !== 'mysql';
     const sql = `UPDATE ${ctx.qualified} SET ${setSql} WHERE ${where.sql}${returning ? ' RETURNING *' : ''}`;
-    const res = await this._execWrite(conn, sql, params, { returning });
+    const res = await this._execWrite(conn, sql, params, { returning, database });
     if (res.affected === 0) throw new Error(`No matching row found to update in "${table}".`);
     if (res.affected > 1) throw new Error(`Update touched ${res.affected} rows; expected exactly 1.`);
     return {
@@ -3109,7 +3188,7 @@ export class DbManager {
     };
   }
 
-  async insertRow(connId, { schema = 'public', table, values = {} }, workspaces = []) {
+  async insertRow(connId, { database = '', schema = 'public', table, values = {} }, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
     this._assertWritable(conn, 'insert rows');
 
@@ -3147,7 +3226,7 @@ export class DbManager {
       throw new Error(`Inserting into Redis key type "${keyType}" is not supported.`);
     }
 
-    const ctx = { ...(await this._getEditContext(conn, { schema, table })), table };
+    const ctx = { ...(await this._getEditContext(conn, { database, schema, table })), table };
     const entries = this._normalizeValues(ctx, conn.driver, values, { forInsert: true });
     const ph = makePlaceholder(conn.driver);
     const params = entries.map((e) => e.value);
@@ -3164,7 +3243,7 @@ export class DbManager {
       sql = `INSERT INTO ${ctx.qualified} (${cols}) VALUES (${vals})`;
     }
     if (returning) sql += ' RETURNING *';
-    const res = await this._execWrite(conn, sql, params, { returning });
+    const res = await this._execWrite(conn, sql, params, { returning, database });
     return {
       connId: conn.id,
       driver: conn.driver,
@@ -3176,7 +3255,7 @@ export class DbManager {
     };
   }
 
-  async deleteRows(connId, { schema = 'public', table, pkFilters = [] }, workspaces = []) {
+  async deleteRows(connId, { database = '', schema = 'public', table, pkFilters = [] }, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
     this._assertWritable(conn, 'delete rows');
     const list = Array.isArray(pkFilters) ? pkFilters : [];
@@ -3223,11 +3302,11 @@ export class DbManager {
       throw new Error(`Deleting rows from Redis key type "${keyType}" is not supported.`);
     }
 
-    const ctx = { ...(await this._getEditContext(conn, { schema, table })), table };
+    const ctx = { ...(await this._getEditContext(conn, { database, schema, table })), table };
     const ph = makePlaceholder(conn.driver);
     const where = this._buildPkWhere(ctx, conn.driver, list, ph);
     const sql = `DELETE FROM ${ctx.qualified} WHERE ${where.sql}`;
-    const res = await this._execWrite(conn, sql, where.params);
+    const res = await this._execWrite(conn, sql, where.params, { database });
     return {
       connId: conn.id,
       driver: conn.driver,
@@ -3307,7 +3386,7 @@ export class DbManager {
     throw new Error(`Unsupported Redis operation "${op}".`);
   }
 
-  async runQuery(connId, { sql, limit = DEFAULT_PREVIEW_LIMIT, readOnly = false, mongoDb = '' }, workspaces = []) {
+  async runQuery(connId, { sql, limit = DEFAULT_PREVIEW_LIMIT, readOnly = false, mongoDb = '', database = '' }, workspaces = []) {
     const trimmed = String(sql || '').trim();
     if (!trimmed) throw new Error('Query is empty.');
     const conn = this._resolveConnection(connId, workspaces);
@@ -3459,14 +3538,15 @@ export class DbManager {
     }
 
     if (conn.driver === 'postgres') {
+      const targetDb = this._pgDbName(conn, database);
       let roTunnel = null;
-      if (readOnly && conn.sshHostId) roTunnel = await this._openSshTunnel(conn);
+      if (readOnly && conn.sshHostId) roTunnel = await this._acquirePgTunnel(conn);
       const client = readOnly
-        ? await this._openPgClient(this._tunneledConn(conn, roTunnel)).catch((err) => {
-            roTunnel?.close();
+        ? await this._openPgClient(this._tunneledConn({ ...conn, database: targetDb }, roTunnel)).catch((err) => {
+            this._closeTunnelIfUnused(roTunnel);
             throw err;
           })
-        : await this._getPgClient(conn);
+        : await this._getPgClient(conn, targetDb);
       const stmts = splitSqlStatements(trimmed);
       let queryText = trimmed;
       let wrappedLimit = false;
@@ -3490,7 +3570,7 @@ export class DbManager {
       } finally {
         if (readOnly) {
           await client.end().catch(() => {});
-          roTunnel?.close();
+          this._closeTunnelIfUnused(roTunnel);
         }
       }
       // Multi-statement queries return an array of Result objects; show the last one
@@ -3502,6 +3582,7 @@ export class DbManager {
       return {
         connId: conn.id,
         driver: 'postgres',
+        database: targetDb,
         command: res.command || 'SQL',
         columns: colNames,
         rows: packed.rows,
@@ -3931,7 +4012,7 @@ export class DbManager {
   // SQL structure (indexes, foreign keys, DDL), table actions, scripts, staged edits
   // ---------------------------------------------------------------------------------------------------------------
 
-  async getTableStructure(connId, { schema = 'public', table }, workspaces = []) {
+  async getTableStructure(connId, { database = '', schema = 'public', table }, workspaces = []) {
     if (!table) throw new Error('Table name is required.');
     const conn = this._resolveConnection(connId, workspaces);
     const t0 = Date.now();
@@ -3942,15 +4023,15 @@ export class DbManager {
     if (conn.driver === 'redis') throw new Error('Structure is not available for Redis keys.');
     const out =
       conn.driver === 'postgres'
-        ? await this._pgStructure(conn, schema || 'public', table)
+        ? await this._pgStructure(conn, schema || 'public', table, database)
         : conn.driver === 'mysql'
           ? await this._mysqlStructure(conn, schema && schema !== 'public' ? schema : conn.database || '', table)
           : await this._sqliteStructure(conn, table);
     return { connId: conn.id, driver: conn.driver, table, ...out, durationMs: Date.now() - t0 };
   }
 
-  async _pgStructure(conn, schema, table) {
-    const client = await this._getPgClient(conn);
+  async _pgStructure(conn, schema, table, database = '') {
+    const client = await this._getPgClient(conn, database);
     const rel = await client.query(
       `SELECT c.oid, c.relkind, obj_description(c.oid, 'pg_class') AS comment,
               CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid, true) END AS viewdef,
@@ -4217,14 +4298,14 @@ export class DbManager {
   }
 
   /** count | truncate | drop for one table or view (SQL), keyed by identifiers so nothing is user-concatenated. */
-  async tableAction(connId, { op, schema = 'public', table, kind = 'table', cascade = false }, workspaces = []) {
+  async tableAction(connId, { op, database = '', schema = 'public', table, kind = 'table', cascade = false }, workspaces = []) {
     if (!table) throw new Error('Table name is required.');
     const conn = this._resolveConnection(connId, workspaces);
     if (conn.driver === 'redis' || conn.driver === 'mongodb') throw new Error('Use the key/collection actions for this connection.');
     const qualified = this._qualifiedFor(conn, schema, table);
     const t0 = Date.now();
     if (op === 'count') {
-      const res = await this.runQuery(conn.id, { sql: `SELECT COUNT(*) AS count FROM ${qualified}`, limit: 1, readOnly: true }, workspaces);
+      const res = await this.runQuery(conn.id, { sql: `SELECT COUNT(*) AS count FROM ${qualified}`, limit: 1, readOnly: true, database }, workspaces);
       return { connId: conn.id, op, table, count: Number(res.rows?.[0]?.[0] ?? 0), durationMs: Date.now() - t0 };
     }
     this._assertWritable(conn, `${op} ${table}`);
@@ -4238,13 +4319,13 @@ export class DbManager {
     } else {
       throw new Error(`Unsupported table action: ${op}`);
     }
-    const res = await this.runQuery(conn.id, { sql, limit: 1 }, workspaces);
+    const res = await this.runQuery(conn.id, { sql, limit: 1, database }, workspaces);
     return { connId: conn.id, op, table, sql, affected: res.rowCount ?? 0, durationMs: Date.now() - t0 };
   }
 
-  async _inTxn(conn, fn) {
+  async _inTxn(conn, fn, database = '') {
     if (conn.driver === 'postgres' || conn.driver === 'mysql') {
-      const client = conn.driver === 'postgres' ? await this._getPgClient(conn) : await this._getMysqlClient(conn);
+      const client = conn.driver === 'postgres' ? await this._getPgClient(conn, database) : await this._getMysqlClient(conn);
       await client.query(conn.driver === 'mysql' ? 'START TRANSACTION' : 'BEGIN');
       try {
         const out = await fn();
@@ -4273,26 +4354,30 @@ export class DbManager {
   }
 
   /** Apply staged grid edits (many cells across rows) in one transaction: all of them or none. */
-  async applyChanges(connId, { schema = 'public', table, changes = [] }, workspaces = []) {
+  async applyChanges(connId, { database = '', schema = 'public', table, changes = [] }, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
     if (conn.driver === 'redis' || conn.driver === 'mongodb') throw new Error('Staged edits are only available for SQL tables.');
     this._assertWritable(conn, 'save changes');
     if (!Array.isArray(changes) || !changes.length) throw new Error('No changes to save.');
     if (changes.length > MAX_MUTATION_ROWS) throw new Error(`At most ${MAX_MUTATION_ROWS} rows can be saved at once.`);
     const t0 = Date.now();
-    const rows = await this._inTxn(conn, async () => {
-      const out = [];
-      for (const ch of changes) {
-        const r = await this.updateRow(conn.id, { schema, table, values: ch.values || {}, pkFilter: ch.pkFilter || {} }, workspaces);
-        out.push(r.row);
-      }
-      return out;
-    });
+    const rows = await this._inTxn(
+      conn,
+      async () => {
+        const out = [];
+        for (const ch of changes) {
+          const r = await this.updateRow(conn.id, { database, schema, table, values: ch.values || {}, pkFilter: ch.pkFilter || {} }, workspaces);
+          out.push(r.row);
+        }
+        return out;
+      },
+      database,
+    );
     return { connId: conn.id, driver: conn.driver, table, affected: rows.length, rows, durationMs: Date.now() - t0 };
   }
 
   /** Run several statements in order and return one result per statement (stops at the first error). */
-  async runScript(connId, { sql, limit = DEFAULT_PREVIEW_LIMIT, readOnly = false, mongoDb = '' }, workspaces = []) {
+  async runScript(connId, { sql, limit = DEFAULT_PREVIEW_LIMIT, readOnly = false, mongoDb = '', database = '' }, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
     const text = String(sql || '').trim();
     if (!text) throw new Error('Query is empty.');
@@ -4309,7 +4394,7 @@ export class DbManager {
     let db = mongoDb;
     for (const stmt of stmts) {
       try {
-        const res = await this.runQuery(conn.id, { sql: stmt, limit, readOnly, mongoDb: db }, workspaces);
+        const res = await this.runQuery(conn.id, { sql: stmt, limit, readOnly, mongoDb: db, database }, workspaces);
         if (res.useDb) db = res.useDb;
         results.push({ ...res, statement: stmt });
       } catch (err) {
@@ -4439,7 +4524,7 @@ export class DbManager {
     };
   }
 
-  async importTableRows(connId, { schema = 'public', table, format = 'csv', rawText = '' }, workspaces = []) {
+  async importTableRows(connId, { database = '', schema = 'public', table, format = 'csv', rawText = '' }, workspaces = []) {
     if (!table) throw new Error('Table name is required.');
     const conn = this._resolveConnection(connId, workspaces);
     if (conn.driver === 'redis' || conn.driver === 'mongodb') {
@@ -4447,7 +4532,7 @@ export class DbManager {
     }
     this._assertWritable(conn, 'import rows');
     const parsed = parseSqlImportData(format, rawText);
-    const ctx = { ...(await this._getEditContext(conn, { schema, table })), table };
+    const ctx = { ...(await this._getEditContext(conn, { database, schema, table })), table };
     const colByLower = new Map(ctx.schemaRes.columns.map((c) => [c.name.toLowerCase(), c]));
     const matchedCols = [];
     for (const srcCol of parsed.columns) {
@@ -4461,30 +4546,34 @@ export class DbManager {
     }
 
     const t0 = Date.now();
-    const inserted = await this._inTxn(conn, async () => {
-      let count = 0;
-      for (const rowObj of parsed.rows) {
-        const ph = makePlaceholder(conn.driver);
-        const colNames = [];
-        const params = [];
-        for (const { srcCol, col } of matchedCols) {
-          if (!(srcCol in rowObj)) continue;
-          const rawVal = rowObj[srcCol];
-          colNames.push(ctx.q(col.name));
-          params.push(
-            rawVal === null || rawVal === undefined || (rawVal === '' && col.nullable)
-              ? null
-              : coerceValueForColumn(col, rawVal, conn.driver),
-          );
+    const inserted = await this._inTxn(
+      conn,
+      async () => {
+        let count = 0;
+        for (const rowObj of parsed.rows) {
+          const ph = makePlaceholder(conn.driver);
+          const colNames = [];
+          const params = [];
+          for (const { srcCol, col } of matchedCols) {
+            if (!(srcCol in rowObj)) continue;
+            const rawVal = rowObj[srcCol];
+            colNames.push(ctx.q(col.name));
+            params.push(
+              rawVal === null || rawVal === undefined || (rawVal === '' && col.nullable)
+                ? null
+                : coerceValueForColumn(col, rawVal, conn.driver),
+            );
+          }
+          if (!colNames.length) continue;
+          const placeholders = colNames.map(() => ph.next()).join(', ');
+          const sql = `INSERT INTO ${ctx.qualified} (${colNames.join(', ')}) VALUES (${placeholders})`;
+          await this._execWrite(conn, sql, params, { returning: false, database });
+          count += 1;
         }
-        if (!colNames.length) continue;
-        const placeholders = colNames.map(() => ph.next()).join(', ');
-        const sql = `INSERT INTO ${ctx.qualified} (${colNames.join(', ')}) VALUES (${placeholders})`;
-        await this._execWrite(conn, sql, params, { returning: false });
-        count += 1;
-      }
-      return count;
-    });
+        return count;
+      },
+      database,
+    );
 
     return {
       connId: conn.id,
@@ -4497,14 +4586,14 @@ export class DbManager {
     };
   }
 
-  async getSchemaDiagram(connId, { schema = '', maxTables = 40 } = {}, workspaces = []) {
+  async getSchemaDiagram(connId, { database = '', schema = '', maxTables = 40 } = {}, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
     if (conn.driver === 'redis' || conn.driver === 'mongodb') {
       throw new Error('ER Diagram is only supported for SQL databases (PostgreSQL, MySQL, SQLite).');
     }
     const t0 = Date.now();
     const cap = Math.max(5, Math.min(Number(maxTables) || 40, 80));
-    const listRes = await this.listTables(conn.id, workspaces);
+    const listRes = await this.listTables(conn.id, workspaces, { database });
     let tables = (listRes.tables || []).filter((t) => t.type !== 'view');
     if (schema) tables = tables.filter((t) => (t.schema || 'public') === schema);
     tables = tables.slice(0, cap);
@@ -4516,8 +4605,8 @@ export class DbManager {
     for (const t of tables) {
       const tblSchema = t.schema || (conn.driver === 'sqlite' ? 'main' : 'public');
       const [colRes, structRes] = await Promise.all([
-        this.getTableSchema(conn.id, { schema: tblSchema, table: t.name }, workspaces),
-        this.getTableStructure(conn.id, { schema: tblSchema, table: t.name }, workspaces).catch(() => ({ foreignKeys: [] })),
+        this.getTableSchema(conn.id, { database, schema: tblSchema, table: t.name }, workspaces),
+        this.getTableStructure(conn.id, { database, schema: tblSchema, table: t.name }, workspaces).catch(() => ({ foreignKeys: [] })),
       ]);
       nodes.push({
         schema: tblSchema,

@@ -519,9 +519,10 @@ export function createDbController({
     redisAddDraft: null,
     confirmDeleteId: null,
 
-    tableActionConfirm: null, // { connId, schema, table, kind, op, busy, cascade, error }
+    tableActionConfirm: null, // { connId, database, schema, table, kind, op, busy, cascade, error }
     redisInfoByConn: new Map(),
     mongo: { expandedDbs: new Set(), inline: null, collFilter: new Map() },
+    pg: { expandedDbs: new Set(), initialized: new Set() },
 
     importFormat: 'uri',
     importText: '',
@@ -529,7 +530,11 @@ export function createDbController({
     importBusy: false,
   };
 
-  const columnCache = new Map(); // `${connId}|${schema}|${table}` -> { at, columns }
+  const columnCache = new Map(); // `${connId}|${database}|${schema}|${table}` -> { at, columns }
+
+  function tableSelectionKey(connId, schema, name, database = '') {
+    return database ? `${connId}:${database}:${schema}:${name}` : `${connId}:${schema}:${name}`;
+  }
 
   // Function declarations below are hoisted, so the Mongo views can be wired up front.
   const mongoView = createMongoView({
@@ -599,6 +604,49 @@ export function createDbController({
     }
   }
 
+  async function loadPgDbTables(connId, dbName, { force = false } = {}) {
+    const tState = dbState.tablesByConn.get(connId);
+    const d = tState?.databases?.find((x) => x.name === dbName);
+    if (!d || d.loading || (!force && d.loaded)) return;
+    d.loading = true;
+    d.error = null;
+    rerenderSidebar();
+    try {
+      const res = await callTool('sidekick_db', {
+        action: 'list_tables',
+        connId,
+        database: dbName,
+        workspaces: getWorkspaceList(),
+      });
+      const incoming = (Array.isArray(res.tables) ? res.tables : []).map((t) => ({ ...t, database: t.database || dbName }));
+      tState.tables = [...(tState.tables || []).filter((t) => (t.database || tState.defaultDatabase) !== dbName), ...incoming];
+      d.loaded = true;
+      d.error = null;
+    } catch (err) {
+      d.error = err.message;
+    } finally {
+      d.loading = false;
+      rerenderSidebar();
+    }
+  }
+
+  async function togglePgDb(connId, dbName) {
+    const k = `${connId}:${dbName}`;
+    if (dbState.pg.expandedDbs.has(k)) {
+      dbState.pg.expandedDbs.delete(k);
+      rerenderSidebar();
+      return;
+    }
+    dbState.pg.expandedDbs.add(k);
+    const tState = dbState.tablesByConn.get(connId);
+    const d = tState?.databases?.find((x) => x.name === dbName);
+    if (d && d.loaded === false && !d.loading) {
+      await loadPgDbTables(connId, dbName);
+      return;
+    }
+    rerenderSidebar();
+  }
+
   async function loadTablesForConnection(connId, { force = false } = {}) {
     const cur = dbState.tablesByConn.get(connId);
     if (cur?.loading) return;
@@ -630,6 +678,13 @@ export function createDbController({
       dbState.redisSearchByConn.delete(connId);
       const conn = findConnection(connId);
       if (conn) conn.connected = true;
+      if (conn?.driver === 'postgres' && Array.isArray(res.databases)) {
+        for (const d of res.databases) {
+          if (d.loaded === false && dbState.pg.expandedDbs.has(`${connId}:${d.name}`)) {
+            loadPgDbTables(connId, d.name);
+          }
+        }
+      }
     } catch (err) {
       dbState.tablesByConn.set(connId, {
         loading: false,
@@ -928,6 +983,7 @@ export function createDbController({
       const data = await callTool('sidekick_db', {
         action: 'table_structure',
         connId: db.connId,
+        database: db.database || undefined,
         schema: db.schema,
         table: db.table,
         workspaces: getWorkspaceList(),
@@ -1075,6 +1131,7 @@ export function createDbController({
       const out = await callTool('sidekick_db', {
         action: 'apply_changes',
         connId: db.connId,
+        database: db.database || undefined,
         schema: db.schema,
         table: db.table,
         changes: [...byRow.values()],
@@ -1121,6 +1178,7 @@ export function createDbController({
       const res = await callTool('sidekick_db', {
         action: 'preview_table',
         connId: db.connId,
+        database: db.database || undefined,
         schema: db.schema,
         table: db.table,
         limit: db.limit,
@@ -1157,13 +1215,14 @@ export function createDbController({
       res: db.data,
       schemaCols: db.data.schemaColumns || [],
       connId: db.connId,
+      database: db.database,
       schema: db.schema,
       table: db.table,
     });
   }
 
   // Shared by the table editor and editable SQL-runner results.
-  async function saveCellEdit({ holder, res, schemaCols, connId, schema, table }) {
+  async function saveCellEdit({ holder, res, schemaCols, connId, database = '', schema, table }) {
     if (!holder?.editingCell || !res) return;
     const { row, col, value, isNull } = holder.editingCell;
     const colName = res.columns[col];
@@ -1192,6 +1251,7 @@ export function createDbController({
       const result = await callTool('sidekick_db', {
         action: 'update_cell',
         connId,
+        database: database || undefined,
         schema,
         table,
         column: colName,
@@ -1357,6 +1417,7 @@ export function createDbController({
     try {
       const base = {
         connId: db.connId,
+        database: db.database || undefined,
         schema: db.schema,
         table: db.table,
         values,
@@ -1420,7 +1481,7 @@ export function createDbController({
     }
   }
 
-  async function performRowsDelete({ holder, connId, schema, table, onSuccess }) {
+  async function performRowsDelete({ holder, connId, database = '', schema, table, onSuccess }) {
     const pending = holder?.confirmDelete;
     if (!pending || pending.busy) return;
     pending.busy = true;
@@ -1429,6 +1490,7 @@ export function createDbController({
       const result = await callTool('sidekick_db', {
         action: 'delete_rows',
         connId,
+        database: database || undefined,
         schema,
         table,
         pkFilters: pending.pkFilters,
@@ -1492,6 +1554,7 @@ export function createDbController({
     return performRowsDelete({
       holder: db,
       connId: db.connId,
+      database: db.database,
       schema: db.schema,
       table: db.table,
       onSuccess: async (pending) => {
@@ -1703,7 +1766,10 @@ export function createDbController({
         const full = model.getValue();
         const stmt = statementAtOffset(full, model.getOffsetAt(position), { backslashEscape: q.driver === 'mysql' });
         const refs = referencedTables(stmt?.text || '');
-        const tables = dbState.tablesByConn.get(q.connId)?.tables || [];
+        const tState = dbState.tablesByConn.get(q.connId);
+        const allTables = tState?.tables || [];
+        const targetPgDb = q.driver === 'postgres' ? q.database || tState?.defaultDatabase || findConnection(q.connId)?.database || 'postgres' : '';
+        const tables = targetPgDb ? allTables.filter((t) => (t.database || tState?.defaultDatabase) === targetPgDb) : allTables;
         const defSchema = q.driver === 'sqlite' ? 'main' : q.driver === 'mysql' ? findConnection(q.connId)?.database || '' : 'public';
         const resolveRef = (r) => {
           const t = tables.find((x) => x.name === r.table && (!r.schema || x.schema === r.schema)) || tables.find((x) => x.name.toLowerCase() === r.table.toLowerCase());
@@ -1712,7 +1778,7 @@ export function createDbController({
         const colsFor = async (r) => {
           const t = resolveRef(r);
           try {
-            return { t, cols: await fetchTableColumns(q.connId, t.schema, t.table) };
+            return { t, cols: await fetchTableColumns(q.connId, t.schema, t.table, targetPgDb) };
           } catch {
             return { t, cols: [] };
           }
@@ -1901,6 +1967,7 @@ export function createDbController({
         if (h) {
           setQueryText(q, h.sql);
           if (h.db && q.driver === 'mongodb') q.mongoDb = h.db;
+          else if (h.db && q.driver === 'postgres') q.database = h.db;
           runQueryTab(tab, { mode: 'all' });
         }
         return;
@@ -1911,6 +1978,7 @@ export function createDbController({
         if (h) {
           setQueryText(q, h.sql);
           if (h.db && q.driver === 'mongodb') q.mongoDb = h.db;
+          else if (h.db && q.driver === 'postgres') q.database = h.db;
           rerenderViewer();
           q.__ed?.focus();
         }
@@ -2035,6 +2103,7 @@ export function createDbController({
         sql: text,
         limit: q.limit,
         readOnly: explain || undefined,
+        database: q.driver === 'postgres' ? q.database || undefined : undefined,
         mongoDb: q.driver === 'mongodb' ? q.mongoDb || undefined : undefined,
         workspaces: getWorkspaceList(),
       });
@@ -2068,7 +2137,11 @@ export function createDbController({
     }
     if (q.result && !q.error && q.driver !== 'mongodb' && q.driver !== 'redis') resolveQueryEditTarget(q);
     if (q.driver !== 'mongodb' && q.driver !== 'redis' && q.result?.command && /^(CREATE|DROP|ALTER|RENAME)/i.test(q.result.command)) {
-      loadTablesForConnection(q.connId, { force: true });
+      if (q.driver === 'postgres' && q.database && dbState.tablesByConn.get(q.connId)?.databases) {
+        loadPgDbTables(q.connId, q.database, { force: true });
+      } else {
+        loadTablesForConnection(q.connId, { force: true });
+      }
     }
   }
 
@@ -2120,12 +2193,14 @@ export function createDbController({
     const conn = findConnection(q.connId);
     const schema =
       target.schema || (q.driver === 'sqlite' ? 'main' : q.driver === 'mysql' ? conn?.database || 'public' : 'public');
+    const database = q.driver === 'postgres' ? q.database || conn?.database || '' : '';
     const token = (q.editToken = (q.editToken || 0) + 1);
-    q.edit = { schema, table: target.table, loading: true, columns: [], pkOk: false, reason: '' };
+    q.edit = { database, schema, table: target.table, loading: true, columns: [], pkOk: false, reason: '' };
     try {
       const sch = await callTool('sidekick_db', {
         action: 'table_schema',
         connId: q.connId,
+        database: database || undefined,
         schema,
         table: target.table,
         workspaces: getWorkspaceList(),
@@ -2142,16 +2217,16 @@ export function createDbController({
         const missing = pkCols.filter((pk) => !res.columns.includes(pk.name)).map((pk) => pk.name);
         if (missing.length) reason = `Add ${missing.join(', ')} to the SELECT to edit`;
       }
-      q.edit = { schema, table: target.table, loading: false, columns, pkOk: !reason, reason };
+      q.edit = { database, schema, table: target.table, loading: false, columns, pkOk: !reason, reason };
     } catch (err) {
       if (q.editToken !== token) return;
-      q.edit = { schema, table: target.table, loading: false, columns: [], pkOk: false, reason: err.message };
+      q.edit = { database, schema, table: target.table, loading: false, columns: [], pkOk: false, reason: err.message };
     }
     rerenderViewer();
   }
 
   function openTablePreview(conn, tableObj) {
-    dbState.selectedTableKey = `${conn.id}:${tableObj.schema}:${tableObj.name}`;
+    dbState.selectedTableKey = tableSelectionKey(conn.id, tableObj.schema, tableObj.name, tableObj.database || '');
     const tab = openDbTableTabInWorkbench(conn, tableObj);
     if (tab && !tab.db?.data && !tab.loading) {
       loadTableTabData(tab);
@@ -2159,8 +2234,8 @@ export function createDbController({
     rerenderSidebar();
   }
 
-  function openQueryRunner(conn, initialSql = '') {
-    openDbQueryTabInWorkbench(conn, initialSql);
+  function openQueryRunner(conn, initialSql = '', opts = {}) {
+    openDbQueryTabInWorkbench(conn, initialSql, opts);
   }
 
   function ensureMonitorState(q) {
@@ -2865,6 +2940,7 @@ export function createDbController({
       conn.connected = false;
       dbState.tablesByConn.delete(conn.id);
       dbState.expandedConns.delete(conn.id);
+      dbState.pg.initialized.delete(conn.id);
       showToast(`Disconnected ${conn.label}`, 'info');
       rerenderSidebar();
     } catch (err) {
@@ -2925,44 +3001,59 @@ export function createDbController({
     openMenu(anchor, items);
   }
 
-  async function fetchTableColumns(connId, schema, table) {
-    const key = `${connId}|${schema}|${table}`;
+  async function fetchTableColumns(connId, schema, table, database = '') {
+    const key = `${connId}|${database || ''}|${schema}|${table}`;
     const hit = columnCache.get(key);
     if (hit && Date.now() - hit.at < 60_000) return hit.columns;
-    const res = await callTool('sidekick_db', { action: 'table_schema', connId, schema, table, workspaces: getWorkspaceList() });
+    const res = await callTool('sidekick_db', {
+      action: 'table_schema',
+      connId,
+      database: database || undefined,
+      schema,
+      table,
+      workspaces: getWorkspaceList(),
+    });
     const columns = res?.columns || [];
     columnCache.set(key, { at: Date.now(), columns });
     return columns;
   }
 
-  async function openTemplateQuery(conn, schema, table, kind) {
+  async function openTemplateQuery(conn, schema, table, kind, database = '') {
     let cols = [];
     try {
-      if (kind !== 'count') cols = await fetchTableColumns(conn.id, schema, table);
+      if (kind !== 'count') cols = await fetchTableColumns(conn.id, schema, table, database);
     } catch {
       // templates still work without column metadata
     }
-    openQueryRunner(conn, buildSqlTemplate(kind, conn.driver, schema, table, cols));
+    openQueryRunner(conn, buildSqlTemplate(kind, conn.driver, schema, table, cols), database ? { database } : {});
   }
 
-  async function countRows(conn, schema, table) {
+  async function countRows(conn, schema, table, database = '') {
     try {
-      const res = await callTool('sidekick_db', { action: 'table_action', op: 'count', connId: conn.id, schema, table, workspaces: getWorkspaceList() });
+      const res = await callTool('sidekick_db', {
+        action: 'table_action',
+        op: 'count',
+        connId: conn.id,
+        database: database || undefined,
+        schema,
+        table,
+        workspaces: getWorkspaceList(),
+      });
       showToast(`${table}: ${Number(res.count).toLocaleString()} row(s) · ${res.durationMs} ms`, 'info');
     } catch (err) {
       showToast(err.message, 'error');
     }
   }
 
-  function openTableMenu(anchor, conn, schema, table, kind) {
+  function openTableMenu(anchor, conn, schema, table, kind, database = '') {
     const isView = kind === 'view';
     const qualified = qualifiedName(conn.driver, schema, table);
     openMenu(anchor, [
-      { label: 'Open Data', onClick: () => openTablePreview(conn, { schema, name: table }) },
+      { label: 'Open Data', onClick: () => openTablePreview(conn, { schema, name: table, ...(database ? { database } : {}) }) },
       {
         label: 'Open Structure',
         onClick: () => {
-          const tab = openDbTableTabInWorkbench(conn, { schema, name: table });
+          const tab = openDbTableTabInWorkbench(conn, { schema, name: table, ...(database ? { database } : {}) });
           if (tab?.db) {
             tab.db.viewMode = 'schema';
             if (!tab.db.data && !tab.loading) loadTableTabData(tab);
@@ -2971,22 +3062,22 @@ export function createDbController({
         },
       },
       { sep: true },
-      { label: 'New Query: SELECT', onClick: () => openTemplateQuery(conn, schema, table, 'select') },
-      { label: 'Generate INSERT', disabled: isView, onClick: () => openTemplateQuery(conn, schema, table, 'insert') },
-      { label: 'Generate UPDATE', disabled: isView, onClick: () => openTemplateQuery(conn, schema, table, 'update') },
-      { label: 'Generate DELETE', disabled: isView, onClick: () => openTemplateQuery(conn, schema, table, 'delete') },
+      { label: 'New Query: SELECT', onClick: () => openTemplateQuery(conn, schema, table, 'select', database) },
+      { label: 'Generate INSERT', disabled: isView, onClick: () => openTemplateQuery(conn, schema, table, 'insert', database) },
+      { label: 'Generate UPDATE', disabled: isView, onClick: () => openTemplateQuery(conn, schema, table, 'update', database) },
+      { label: 'Generate DELETE', disabled: isView, onClick: () => openTemplateQuery(conn, schema, table, 'delete', database) },
       { sep: true },
-      { label: 'Count Rows', onClick: () => countRows(conn, schema, table) },
+      { label: 'Count Rows', onClick: () => countRows(conn, schema, table, database) },
       { label: 'Copy Name', onClick: () => copyText(table, 'Copied table name') },
       { label: 'Copy Qualified Name', onClick: () => copyText(qualified, 'Copied qualified name') },
       { sep: true },
-      { label: 'Truncate Table…', danger: true, disabled: isView || conn.readOnly, onClick: () => requestTableAction(conn, schema, table, kind, 'truncate') },
-      { label: isView ? 'Drop View…' : 'Drop Table…', danger: true, disabled: conn.readOnly, onClick: () => requestTableAction(conn, schema, table, kind, 'drop') },
+      { label: 'Truncate Table…', danger: true, disabled: isView || conn.readOnly, onClick: () => requestTableAction(conn, schema, table, kind, 'truncate', database) },
+      { label: isView ? 'Drop View…' : 'Drop Table…', danger: true, disabled: conn.readOnly, onClick: () => requestTableAction(conn, schema, table, kind, 'drop', database) },
     ]);
   }
 
-  function requestTableAction(conn, schema, table, kind, op) {
-    dbState.tableActionConfirm = { connId: conn.id, schema, table, kind, op, busy: false, cascade: false, error: null };
+  function requestTableAction(conn, schema, table, kind, op, database = '') {
+    dbState.tableActionConfirm = { connId: conn.id, database, schema, table, kind, op, busy: false, cascade: false, error: null };
     dbState.expandedConns.add(conn.id);
     rerenderSidebar();
   }
@@ -3020,15 +3111,22 @@ export function createDbController({
         action: 'table_action',
         op: a.op,
         connId: a.connId,
+        database: a.database || undefined,
         schema: a.schema,
         table: a.table,
         kind: a.kind,
         cascade: a.cascade,
         workspaces: getWorkspaceList(),
       });
+      const targetDb = a.database;
+      const targetConnId = a.connId;
       dbState.tableActionConfirm = null;
       showToast(`${a.op === 'truncate' ? 'Truncated' : 'Dropped'} ${a.table}`, 'success');
-      await loadTablesForConnection(a.connId, { force: true });
+      if (targetDb && dbState.tablesByConn.get(targetConnId)?.databases) {
+        await loadPgDbTables(targetConnId, targetDb, { force: true });
+      } else {
+        await loadTablesForConnection(targetConnId, { force: true });
+      }
     } catch (err) {
       a.busy = false;
       a.error = err.message;
@@ -3083,8 +3181,8 @@ export function createDbController({
     if (tab?.dbQuery) loadRedisInfoTab(tab);
   }
 
-  function openSchemaDiagram(conn) {
-    const tab = openDbQueryTabInWorkbench(conn, '', { mode: 'erd' });
+  function openSchemaDiagram(conn, opts = {}) {
+    const tab = openDbQueryTabInWorkbench(conn, '', { mode: 'erd', ...opts });
     if (tab?.dbQuery) loadSchemaDiagramTab(tab);
   }
 
@@ -3094,7 +3192,12 @@ export function createDbController({
     q.error = null;
     rerenderViewer();
     try {
-      q.erd = await callTool('sidekick_db', { action: 'schema_diagram', connId: q.connId, workspaces: getWorkspaceList() });
+      q.erd = await callTool('sidekick_db', {
+        action: 'schema_diagram',
+        connId: q.connId,
+        database: q.driver === 'postgres' ? q.database || undefined : undefined,
+        workspaces: getWorkspaceList(),
+      });
     } catch (err) {
       q.error = err.message;
     } finally {
@@ -3247,6 +3350,100 @@ export function createDbController({
     };
   }
 
+  function renderPgTableRowHtml(c, t, { database = '', indent = false } = {}) {
+    const key = tableSelectionKey(c.id, t.schema, t.name, database);
+    const sel = dbState.selectedTableKey === key ? 'selected' : '';
+    const display =
+      t.schema && t.schema !== 'public' && t.schema !== 'main'
+        ? `${t.schema}.${t.name}`
+        : t.name;
+    const hint =
+      t.type === 'view'
+        ? '<span class="host-meta-tag">VIEW</span>'
+        : t.approxRows != null
+          ? `<span class="db-row-hint">${esc(formatApproxRows(t.approxRows))}</span>`
+          : '';
+    return `
+      <button type="button" class="tree-row db-table-row ${indent ? 'db-tree-indent ' : ''}${sel}" data-db-open-table="${esc(c.id)}" ${database ? `data-db-database="${esc(database)}"` : ''} data-db-schema="${esc(t.schema || 'public')}" data-db-table="${esc(t.name)}" data-db-kind="${esc(t.type || 'table')}" title="${esc(database ? `${database}.${display}` : display)}">
+        <span class="tree-icon">${t.type === 'view' ? DB_ICONS.view : DB_ICONS.table}</span>
+        <span class="tree-name">${esc(display)}</span>
+        ${hint}
+      </button>`;
+  }
+
+  function renderPgSidebarChildrenHtml(c, tState) {
+    if (tState?.loading && !tState.databases) {
+      return '<div class="db-tree-msg">Connecting and loading databases...</div>';
+    }
+    if (tState?.error) {
+      return `
+        <div class="db-tree-error" role="alert">
+          <div>${esc(tState.error)}</div>
+          <button type="button" class="btn-sm secondary" data-db-retry-conn="${esc(c.id)}">Retry</button>
+        </div>`;
+    }
+    if (!tState) return '';
+    const dbs = tState.databases || [];
+    if (!dbState.pg.initialized.has(c.id)) {
+      dbState.pg.initialized.add(c.id);
+      const def = dbs.find((d) => d.name === (tState.defaultDatabase || c.database || 'postgres')) || dbs[0];
+      if (def) dbState.pg.expandedDbs.add(`${c.id}:${def.name}`);
+    }
+    const rawFilter = dbState.tableFilterByConn.get(c.id) || '';
+    const filterVal = rawFilter.trim().toLowerCase();
+    const allTables = tState.tables || [];
+    const filterBox =
+      allTables.length > 8 || filterVal || dbs.length > 1
+        ? `<div class="db-table-filter-wrap"><input type="text" class="db-table-filter" data-db-filter="${esc(c.id)}" value="${esc(rawFilter)}" placeholder="Filter databases or tables..." aria-label="Filter databases or tables in ${esc(c.label)}" /></div>`
+        : '';
+    const rows = dbs
+      .map((d) => {
+        const dbTables = allTables.filter((t) => (t.database || tState.defaultDatabase) === d.name);
+        const filtered = filterVal
+          ? dbTables.filter(
+              (t) =>
+                t.name.toLowerCase().includes(filterVal) ||
+                (t.schema && t.schema.toLowerCase().includes(filterVal)),
+            )
+          : dbTables;
+        if (filterVal && !filtered.length && !d.name.toLowerCase().includes(filterVal)) return '';
+        const open = dbState.pg.expandedDbs.has(`${c.id}:${d.name}`) || Boolean(filterVal && filtered.length);
+        const count = d.loaded === false ? (d.canConnect === false ? 'locked' : '') : `${dbTables.length}`;
+        let children = '';
+        if (open) {
+          if (d.loading) children = '<div class="db-tree-msg db-tree-indent">Loading tables…</div>';
+          else if (d.error) {
+            children = `
+              <div class="db-tree-msg db-tree-indent db-err-text">
+                <span>${esc(d.error)}</span>
+                <button type="button" class="db-link-btn" data-pg-db-retry="${esc(c.id)}" data-pg-dbname="${esc(d.name)}">Retry</button>
+              </div>`;
+          } else if (!filtered.length) {
+            children = `<div class="db-tree-msg db-tree-indent">${filterVal ? 'No matching tables.' : 'No tables found.'}</div>`;
+          } else {
+            children = filtered.map((t) => renderPgTableRowHtml(c, t, { database: d.name, indent: true })).join('');
+          }
+        }
+        return `
+          <div class="db-mongo-db">
+            <div class="tree-row db-mongo-db-row" data-pg-db="${esc(d.name)}" data-pg-conn="${esc(c.id)}" title="${esc(d.name)}${d.canConnect === false ? ' (no CONNECT privilege)' : ''}">
+              <button type="button" class="db-mongo-db-main" data-pg-db-toggle="${esc(c.id)}" data-pg-dbname="${esc(d.name)}" aria-expanded="${open}">
+                <span class="tree-chevron">${open ? ICONS.chevronDown : ICONS.chevronRight}</span>
+                <span class="tree-icon">${DB_ICONS.database}</span>
+                <span class="tree-name">${esc(d.name)}</span>
+                ${count !== '' ? `<span class="db-row-hint">${esc(count)}</span>` : ''}
+              </button>
+              <span class="db-mongo-db-actions">
+                <button type="button" class="row-action-btn" data-pg-sql="${esc(c.id)}" data-pg-dbname="${esc(d.name)}" title="New SQL Query (${esc(d.name)})" aria-label="New SQL Query for ${esc(d.name)}">${DB_ICONS.sql}</button>
+              </span>
+            </div>
+            ${children}
+          </div>`;
+      })
+      .join('');
+    return `${filterBox}${renderTableActionConfirmHtml(c)}<div class="db-table-list db-mongo-tree">${rows || '<div class="db-tree-msg">No databases found.</div>'}</div>`;
+  }
+
   function renderDbSidebarBody(container) {
     // Capture live scroll position before replacing innerHTML; skip zeroing when hidden (display: none in narrow-viewer)
     const prevWrap = container.querySelector('.db-sidebar-wrap');
@@ -3305,6 +3502,8 @@ export function createDbController({
               childrenHtml = renderRedisSidebarChildrenHtml(c, tState);
             } else if (c.driver === 'mongodb') {
               childrenHtml = mongoView.renderSidebarChildrenHtml(c, tState);
+            } else if (c.driver === 'postgres' && Array.isArray(tState?.databases) && tState.databases.length > 0) {
+              childrenHtml = renderPgSidebarChildrenHtml(c, tState);
             } else if (tState?.loading) {
               childrenHtml = '<div class="db-tree-msg">Connecting and loading tables...</div>';
             } else if (tState?.error) {
@@ -3336,28 +3535,7 @@ export function createDbController({
               } else if (filtered.length === 0) {
                 childrenHtml = `${filterBox}<div class="db-tree-msg">No tables match "${esc(filterVal)}".</div>`;
               } else {
-                const rowsHtml = filtered
-                  .map((t) => {
-                    const key = `${c.id}:${t.schema}:${t.name}`;
-                    const sel = dbState.selectedTableKey === key ? 'selected' : '';
-                    const display =
-                      t.schema && t.schema !== 'public' && t.schema !== 'main'
-                        ? `${t.schema}.${t.name}`
-                        : t.name;
-                    const hint =
-                      t.type === 'view'
-                        ? '<span class="host-meta-tag">VIEW</span>'
-                        : t.approxRows != null
-                          ? `<span class="db-row-hint">${esc(formatApproxRows(t.approxRows))}</span>`
-                          : '';
-                    return `
-                      <button type="button" class="tree-row db-table-row ${sel}" data-db-open-table="${esc(c.id)}" data-db-schema="${esc(t.schema || 'public')}" data-db-table="${esc(t.name)}" data-db-kind="${esc(t.type || 'table')}" title="${esc(display)}">
-                        <span class="tree-icon">${t.type === 'view' ? DB_ICONS.view : DB_ICONS.table}</span>
-                        <span class="tree-name">${esc(display)}</span>
-                        ${hint}
-                      </button>`;
-                  })
-                  .join('');
+                const rowsHtml = filtered.map((t) => renderPgTableRowHtml(c, t)).join('');
                 childrenHtml = `${filterBox}${renderTableActionConfirmHtml(c)}<div class="db-table-list">${rowsHtml}</div>`;
               }
             }
@@ -3646,8 +3824,21 @@ export function createDbController({
         if (conn.driver === 'mongodb') {
           mongoView.openCollectionMenu({ clientX: e.clientX, clientY: e.clientY }, conn, tableRow.dataset.dbSchema, tableRow.dataset.dbTable, tableRow.dataset.dbKind);
         } else if (conn.driver !== 'redis') {
-          openTableMenu({ clientX: e.clientX, clientY: e.clientY }, conn, tableRow.dataset.dbSchema || 'public', tableRow.dataset.dbTable, tableRow.dataset.dbKind || 'table');
+          openTableMenu({ clientX: e.clientX, clientY: e.clientY }, conn, tableRow.dataset.dbSchema || 'public', tableRow.dataset.dbTable, tableRow.dataset.dbKind || 'table', tableRow.dataset.dbDatabase || '');
         }
+        return;
+      }
+      const pgDbRow = e.target.closest('[data-pg-db]');
+      if (pgDbRow) {
+        const conn = findConnection(pgDbRow.dataset.pgConn);
+        const dbName = pgDbRow.dataset.pgDb;
+        if (!conn || !dbName) return;
+        e.preventDefault();
+        openMenu({ clientX: e.clientX, clientY: e.clientY }, [
+          { label: 'Refresh Tables', onClick: () => loadPgDbTables(conn.id, dbName, { force: true }) },
+          { label: 'New SQL Query', onClick: () => openQueryRunner(conn, '', { database: dbName }) },
+          { label: 'ER Diagram', onClick: () => openSchemaDiagram(conn, { database: dbName }) },
+        ]);
         return;
       }
       const mongoDbRow = e.target.closest('[data-mongo-db]');
@@ -3670,6 +3861,22 @@ export function createDbController({
     // Delegated clicks for connections & tables
     container.onclick = (e) => {
       if (mongoView.handleSidebarClick(e)) return;
+      const pgSqlBtn = e.target.closest('[data-pg-sql]');
+      if (pgSqlBtn) {
+        const conn = findConnection(pgSqlBtn.dataset.pgSql);
+        if (conn) openQueryRunner(conn, '', { database: pgSqlBtn.dataset.pgDbname || '' });
+        return;
+      }
+      const pgRetryBtn = e.target.closest('[data-pg-db-retry]');
+      if (pgRetryBtn) {
+        loadPgDbTables(pgRetryBtn.dataset.pgDbRetry, pgRetryBtn.dataset.pgDbname, { force: true });
+        return;
+      }
+      const pgToggle = e.target.closest('[data-pg-db-toggle]');
+      if (pgToggle) {
+        togglePgDb(pgToggle.dataset.pgDbToggle, pgToggle.dataset.pgDbname);
+        return;
+      }
       if (e.target.closest('#btnDbTableActYes')) {
         performTableAction();
         return;
@@ -3776,6 +3983,7 @@ export function createDbController({
         const conn = findConnection(tableBtn.dataset.dbOpenTable);
         if (conn) {
           openTablePreview(conn, {
+            ...(tableBtn.dataset.dbDatabase ? { database: tableBtn.dataset.dbDatabase } : {}),
             schema: tableBtn.dataset.dbSchema || 'public',
             name: tableBtn.dataset.dbTable,
           });
@@ -5300,7 +5508,7 @@ export function createDbController({
     body.querySelector('#btnDbTableOpenSql').onclick = () => {
       const conn = findConnection(db.connId) || db.connSnapshot;
       if (conn) {
-        openQueryRunner(conn, buildSelectSql(conn.driver, db.schema, db.table, db.limit));
+        openQueryRunner(conn, buildSelectSql(conn.driver, db.schema, db.table, db.limit), db.database ? { database: db.database } : {});
       }
     };
 
@@ -5370,6 +5578,7 @@ export function createDbController({
           const r = await callTool('sidekick_db', {
             action: 'import_rows',
             connId: db.connId,
+            database: db.database || undefined,
             schema: db.schema,
             table: db.table,
             format: db.importRowsFmt || 'csv',
@@ -6442,6 +6651,16 @@ export function createDbController({
             .join('')}</div>`
         : '';
 
+    const pgDbList =
+      q.driver === 'postgres'
+        ? (() => {
+            const cur = q.database || conn?.database || 'postgres';
+            const names = (dbState.tablesByConn.get(q.connId)?.databases || []).map((d) => d.name);
+            if (!names.includes(cur)) names.unshift(cur);
+            return { cur, names };
+          })()
+        : null;
+
     body.innerHTML = `
       <div class="db-toolbar">
         <div class="db-toolbar-group">
@@ -6451,6 +6670,11 @@ export function createDbController({
             ${actionBtn({ id: 'btnDbExplain', icon: 'debug-alt', title: 'Explain Plan (statement at cursor)', disabled: q.running })}
             ${actionBtn({ id: 'btnDbFormatSql', icon: 'wand', title: 'Format SQL (⇧⌥F)' })}
           </div>
+          ${
+            pgDbList
+              ? `<select id="selDbQueryDb" class="db-select" aria-label="Target database" title="Target database">${pgDbList.names.map((n) => `<option value="${esc(n)}" ${n === pgDbList.cur ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>`
+              : ''
+          }
           <select id="selDbQueryLimit" class="db-select" aria-label="Max returned rows" title="Max returned rows">
             ${[100, 250, 500, 1000].map((n) => `<option value="${n}" ${q.limit === n ? 'selected' : ''}>Max ${n} rows</option>`).join('')}
           </select>
@@ -6600,6 +6824,18 @@ export function createDbController({
         if (q.result) resolveQueryEditTarget(q);
       };
     });
+    const pgDbSel = body.querySelector('#selDbQueryDb');
+    if (pgDbSel) {
+      pgDbSel.onchange = (e) => {
+        q.database = e.target.value;
+        q.edit = null;
+        onSessionChange?.();
+        const tState = dbState.tablesByConn.get(q.connId);
+        if (tState?.databases?.some((d) => d.name === q.database && d.loaded === false)) {
+          loadPgDbTables(q.connId, q.database);
+        }
+      };
+    }
     body.querySelector('#selDbQueryLimit').onchange = (e) => {
       q.limit = Number(e.target.value) || 100;
       onSessionChange?.();
@@ -6625,6 +6861,7 @@ export function createDbController({
       performRowsDelete({
         holder: q,
         connId: q.connId,
+        database: qEdit.database || q.database || '',
         schema: qEdit.schema,
         table: qEdit.table,
         onSuccess: (pending) => {
@@ -6719,7 +6956,7 @@ export function createDbController({
         return;
       }
       const schema = editTarget.schema || (conn.driver === 'sqlite' ? 'main' : conn.driver === 'mysql' ? conn.database || 'public' : 'public');
-      openTablePreview(conn, { schema, name: editTarget.table });
+      openTablePreview(conn, { ...(conn.driver === 'postgres' && q.database ? { database: q.database } : {}), schema, name: editTarget.table });
     };
     const editTopBtn = body.querySelector('#btnDbEditInTableTop');
     if (editTopBtn) editTopBtn.onclick = openEditTarget;
@@ -6730,6 +6967,7 @@ export function createDbController({
         res,
         schemaCols: qSchemaCols,
         connId: q.connId,
+        database: qEdit?.database || q.database || '',
         schema: qEdit?.schema,
         table: qEdit?.table,
       });

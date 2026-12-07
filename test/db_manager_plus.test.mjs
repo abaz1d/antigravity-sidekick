@@ -604,3 +604,217 @@ test('UI: Redis monitor pins the clicked command, pauses the list, and keeps det
     assert.equal(viewerEl.querySelector('.db-cell-inspector'), null);
   });
 });
+
+test('DbManager PostgreSQL multi-database discovery, routing, and disconnect cleanup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sidekick-pg-multidb-'));
+  const store = new DbConnectionStore(dir);
+  const mgr = new DbManager(store);
+  const opened = [];
+  const ended = [];
+  const queries = [];
+
+  mgr._openPgClient = async (conn) => {
+    const db = conn.database || 'postgres';
+    opened.push(db);
+    return {
+      on() {},
+      async end() {
+        ended.push(db);
+      },
+      async query(sqlOrObj, params) {
+        const sql = typeof sqlOrObj === 'string' ? sqlOrObj : sqlOrObj.text;
+        queries.push({ db, sql, params });
+        if (/FROM pg_catalog\.pg_database/i.test(sql)) {
+          return {
+            rows: [
+              { name: 'postgres', can_connect: true },
+              { name: 'app_db', can_connect: true },
+              { name: 'locked_db', can_connect: false },
+            ],
+          };
+        }
+        if (/FROM information_schema\.tables/i.test(sql)) {
+          return {
+            rows:
+              db === 'app_db'
+                ? [{ schema: 'public', name: 'orders', type: 'BASE TABLE', approx_rows: 12 }]
+                : [{ schema: 'public', name: 'pg_settings_mirror', type: 'BASE TABLE', approx_rows: 1 }],
+          };
+        }
+        if (/FROM information_schema\.columns/i.test(sql)) {
+          return {
+            rows: [{ name: 'id', type: 'integer', udt: 'int4', max_len: null, nullable: false, default_val: null, is_identity: true, is_generated: false, is_pk: true }],
+          };
+        }
+        if (/SELECT COUNT\(\*\)/i.test(sql)) {
+          return { rows: [{ cnt: 1 }] };
+        }
+        if (/SELECT \* FROM "public"\."orders"/i.test(sql)) {
+          return { fields: [{ name: 'id' }], rows: [{ id: db === 'app_db' ? 42 : 1 }] };
+        }
+        if (/^UPDATE/i.test(sql)) {
+          return { rowCount: 1, rows: [{ id: 42 }] };
+        }
+        if (/^(BEGIN|COMMIT|ROLLBACK)/i.test(sql)) return { rows: [] };
+        return { command: 'SELECT', fields: [{ name: 'db' }], rows: [[db]], rowCount: 1 };
+      },
+    };
+  };
+
+  try {
+    const { id } = store.saveConnection({ driver: 'postgres', host: '127.0.0.1', port: 5432, database: 'postgres', username: 'postgres', label: 'pg-main' });
+
+    const initial = await mgr.listTables(id);
+    assert.deepEqual(opened, ['postgres']);
+    assert.equal(initial.defaultDatabase, 'postgres');
+    assert.deepEqual(
+      initial.databases.map((d) => [d.name, d.loaded, d.canConnect]),
+      [
+        ['postgres', true, true],
+        ['app_db', false, true],
+        ['locked_db', false, false],
+      ],
+    );
+    assert.equal(initial.tables[0].database, 'postgres');
+
+    // Expanding another DB opens a dedicated client for that DB without dropping default
+    const appTables = await mgr.listTables(id, [], { database: 'app_db' });
+    assert.deepEqual(opened, ['postgres', 'app_db']);
+    assert.equal(appTables.database, 'app_db');
+    assert.equal(appTables.tables[0].name, 'orders');
+    assert.equal(appTables.tables[0].database, 'app_db');
+
+    // Preview, read-only query, normal query, and update route to target database
+    const pv = await mgr.previewTable(id, { database: 'app_db', schema: 'public', table: 'orders' });
+    assert.equal(pv.database, 'app_db');
+    assert.equal(pv.rows[0][0], 42);
+
+    const qr = await mgr.runQuery(id, { database: 'app_db', sql: 'SELECT current_database()' });
+    assert.equal(qr.database, 'app_db');
+    assert.equal(qr.rows[0][0], 'app_db');
+
+    const ro = await mgr.runQuery(id, { database: 'app_db', sql: 'SELECT current_database()', readOnly: true });
+    assert.equal(ro.database, 'app_db');
+    assert.equal(ro.rows[0][0], 'app_db');
+
+    await mgr.updateCell(id, { database: 'app_db', schema: 'public', table: 'orders', column: 'id', value: 42, pkFilter: { id: 42 } });
+    assert.ok(queries.some((q) => q.db === 'app_db' && /^UPDATE/.test(q.sql)));
+
+    // Only disconnect closes all cached DB clients for this connection
+    assert.equal(mgr.listConnections().connections.find((c) => c.id === id).connected, true);
+    await mgr.disconnect(id);
+    assert.deepEqual(ended.sort(), ['app_db', 'app_db', 'postgres']); // 1 from readOnly + 2 cached
+    assert.equal(mgr.listConnections().connections.find((c) => c.id === id).connected, false);
+  } finally {
+    await mgr.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('UI: PostgreSQL multi-database sidebar lazy-loads DBs and Query Runner switches target DB', async () => {
+  await withDom(async (doc) => {
+    const sideEl = doc.getElementById('side');
+    const viewerEl = doc.getElementById('viewer');
+    const calls = [];
+    const conn = { id: 'pg1', label: 'local-pg', driver: 'postgres', source: 'saved', host: 'localhost', port: 5432, database: 'postgres' };
+    let tab;
+    let qTab;
+    const { ctrl, views } = makeCtrl(
+      async (_n, args) => {
+        calls.push(args);
+        if (args.action === 'list_connections') return { connections: [conn] };
+        if (args.action === 'list_tables') {
+          if (args.database === 'analytics') {
+            return {
+              driver: 'postgres',
+              database: 'analytics',
+              tables: [{ database: 'analytics', schema: 'public', name: 'events', type: 'table', approxRows: 100 }],
+            };
+          }
+          return {
+            driver: 'postgres',
+            defaultDatabase: 'postgres',
+            databases: [
+              { name: 'postgres', canConnect: true, loaded: true },
+              { name: 'analytics', canConnect: true, loaded: false },
+            ],
+            tables: [{ database: 'postgres', schema: 'public', name: 'pg_meta', type: 'table', approxRows: 3 }],
+          };
+        }
+        if (args.action === 'preview_table') {
+          return {
+            driver: 'postgres',
+            database: args.database,
+            schema: args.schema,
+            table: args.table,
+            columns: ['id'],
+            schemaColumns: [{ name: 'id', type: 'integer', isPk: true }],
+            rows: [[1]],
+            rowCount: 1,
+            totalCount: 1,
+          };
+        }
+        if (args.action === 'run_query') {
+          return { driver: 'postgres', database: args.database, command: 'SELECT', columns: ['db'], rows: [[args.database]], rowCount: 1, durationMs: 2 };
+        }
+        if (args.action === 'table_schema') {
+          return { columns: [{ name: 'id', type: 'integer', isPk: true }] };
+        }
+        return {};
+      },
+      {
+        openTable: (c, t) => {
+          tab = {
+            key: `db-table:${c.id}:${t.database || ''}:${t.schema}:${t.name}`,
+            db: { connId: c.id, driver: c.driver, database: t.database || '', schema: t.schema, table: t.name, limit: 100, offset: 0, viewMode: 'data', data: null },
+          };
+          return tab;
+        },
+        openQuery: (c, sql, opts) => {
+          qTab = { key: 'db-query:pg1:1', dbQuery: { connId: c.id, driver: c.driver, database: opts?.database || c.database || 'postgres', sql, limit: 100 } };
+          return qTab;
+        },
+      },
+    );
+    views.side = sideEl;
+    await ctrl.refresh({ silent: true });
+    ctrl.renderDbSidebarBody(sideEl);
+    sideEl.querySelector('[data-db-toggle="pg1"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Default DB expanded; analytics not yet loaded
+    assert.ok(sideEl.querySelector('[data-pg-db="postgres"]'));
+    assert.ok(sideEl.querySelector('[data-pg-db="analytics"]'));
+    assert.ok(sideEl.innerHTML.includes('pg_meta'));
+    assert.ok(!sideEl.innerHTML.includes('events'));
+
+    // Click analytics to lazy-load its tables
+    sideEl.querySelector('[data-pg-db-toggle="pg1"][data-pg-dbname="analytics"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(calls.some((c) => c.action === 'list_tables' && c.database === 'analytics'));
+    assert.ok(sideEl.innerHTML.includes('events'));
+
+    // Open table in analytics -> preview_table receives database: 'analytics'
+    sideEl.querySelector('[data-db-open-table="pg1"][data-db-database="analytics"][data-db-table="events"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    const pv = calls.find((c) => c.action === 'preview_table');
+    assert.equal(pv.database, 'analytics');
+    assert.equal(pv.table, 'events');
+
+    // Open SQL Query for analytics and switch DB via dropdown
+    sideEl.querySelector('[data-pg-sql="pg1"][data-pg-dbname="analytics"]').click();
+    views.viewer = () => ctrl.renderDbQueryTabBody(qTab, viewerEl);
+    views.viewer();
+    const sel = viewerEl.querySelector('#selDbQueryDb');
+    assert.ok(sel);
+    assert.equal(sel.value, 'analytics');
+    sel.value = 'postgres';
+    sel.onchange({ target: sel });
+    qTab.dbQuery.sql = 'SELECT current_database()';
+    views.viewer();
+    viewerEl.querySelector('#btnDbRunSql').click();
+    await new Promise((r) => setTimeout(r, 15));
+    const rq = calls.find((c) => c.action === 'run_query');
+    assert.equal(rq.database, 'postgres');
+  });
+});
