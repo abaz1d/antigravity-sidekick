@@ -2,7 +2,7 @@
   "name": "sidekick",
   "displayName": "Sidekick",
   "description": "Right-sidebar developer workbench inside Antigravity Desktop: Explorer & Rich Preview, Code Search, Source Control, SSH/SFTP & Terminal, WireGuard VPN, API Client (.bru), Database Monitor (PostgreSQL, MySQL, Redis, SQLite), and Services/Ports/Docker/Tasks.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "author": {
     "name": "abaz1d",
     "url": "https://github.com/abaz1d"
