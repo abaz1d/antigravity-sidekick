@@ -137,14 +137,14 @@ test('/office-raw serves .docx bytes with auth and refuses other types', async (
   const termManager = new TerminalManager();
   try {
     writeFileSync(join(dir, 'a.docx'), 'PK-docx-bytes');
-    writeFileSync(join(dir, 'b.xlsx'), 'xlsx');
+    writeFileSync(join(dir, 'b.pptx'), 'pptx');
     createSidekickServer(dataDir, { terminalManager: termManager });
     const srv = await termManager.ensureWsServer();
     const httpOrigin = srv.origin.replace(/^ws:/, 'http:');
     const q = (rel, token = srv.token) =>
       `${httpOrigin}/office-raw?token=${encodeURIComponent(token)}&workspace=${encodeURIComponent(dir)}&relPath=${encodeURIComponent(rel)}`;
     assert.equal((await fetch(q('a.docx', 'bad'))).status, 401);
-    assert.equal((await fetch(q('b.xlsx'))).status, 415);
+    assert.equal((await fetch(q('b.pptx'))).status, 415);
     assert.equal((await fetch(q('../a.docx'))).status, 404);
     const ok = await fetch(q('a.docx'));
     assert.equal(ok.status, 200);

@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, posix, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -971,7 +971,14 @@ export function createSidekickServer(
       res.end();
     }
   });
-  // Raw bytes of a .docx so the UI can render it in-process (no LibreOffice, no network)
+  const OFFICE_RAW_MIME_BY_EXT = {
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.docm': 'application/vnd.ms-word.document.macroEnabled.12',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.xlsm': 'application/vnd.ms-excel.sheet.macroEnabled.12',
+    '.xltx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.template',
+  };
+  // Raw bytes of OOXML documents (.docx/.docm/.xlsx/.xlsm/.xltx) so the UI can render them in-process (no LibreOffice, no network)
   termManager.registerHttpHandler('/office-raw', (url, req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405);
@@ -981,7 +988,8 @@ export function createSidekickServer(
     try {
       const ws = resolveWorkspaceRoot(url.searchParams.get('workspace') || '');
       const target = resolveInsideWorkspace(ws, url.searchParams.get('relPath') || '');
-      if (!/\.(docx|docm)$/i.test(target)) {
+      const mime = OFFICE_RAW_MIME_BY_EXT[extname(target).toLowerCase()];
+      if (!mime) {
         res.writeHead(415);
         res.end();
         return;
@@ -994,7 +1002,7 @@ export function createSidekickServer(
       }
       serveStreamWithRanges(req, res, {
         size: st.size,
-        mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        mime,
         createStream: (opts) => createReadStream(target, opts),
       });
     } catch {
@@ -1297,7 +1305,7 @@ export function createSidekickServer(
               const httpOrigin = srv.origin.replace(/^ws:/, 'http:');
               const route = officeConvertible ? 'office-pdf' : 'media';
               data.mediaUrl = `${httpOrigin}/${route}?token=${encodeURIComponent(srv.token)}&workspace=${encodeURIComponent(data.workspace)}&relPath=${encodeURIComponent(data.relPath)}`;
-              if (officeConvertible && /\.(docx|docm)$/i.test(data.name || relPath)) {
+              if (officeConvertible && OFFICE_RAW_MIME_BY_EXT[extname(data.name || relPath).toLowerCase()]) {
                 data.officeRawUrl = `${httpOrigin}/office-raw?token=${encodeURIComponent(srv.token)}&workspace=${encodeURIComponent(data.workspace)}&relPath=${encodeURIComponent(data.relPath)}`;
               }
               if (officeConvertible) {

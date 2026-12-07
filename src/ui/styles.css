@@ -7353,6 +7353,36 @@ select.db-field-input {
   overflow: auto;
 }
 
+.rich-xlsx-stage,
+.rich-xlsx-wrap,
+.rich-xlsx-grid {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.rich-xlsx-stage > .rich-media-fallback,
+.rich-xlsx-grid > .sidebar-empty {
+  margin: auto;
+}
+
+.rich-xlsx-sheets {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--sk-border);
+  background: var(--sk-bg-panel);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.rich-xlsx-sheets .action-chip {
+  flex-shrink: 0;
+}
+
 .rich-docx-pages {
   min-width: min-content;
 }

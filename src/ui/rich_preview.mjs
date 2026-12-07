@@ -2,6 +2,7 @@ import { esc, highlightLine } from '../highlight.mjs';
 import { clampDocxZoom, mountDocxViewer } from './docx_host.mjs';
 import { mountMicrosoftViewer } from './office_viewer.mjs';
 import { clampPdfZoom, mountNativePdf, mountPdfViewer, readPdfMode } from './pdf_host.mjs';
+import { mountXlsxViewer } from './xlsx_host.mjs';
 
 const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.mdx']);
 const MERMAID_EXTS = new Set(['.mmd', '.mermaid']);
@@ -959,6 +960,64 @@ function renderDocxPreview(activeTab, body, ps, { openExternalUrl, openWithSyste
     });
 }
 
+function renderXlsxPreview(activeTab, body, ps, { openExternalUrl, openWithSystemApp, openRelativeLink }, app) {
+  const absPath = activeTab.workspace && activeTab.relPath ? `${activeTab.workspace}/${activeTab.relPath}` : '';
+  const sizeText = formatBytes(activeTab.data?.size);
+  const baseMeta = [sizeText, 'Excel workbook'].filter(Boolean).join(' · ');
+  body.innerHTML = `
+    <div class="rich-preview-shell">
+      <div class="rich-preview-toolbar rich-preview-toolbar--compact">
+        <div class="rich-preview-meta" id="richXlsxMeta">${esc(baseMeta)}</div>
+        <div class="rich-preview-controls">
+          ${absPath ? `<button type="button" class="action-chip" id="btnPreviewOpenApp">Open in ${esc(app)}</button>` : ''}
+        </div>
+      </div>
+      <div class="rich-xlsx-stage" id="richXlsxStage"><div class="rich-media-fallback">Loading spreadsheet…</div></div>
+    </div>
+  `;
+  const openAppBtn = body.querySelector('#btnPreviewOpenApp');
+  if (openAppBtn && absPath) openAppBtn.onclick = () => openWithSystemApp?.(absPath);
+  const goMicrosoft = () => {
+    ps.officeMs = 'consent';
+    renderRichPreviewBody(activeTab, body, { openExternalUrl, openWithSystemApp, openRelativeLink });
+  };
+
+  activeTab.pdfViewer?.destroy?.();
+  activeTab.pdfViewer = null;
+  const stage = body.querySelector('#richXlsxStage');
+  const metaEl = body.querySelector('#richXlsxMeta');
+  const token = Symbol('xlsx');
+  activeTab.pdfViewToken = token;
+  const current = () => activeTab.pdfViewToken === token && stage.isConnected;
+
+  mountXlsxViewer(stage, activeTab.data.officeRawUrl, {
+    initialSheet: ps.xlsxSheet ?? 0,
+    onSheetChange(info) {
+      if (!current()) return;
+      ps.xlsxSheet = info.index;
+      if (metaEl) {
+        const sheetPart = info.sheetCount > 1 ? `Sheet ${info.index + 1}/${info.sheetCount}` : '';
+        const dimPart = `${info.rowCount}${info.truncatedRows ? '+' : ''} × ${info.colCount}${info.truncatedCols ? '+' : ''}`;
+        metaEl.textContent = [baseMeta, sheetPart, dimPart].filter(Boolean).join(' · ');
+      }
+    },
+  })
+    .then((viewer) => {
+      if (!current()) {
+        viewer.destroy();
+        return;
+      }
+      activeTab.pdfViewer = viewer;
+    })
+    .catch((err) => {
+      if (!current()) return;
+      const msg = err?.message || 'Unknown error';
+      stage.innerHTML = `<div class="rich-media-fallback">Could not render this spreadsheet (${esc(msg)}).${absPath ? ` Use Open in ${esc(app)} above.` : ''}${activeTab.data?.officeShareUrl ? `<div><button type="button" class="action-chip rich-office-open" id="btnMsFromError">Preview with Microsoft Online</button></div>` : ''}</div>`;
+      const msErr = stage.querySelector('#btnMsFromError');
+      if (msErr) msErr.onclick = goMicrosoft;
+    });
+}
+
 function renderOfficeMicrosoft(activeTab, body, ps, { openExternalUrl, openWithSystemApp, openRelativeLink }, variant) {
   const absPath = activeTab.workspace && activeTab.relPath ? `${activeTab.workspace}/${activeTab.relPath}` : '';
   const sizeText = formatBytes(activeTab.data?.size);
@@ -1046,7 +1105,12 @@ export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWi
       return;
     }
     if (activeTab.data?.officeRawUrl) {
-      // .docx: rendered in-process (no LibreOffice or network needed)
+      if (app === 'Excel') {
+        // .xlsx/.xlsm/.xltx: rendered in-process (no LibreOffice or network needed)
+        renderXlsxPreview(activeTab, body, ps, { openExternalUrl, openWithSystemApp, openRelativeLink }, app);
+        return;
+      }
+      // .docx/.docm: rendered in-process (no LibreOffice or network needed)
       renderDocxPreview(activeTab, body, ps, { openExternalUrl, openWithSystemApp, openRelativeLink }, app);
       return;
     }
