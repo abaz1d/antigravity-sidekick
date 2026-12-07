@@ -89,7 +89,7 @@ export function createServerWatch({ ping, onDown, onUp, isPaused = () => false, 
   return { suspect, retry, isDown: () => down };
 }
 
-export function createErrorCenter({ doc = document, copyText, getContext = () => '', now = () => new Date() } = {}) {
+export function createErrorCenter({ doc = document, copyText, reportIssue, getContext = () => '', now = () => new Date() } = {}) {
   let open = null; // { key, host, close }
   const queue = [];
   const dismissed = new Set();
@@ -154,6 +154,15 @@ export function createErrorCenter({ doc = document, copyText, getContext = () =>
       bar.appendChild(b);
       return b;
     };
+    if (reportIssue) {
+      const b = doc.createElement('button');
+      b.type = 'button';
+      b.className = 'btn-sm secondary sk-error-report';
+      b.textContent = 'Report on GitHub';
+      b.title = 'Opens a prefilled issue; nothing is sent until you submit it';
+      b.onclick = () => reportIssue({ title: item.title, reason: item.reason, details: item.details });
+      bar.insertBefore(b, bar.querySelector('.sk-error-spacer'));
+    }
     button('Close', !item.actions.length, () => close({ byUser: true }));
     item.actions.forEach((a, i) => {
       const b = button(a.label, i === item.actions.length - 1, async () => {

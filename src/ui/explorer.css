@@ -616,6 +616,10 @@ body[data-indent-guides="always"] .tree-guide.active {
   user-select: text;
 }
 
+.sk-error .sk-dialog-actions {
+  flex-wrap: wrap;
+}
+
 .sk-error-spacer {
   flex: 1;
 }

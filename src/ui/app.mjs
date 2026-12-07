@@ -54,6 +54,7 @@ import {
   isCommandPaletteShortcut,
 } from './command_palette.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
+import { buildIssueUrl } from './error_report.mjs';
 import { createErrorCenter, createServerWatch, describeCalls, describeError, isConnectionError } from './error_center.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -325,6 +326,12 @@ function showToast(msg, opts) {
 const errorCenter = createErrorCenter({
   copyText: async (text) => {
     if (!(await copyTextReliable(text))) throw new Error('Clipboard blocked');
+  },
+  reportIssue: (report) => {
+    const tabs = state.tabs.flatMap((t) => [t.name, t.workspaceName]);
+    const folders = [...state.workspaces, ...state.roots.map((r) => r.name), ...state.gitRepos.map((r) => r.name)];
+    const names = [...tabs, ...folders.map((f) => String(f || '').split(/[\\/]/).pop())];
+    return openExternalUrl(buildIssueUrl({ ...report, names, version: updateState.currentVersion, platform: UI_PLATFORM }));
   },
   getContext: () => {
     const tab = state.tabs.find((t) => t.key === state.activeTabKey);

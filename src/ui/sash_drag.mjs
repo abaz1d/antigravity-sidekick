@@ -3,11 +3,15 @@
 
 export function wireSashDrag(el, { start, move, end } = {}) {
   let pointer = null;
+  const win = typeof window !== 'undefined' ? window : null;
   const stop = () => {
     if (pointer === null) return;
     const id = pointer;
     pointer = null;
     el.classList.remove('dragging');
+    win?.removeEventListener?.('pointerup', stop);
+    win?.removeEventListener?.('pointercancel', stop);
+    win?.removeEventListener?.('blur', stop);
     try {
       el.releasePointerCapture?.(id);
     } catch {}
@@ -18,6 +22,9 @@ export function wireSashDrag(el, { start, move, end } = {}) {
     e.preventDefault?.();
     pointer = e.pointerId ?? 0;
     el.classList.add('dragging');
+    win?.addEventListener?.('pointerup', stop);
+    win?.addEventListener?.('pointercancel', stop);
+    win?.addEventListener?.('blur', stop);
     try {
       el.setPointerCapture?.(pointer);
     } catch {}
