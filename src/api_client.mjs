@@ -1685,10 +1685,12 @@ function resolveRequestConnection(
     ? [...new Set(usedSecrets.map((k) => String(vars[k] ?? '')).filter(Boolean))].sort((a, b) => b.length - a.length)
     : [];
 
-  if (restrictSecretsToKnownHosts && usedSecrets.length > 0) {
+  let hostTrusted = !restrictSecretsToKnownHosts;
+  if (restrictSecretsToKnownHosts && secretKeys.length > 0) {
     const targetHost = hostOfUrl(interpolateVars(req.url, vars).trim());
     const trusted = workspaceTrustedHosts(workspace, trustedVars, { linkedCollections });
-    if (!targetHost || !trusted.has(targetHost)) {
+    hostTrusted = Boolean(targetHost && trusted.has(targetHost));
+    if (usedSecrets.length > 0 && !hostTrusted) {
       throw new Error(
         `Refusing to send secret variable(s) ${usedSecrets.map((k) => `{{${k}}}`).join(', ')} to ` +
           `"${targetHost || req.url}": agent requests may only send secrets to hosts already used by this ` +
@@ -1742,7 +1744,7 @@ function resolveRequestConnection(
     else headers.set(k, v);
   }
 
-  return { req, vars, urlObj, headers, secretValues };
+  return { req, vars, urlObj, headers, secretValues, secretKeys, hostTrusted };
 }
 
 export async function executeApiRequest(
@@ -1991,12 +1993,22 @@ export class WsClientManager {
     return event;
   }
 
-  async connect(rawReq, { workspace = '', envId = '', rejectUnauthorized = true, linkedCollections = [] } = {}) {
+  async connect(
+    rawReq,
+    {
+      workspace = '',
+      envId = '',
+      rejectUnauthorized = true,
+      restrictSecretsToKnownHosts = false,
+      linkedCollections = [],
+    } = {},
+  ) {
     this._evictIfFull();
-    const { req, vars, urlObj, headers } = resolveRequestConnection(rawReq, {
+    const { req, vars, urlObj, headers, secretKeys, hostTrusted } = resolveRequestConnection(rawReq, {
       workspace,
       envId,
       allowWs: true,
+      restrictSecretsToKnownHosts,
       linkedCollections,
     });
     const { default: WebSocket } = await loadWsClient();
@@ -2008,6 +2020,9 @@ export class WsClientManager {
       url: urlObj.toString(),
       displayUrl,
       vars,
+      secretKeys,
+      hostTrusted,
+      restrictSecretsToKnownHosts,
       status: 'connecting',
       seq: 0,
       events: [],
@@ -2095,10 +2110,20 @@ export class WsClientManager {
     if (!session.upstream || session.upstream.readyState !== 1) {
       throw new Error('WebSocket is not connected.');
     }
-    const text = interpolateVars(String(payload ?? ''), session.vars);
+    const raw = String(payload ?? '');
+    if (session.restrictSecretsToKnownHosts && !session.hostTrusted && session.secretKeys?.length) {
+      const used = [...referencedVarKeys(raw)].filter((k) => session.secretKeys.includes(k));
+      if (used.length > 0) {
+        throw new Error(
+          `Refusing to send secret variable(s) ${used.map((k) => `{{${k}}}`).join(', ')} to an untrusted WebSocket host.`,
+        );
+      }
+    }
+    const text = interpolateVars(raw, session.vars);
     session.upstream.send(text);
+    const logged = session.restrictSecretsToKnownHosts ? raw : text;
     const event = this._pushEvent(session, 'out', 'text', {
-      data: text,
+      data: logged,
       bytes: Buffer.byteLength(text, 'utf-8'),
       truncated: false,
       isJson: tryDetectJson(text),

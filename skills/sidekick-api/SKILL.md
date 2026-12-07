@@ -11,7 +11,7 @@ Use `sidekick_api_client` on MCP server `sidekick_sidekick` together with `open_
 1. Call `sidekick_api_client` with `action: "list"` and `workspace_path` to see existing `.bru` collections and environments.
 2. To import an existing cURL command or Postman collection, call `sidekick_api_client` with `action: "import"`, `format: "curl" | "postman" | "bru"`, `rawText`, and `workspace_path`.
 3. To save a newly built endpoint into the workspace collection so the user can re-run it visually, call `sidekick_api_client` with `action: "save"`, `workspace_path`, and `request`.
-4. To execute a request, call `sidekick_api_client` with `action: "send"`, `workspace_path`, and `request` (optionally `envId`).
+4. To execute an HTTP request, call `sidekick_api_client` with `action: "send"`, `workspace_path`, and `request` (optionally `envId`). Use `action: "history"` to inspect recent requests, or `ws_connect` / `ws_send` / `ws_poll` / `ws_disconnect` for WebSocket endpoints.
 5. Offer or open the visual API Client via `open_sidekick(workspace_path, view: "api")` with `[⚡ Open Sidekick](sidecar://sidekick/)`.
 
 ## Safety Guardrails

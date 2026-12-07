@@ -18,13 +18,19 @@ Use the `open_sidekick` MCP tool (server `sidekick_sidekick`) to open or update 
    - `api`: API Client with Postman-style UI and Bruno `.bru` workspace collections.
    - `db`: Database Monitor for PostgreSQL, MySQL/MariaDB, Redis, and SQLite.
    - `services`: Workspace Tasks/Scripts (`package.json`, `Makefile`, `mise.toml`), Listening TCP Ports, and Docker Containers.
+   - `terminal`: Open and focus the integrated Terminal Drawer (can also pass `terminal: true` alongside another `view`).
 3. Calling `open_sidekick` again updates the already-open Sidekick panel in place.
 
 ## Companion Read/Test MCP Tools
-- `sidekick_db_inspect`: read-only database inspection using `.env` or saved connections.
-- `sidekick_api_client`: list, import, save, convert, and run `.bru` API requests.
-- `sidekick_vpn_status`: read-only check of WireGuard tunnel status.
-- `sidekick_ssh_list`: read-only list of configured SSH hosts and snippets.
-- `sidekick_services_inspect`: read-only inspection of workspace tasks, listening TCP ports, Docker containers, and container logs.
+- `sidekick_db_inspect`: read-only database inspection and query history using `.env` or saved connections.
+- `sidekick_api_client`: list, import, save, convert, inspect history, and run `.bru` HTTP or WebSocket requests.
+- `sidekick_vpn_status`: read-only check of WireGuard/OpenVPN/macOS VPN tunnel status and DNS diagnostics.
+- `sidekick_ssh_list`: read-only list of configured SSH hosts (with port-forward rules) and snippets.
+- `sidekick_ssh_tunnel`: list, start, or stop SSH port-forwarding tunnels configured on saved hosts.
+- `sidekick_sftp_inspect`: read-only SFTP connect/browse/read remote files using saved SSH hosts.
+- `sidekick_services_inspect`: read-only inspection of workspace tasks, listening TCP ports, Docker containers/logs, system CPU/RAM/disk/battery, and Antigravity AI quota/usage.
+- `sidekick_services_action`: start/stop/restart Docker containers or terminate a listening port PID (requires `confirmed: true` after user approval).
+- `sidekick_git_inspect`: read-only Git branches, paginated commit log, commit details/files, stashes, line blame, and remote URLs.
+- `sidekick_terminal`: open/focus Terminal Drawer tabs, run commands or workspace tasks, list sessions, send input, read logs, or close a specific session.
 
 Always include `[⚡ Open Sidekick](sidecar://sidekick/)` after opening or updating the panel.

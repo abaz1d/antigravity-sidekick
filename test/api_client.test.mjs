@@ -953,3 +953,35 @@ docs: |-
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('WsClientManager enforces restrictSecretsToKnownHosts on connect and send', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'sk-ws-sec-'));
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise((r) => wss.once('listening', r));
+  const addr = wss.address();
+  const wsManager = new WsClientManager();
+  try {
+    writeFileSync(join(ws, '.env'), 'WS_SECRET=top-secret-val\n');
+    await assert.rejects(
+      () =>
+        wsManager.connect(
+          { url: 'wss://untrusted.example.com/socket?token={{WS_SECRET}}' },
+          { workspace: ws, restrictSecretsToKnownHosts: true },
+        ),
+      /Refusing to send secret/,
+    );
+
+    const conn = await wsManager.connect(
+      { url: `ws://127.0.0.1:${addr.port}` },
+      { workspace: ws, restrictSecretsToKnownHosts: true },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const sent = wsManager.send(conn.sessionId, 'hello {{WS_SECRET}}');
+    assert.equal(sent.event.data, 'hello {{WS_SECRET}}');
+    wsManager.disconnect(conn.sessionId);
+  } finally {
+    wsManager.disposeAll();
+    await new Promise((r) => wss.close(r));
+    rmSync(ws, { recursive: true, force: true });
+  }
+});

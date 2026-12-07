@@ -16,6 +16,7 @@ When this skill or slash command `/sk` is invoked, immediately open or update th
   - `api`, `rest`, `http`, `postman`, `bruno`, `bru`, `curl` -> `view: "api"`
   - `db`, `database`, `sql`, `postgres`, `mysql`, `redis`, `sqlite` -> `view: "db"`
   - `services`, `ports`, `port`, `docker`, `tasks`, `scripts` -> `view: "services"`
+  - `terminal`, `term`, `shell`, `drawer` -> `view: "terminal"` (or `terminal: true`)
   - Search query provided (e.g. `/sk search foo` or `/sk find foo`) -> `view: "search"` and `query: "<term>"`
   - Relative file path provided -> `view: "explorer"` and `file: "<relative/path>"`
   - Otherwise -> `view: "explorer"`

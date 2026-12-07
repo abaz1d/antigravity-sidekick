@@ -56,8 +56,9 @@ export function splitPrefix(index, length) {
   return index === length - 1 ? '└' : '├';
 }
 
-/** The tab title VS Code shows: the foreground process ("node", "vim"), else the shell name. */
+/** The tab title VS Code shows: custom agent/task title if set, else foreground process ("node", "vim"), else shell name. */
 export function terminalLabel(session) {
+  if (session?.customTitle && session?.title) return session.title;
   return session?.processTitle || session?.title || 'zsh';
 }
 
@@ -129,6 +130,14 @@ function sessionMatchesWorkspaces(session, workspaces) {
   return Boolean(targetContainer && sessContainer && targetContainer === sessContainer);
 }
 
+function sessionMatchesEvent(ev, workspaces) {
+  if (sessionMatchesWorkspaces(ev, workspaces)) return true;
+  const targets = [...new Set((Array.isArray(workspaces) ? workspaces : []).map(normPath).filter(Boolean))];
+  const cwd = normPath(ev?.cwd);
+  if (!cwd || targets.length === 0) return false;
+  return targets.some((tr) => cwd === tr || cwd.startsWith(`${tr}/`));
+}
+
 function isSessionNotFoundError(err) {
   return /terminal session not found/i.test(String(err?.message || err || ''));
 }
@@ -178,6 +187,11 @@ export function createTerminalController({
   let restoringLayout = false;
   let queuedRemoteSync = null;
   let shellProfiles = [];
+  let controlWs = null;
+  let controlWsUrl = null;
+  let controlWsConnected = false;
+  let lastAgentEventSeq = 0;
+  let agentEventQueue = Promise.resolve();
 
   const findCtrl = createTerminalFindController({
     getContainer: () => $('termViewport'),
@@ -691,18 +705,21 @@ export function createTerminalController({
     projectRoot,
     projectRoots,
     forceNew = false,
+    attachOnly = false,
     open = true,
     hostId,
     host,
     quickInput,
     title,
+    customTitle = false,
     split = false,
     targetGroupId = null,
     shell,
     slotKey = '',
     autoDefault = false,
   } = {}) {
-    if (open) termState.open = true;
+    const prevOpen = termState.open;
+    if (open && !attachOnly) termState.open = true;
     termState.opening = true;
     renderDrawerChrome();
 
@@ -767,12 +784,14 @@ export function createTerminalController({
         // which doubled the terminals of a split whenever another conversation restored it. "split" is only about
         // where the pane is shown here.
         forceNew: (!existingSessionId && Boolean(forceNew || split)) || undefined,
+        attachOnly: attachOnly || undefined,
         cols: approxCols,
         rows: approxRows,
         hostId: hostId || undefined,
         host: host || undefined,
         quickInput: quickInput || undefined,
         title: title || undefined,
+        customTitle: customTitle || undefined,
         shell: shell || undefined,
         shellIntegration: getSettings?.()?.terminalShellIntegration !== false,
         slotKey: slotKey || undefined,
@@ -785,6 +804,17 @@ export function createTerminalController({
         if (Array.isArray(res.projectRoots)) existing.projectRoots = res.projectRoots;
         if (res.containerKey !== undefined) existing.containerKey = res.containerKey;
         if (res.processTitle) existing.processTitle = res.processTitle;
+        if (title && customTitle) {
+          existing.title = title;
+          existing.customTitle = true;
+        } else if (res.title && res.customTitle) {
+          existing.title = res.title;
+          existing.customTitle = true;
+        }
+        if (res.cwd) {
+          existing.cwd = res.cwd;
+          existing.subLabel = shortPathName(res.cwd);
+        }
         termState.activeGroupId = alreadyMounted.group.id;
         termState.activeSessionId = existing.id;
         if (open) termState.open = true;
@@ -814,7 +844,8 @@ export function createTerminalController({
       xterm.open(paneEl);
 
       const isSsh = (res.kind || kind) === 'ssh';
-      const displayTitle = isSsh ? 'ssh' : res.title || 'zsh';
+      const hasCustomTitle = Boolean(res.customTitle || (customTitle && title));
+      const displayTitle = isSsh ? 'ssh' : (hasCustomTitle ? (title || res.title) : res.title) || 'zsh';
       const subLabel = isSsh
         ? (res.title || title || '').replace(/^ssh\s+/i, '')
         : shortPathName(res.cwd || inheritedCwd || '');
@@ -822,6 +853,7 @@ export function createTerminalController({
       const session = {
         id: res.sessionId,
         title: displayTitle,
+        customTitle: hasCustomTitle,
         processTitle: isSsh ? '' : res.processTitle || '',
         subLabel,
         kind: res.kind || kind,
@@ -953,6 +985,7 @@ export function createTerminalController({
       }
 
       termState.activeSessionId = session.id;
+      if (open) termState.open = true;
       termState.opening = false;
       renderDrawerChrome();
 
@@ -962,8 +995,14 @@ export function createTerminalController({
       return session;
     } catch (err) {
       termState.opening = false;
-      renderDrawerChrome();
       const msg = String(err?.message || err || 'Unknown error');
+      if (attachOnly && (isSessionClosedError(err) || isSessionNotFoundError(err))) {
+        if (termState.groups.length === 0) termState.open = prevOpen;
+        renderDrawerChrome();
+        flushQueuedRemoteSync();
+        return null;
+      }
+      renderDrawerChrome();
       if (/maximum of \d+ terminal sessions/i.test(msg) && openTerminalMonitor) {
         showToast(`Terminal failed: ${msg}`, {
           type: 'error',
@@ -1133,6 +1172,149 @@ export function createTerminalController({
     }
   }
 
+  function connectControlWs(url) {
+    if (!url || typeof WebSocket === 'undefined') return;
+    if (
+      controlWs &&
+      controlWsUrl === url &&
+      (controlWs.readyState === WebSocket.OPEN || controlWs.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    if (controlWs) {
+      try {
+        controlWs.onopen = null;
+        controlWs.onmessage = null;
+        controlWs.onerror = null;
+        controlWs.onclose = null;
+        controlWs.close();
+      } catch {}
+      controlWs = null;
+      controlWsConnected = false;
+    }
+    controlWsUrl = url;
+    try {
+      const ws = new WebSocket(url);
+      controlWs = ws;
+      ws.onopen = () => {
+        if (controlWs === ws) controlWsConnected = true;
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'agent_terminal_sync') {
+            for (const closedId of msg.closedSessionIds || []) {
+              if (findSessionAndGroup(closedId)) detachClientPane(closedId);
+            }
+            if (Array.isArray(msg.events) && msg.events.length > 0) {
+              applyAgentEvents(msg.events);
+            }
+          } else if (msg.type === 'agent_terminal' && msg.event) {
+            applyAgentEvents([msg.event]);
+          }
+        } catch {
+          // Ignore malformed control frame
+        }
+      };
+      ws.onerror = () => {
+        if (controlWs === ws) controlWsConnected = false;
+      };
+      ws.onclose = () => {
+        if (controlWs === ws) {
+          controlWs = null;
+          controlWsConnected = false;
+        }
+      };
+    } catch {
+      controlWs = null;
+      controlWsConnected = false;
+    }
+  }
+
+  async function processAgentEvent(ev, { forceAttachAll = false } = {}) {
+    if (!ev || typeof ev.seq !== 'number' || ev.seq <= lastAgentEventSeq) return false;
+    lastAgentEventSeq = ev.seq;
+    if (ev.action === 'close') {
+      if (ev.sessionId && findSessionAndGroup(ev.sessionId)) {
+        detachClientPane(ev.sessionId);
+        return true;
+      }
+      return false;
+    }
+    if (ev.action !== 'open' || !ev.sessionId) return false;
+    const wsList = activeWsList();
+    if (!forceAttachAll && wsList.length > 0 && !sessionMatchesEvent(ev, wsList)) {
+      return false;
+    }
+    const mounted = findSessionAndGroup(ev.sessionId);
+    if (mounted) {
+      const existing = mounted.session;
+      if (ev.title && ev.customTitle) {
+        existing.title = ev.title;
+        existing.customTitle = true;
+      }
+      if (ev.cwd && normPath(ev.cwd) !== existing.cwd) {
+        existing.cwd = normPath(ev.cwd);
+        existing.subLabel = shortPathName(existing.cwd);
+      }
+      if (ev.focusDrawer !== false) {
+        termState.activeGroupId = mounted.group.id;
+        termState.activeSessionId = existing.id;
+        termState.open = true;
+      }
+      renderDrawerChrome();
+      if (termState.open) scheduleFitActive({ focus: ev.focusDrawer !== false });
+      return true;
+    }
+    const sess = await openTerminal({
+      kind: 'local',
+      existingSessionId: ev.sessionId,
+      cwd: ev.cwd,
+      projectRoot: ev.projectRoot || ev.cwd,
+      projectRoots: ev.projectRoots,
+      title: ev.title || undefined,
+      customTitle: Boolean(ev.customTitle),
+      attachOnly: true,
+      open: ev.focusDrawer !== false,
+    });
+    return Boolean(sess);
+  }
+
+  function applyAgentEvents(events) {
+    const incoming = (Array.isArray(events) ? events : [])
+      .filter((ev) => ev && typeof ev.seq === 'number' && ev.seq > lastAgentEventSeq)
+      .sort((a, b) => a.seq - b.seq);
+    if (incoming.length === 0) return Promise.resolve(false);
+    const run = agentEventQueue
+      .catch(() => false)
+      .then(async () => {
+        let changed = false;
+        for (const ev of incoming) {
+          if (await processAgentEvent(ev)) changed = true;
+        }
+        return changed;
+      });
+    agentEventQueue = run.catch(() => false);
+    return run;
+  }
+
+  async function syncAgentEvents() {
+    if (syncingServer || termState.opening) return false;
+    try {
+      const res = await callTool('sidekick_term_io', { action: 'list' });
+      if (res?.controlWsUrl) connectControlWs(res.controlWsUrl);
+      for (const closedId of res?.closedSessionIds || []) {
+        if (findSessionAndGroup(closedId)) detachClientPane(closedId);
+      }
+      if (Array.isArray(res?.agentEvents) && res.agentEvents.length > 0) {
+        return await applyAgentEvents(res.agentEvents);
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+    return false;
+  }
+
   function flushQueuedRemoteSync() {
     if (!queuedRemoteSync || syncingServer || termState.opening) return;
     const { args, resolve } = queuedRemoteSync;
@@ -1253,7 +1435,9 @@ export function createTerminalController({
     const drawerWasEmpty = termState.groups.length === 0;
     try {
       const res = await callTool('sidekick_term_io', { action: 'list' });
+      if (res?.controlWsUrl) connectControlWs(res.controlWsUrl);
       let serverList = Array.isArray(res?.sessions) ? res.sessions : [];
+      const agentEvents = Array.isArray(res?.agentEvents) ? res.agentEvents : [];
       const closedIds = new Set(Array.isArray(res?.closedSessionIds) ? res.closedSessionIds : []);
       if (res && !Array.isArray(res.closedSessionIds) && !warnedOldServer) {
         warnedOldServer = true;
@@ -1333,6 +1517,10 @@ export function createTerminalController({
             s.cwd = normPath(sv.cwd);
             s.subLabel = shortPathName(s.cwd);
           }
+          if (sv.title && sv.customTitle) {
+            s.title = sv.title;
+            s.customTitle = true;
+          }
           if (Array.isArray(sv.projectRoots)) s.projectRoots = sv.projectRoots;
           if (sv.containerKey !== undefined) s.containerKey = sv.containerKey;
           const wsActive = s.ws && (s.ws.readyState === WebSocket.OPEN || s.ws.readyState === WebSocket.CONNECTING);
@@ -1343,6 +1531,8 @@ export function createTerminalController({
               cwd: sv.cwd,
               projectRoot: sv.projectRoot || s.projectRoot,
               projectRoots: sv.projectRoots,
+              title: sv.title,
+              customTitle: Boolean(sv.customTitle),
               open: Boolean(termState.open || restoreOpen === true),
             });
           }
@@ -1374,6 +1564,8 @@ export function createTerminalController({
               cwd: sv.cwd,
               projectRoot: sv.projectRoot || sv.cwd,
               projectRoots: sv.projectRoots,
+              title: sv.title,
+              customTitle: Boolean(sv.customTitle),
               split: Boolean(groupId),
               targetGroupId: groupId,
               open: shouldOpenAttach,
@@ -1400,6 +1592,8 @@ export function createTerminalController({
             cwd: sv.cwd,
             projectRoot: sv.projectRoot || sv.cwd,
             projectRoots: sv.projectRoots,
+            title: sv.title,
+            customTitle: Boolean(sv.customTitle),
             open: shouldOpenAttach,
           });
         }
@@ -1424,6 +1618,48 @@ export function createTerminalController({
         if (restoreOpen && termState.groups.length > 0) termState.open = true;
         else if (!restoreOpen) termState.open = false;
       }
+      let agentFocusedDrawer = false;
+      if (agentEvents.length > 0) {
+        const unseen = agentEvents
+          .filter((ev) => ev && typeof ev.seq === 'number' && ev.seq > lastAgentEventSeq)
+          .sort((a, b) => a.seq - b.seq);
+        for (const ev of unseen) {
+          lastAgentEventSeq = ev.seq;
+          if (ev.action === 'close') {
+            if (ev.sessionId && findSessionAndGroup(ev.sessionId)) detachClientPane(ev.sessionId);
+            continue;
+          }
+          if (ev.action !== 'open' || !ev.sessionId) continue;
+          if (targetRoots.length > 0 && !sessionMatchesEvent(ev, targetRoots)) continue;
+          if (!serverById.has(ev.sessionId)) continue;
+          const mounted = findSessionAndGroup(ev.sessionId);
+          if (mounted) {
+            if (ev.title && ev.customTitle) {
+              mounted.session.title = ev.title;
+              mounted.session.customTitle = true;
+            }
+            if (ev.focusDrawer !== false) {
+              termState.activeGroupId = mounted.group.id;
+              termState.activeSessionId = mounted.session.id;
+              agentFocusedDrawer = true;
+            }
+          } else {
+            const attached = await openTerminal({
+              kind: 'local',
+              existingSessionId: ev.sessionId,
+              cwd: ev.cwd,
+              projectRoot: ev.projectRoot || ev.cwd,
+              projectRoots: ev.projectRoots,
+              title: ev.title || undefined,
+              customTitle: Boolean(ev.customTitle),
+              attachOnly: true,
+              open: ev.focusDrawer !== false,
+            });
+            if (attached && ev.focusDrawer !== false) agentFocusedDrawer = true;
+          }
+        }
+      }
+      if (agentFocusedDrawer) termState.open = true;
       if (restoreActiveSessionId) {
         const found = findSessionAndGroup(restoreActiveSessionId);
         if (found) {
@@ -1521,13 +1757,7 @@ export function createTerminalController({
     return 1;
   }
 
-  async function toggleDrawer() {
-    if (termState.open) {
-      termState.open = false;
-      renderDrawerChrome();
-      notifyChange();
-      return false;
-    }
+  async function openDrawer() {
     termState.open = true;
     renderDrawerChrome();
     if (termState.opening) return true;
@@ -1541,6 +1771,16 @@ export function createTerminalController({
       notifyChange();
     }
     return true;
+  }
+
+  async function toggleDrawer() {
+    if (termState.open) {
+      termState.open = false;
+      renderDrawerChrome();
+      notifyChange();
+      return false;
+    }
+    return openDrawer();
   }
 
   /** The panel area around xterm (gutter, splits, empty state) takes the terminal background. */
@@ -1818,11 +2058,15 @@ export function createTerminalController({
     closeSession,
     selectSession,
     hasSession: (id) => Boolean(findSessionAndGroup(id)),
+    openDrawer,
     toggleDrawer,
     sendToActive,
     syncTheme,
     applySettings,
     syncWithServer,
+    applyAgentEvents,
+    syncAgentEvents,
+    isControlWsConnected: () => controlWsConnected,
     openFind: () => findCtrl.open(),
     isOpen: () => termState.open,
     getHeight: () => termState.height,

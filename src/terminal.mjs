@@ -410,6 +410,33 @@ function sanitizeColsRows(cols, rows) {
 
 const ANSI_STRIP_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 
+const DESTRUCTIVE_COMMAND_PATTERNS = [
+  { re: /(?:^|[;&|\s(])sudo\s+rm\b/i, reason: 'privileged file deletion (sudo rm)' },
+  {
+    re: /(?:^|[;&|\s(])rm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+)*(?:-[a-zA-Z]*r[a-zA-Z]*\s+-[a-zA-Z]*f[a-zA-Z]*\s+|-[a-zA-Z]*f[a-zA-Z]*\s+-[a-zA-Z]*r[a-zA-Z]*\s+|-[a-zA-Z]*[rf][a-zA-Z]*\s+)*(?:\/(?:\s|$|[;&|])|~\/?(?:\s|$|[;&|])|\*(?:\s|$|[;&|])|\.\.?(?:\/|\s|$|[;&|])|\/(?:etc|usr|bin|sbin|var|System|Library|home|Users)\b)/i,
+    reason: 'recursive/forced deletion of critical or broad paths (rm)',
+  },
+  { re: /(?:^|[;&|\s(])rm\s+-[a-zA-Z]*rf[a-zA-Z]*\b|(?:^|[;&|\s(])rm\s+-[a-zA-Z]*fr[a-zA-Z]*\b/i, reason: 'recursive forced deletion (rm -rf)' },
+  { re: /(?:^|[;&|\s(])(?:mkfs(?:\.[a-z0-9]+)?|wipefs|fdisk|parted|diskutil\s+erase(?:Disk|Volume))\b/i, reason: 'disk formatting/partitioning' },
+  { re: /(?:^|[;&|\s(])dd\s+[^;&|]*\bof=\/dev\//i, reason: 'raw block device write (dd)' },
+  { re: />\s*\/dev\/(?:sd[a-z]|nvme\d|disk\d)/i, reason: 'redirection to block device' },
+  { re: /(?:^|[;&|\s(])git\s+(?:reset\s+--hard|clean\s+-[a-zA-Z]*f[a-zA-Z]*d|clean\s+-[a-zA-Z]*d[a-zA-Z]*f|push\s+(?:[^;&|]*\s)?(?:--force|-f)(?:\s|$|[;&|]))/i, reason: 'destructive git operation' },
+  { re: /\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE|FLUSHALL|FLUSHDB)\b/i, reason: 'destructive database statement' },
+  { re: /(?:^|[;&|\s(])docker\s+(?:system\s+prune|volume\s+(?:prune|rm))\b/i, reason: 'destructive Docker cleanup' },
+  { re: /(?:^|[;&|\s(])kubectl\s+delete\b/i, reason: 'Kubernetes resource deletion' },
+  { re: /(?:^|[;&|\s(])(?:chmod\s+-R\s+777|chown\s+-R\s+root|kill\s+-9\s+-1|shutdown|reboot|halt|poweroff)\b/i, reason: 'destructive system command' },
+  { re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, reason: 'fork bomb' },
+];
+
+export function detectDestructiveCommand(rawCommand) {
+  const cmd = String(rawCommand || '').trim();
+  if (!cmd) return null;
+  for (const { re, reason } of DESTRUCTIVE_COMMAND_PATTERNS) {
+    if (re.test(cmd)) return { risky: true, reason };
+  }
+  return null;
+}
+
 const SSH_ERROR_PATTERNS = [
   /operation timed out/i,
   /connection timed out/i,
@@ -489,6 +516,9 @@ export class TerminalManager {
     this.closedIds = new Map();
     this.upgradeHandlers = new Map();
     this.httpHandlers = new Map();
+    this.controlClients = new Set();
+    this.agentEvents = [];
+    this.nextAgentEventSeq = 0;
     this.httpServer = null;
     this.wss = null;
     this.wsPort = null;
@@ -558,6 +588,12 @@ export class TerminalManager {
             customHandler(url, wss, req, socket, head);
             return;
           }
+          if (url.pathname === '/events') {
+            wss.handleUpgrade(req, socket, head, (ws) => {
+              this._attachControlClient(ws);
+            });
+            return;
+          }
           const session = this.sessions.get(sessionId);
           if (!session) {
             socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
@@ -598,6 +634,52 @@ export class TerminalManager {
 
   getWsOrigin() {
     return this.wsOrigin;
+  }
+
+  getControlWsUrl() {
+    return this.wsOrigin ? `${this.wsOrigin}/events?token=${encodeURIComponent(this.wsToken)}` : null;
+  }
+
+  _attachControlClient(ws) {
+    this.controlClients.add(ws);
+    try {
+      ws.send(
+        JSON.stringify({
+          type: 'agent_terminal_sync',
+          events: this.listAgentEvents(),
+          closedSessionIds: this.recentlyClosed(),
+        }),
+      );
+    } catch {
+      // Socket closed before initial sync
+    }
+    ws.on('close', () => this.controlClients.delete(ws));
+    ws.on('error', () => this.controlClients.delete(ws));
+  }
+
+  emitAgentEvent(event) {
+    const seq = ++this.nextAgentEventSeq;
+    const record = { seq, ...event, at: Date.now() };
+    this.agentEvents.push(record);
+    if (this.agentEvents.length > 100) this.agentEvents.shift();
+    if (this.controlClients.size > 0) {
+      const payload = JSON.stringify({ type: 'agent_terminal', event: record });
+      for (const client of this.controlClients) {
+        if (client.readyState === 1) {
+          try {
+            client.send(payload);
+          } catch {
+            // Socket closed mid-write
+          }
+        }
+      }
+    }
+    return record;
+  }
+
+  listAgentEvents(sinceSeq = 0) {
+    const min = Number(sinceSeq) || 0;
+    return this.agentEvents.filter((ev) => ev.seq > min);
   }
 
   _broadcast(session, obj) {
@@ -723,16 +805,29 @@ export class TerminalManager {
         // Logging must never break the terminal
       }
     }
-    this._maybeSendStartupCommand(session);
+    if (session.kind === 'local' && session.startupCommand && !session.startupSent && data.includes('\x1b]633;B')) {
+      session.shellReady = true;
+      if (session.startupFallbackTimer) {
+        clearTimeout(session.startupFallbackTimer);
+        session.startupFallbackTimer = null;
+      }
+      this._maybeSendStartupCommand(session, 50);
+    } else {
+      this._maybeSendStartupCommand(session);
+    }
 
     this._broadcast(session, { type: 'data', data, seq });
     this._scheduleTitleCheck(session);
   }
 
-  _maybeSendStartupCommand(session) {
+  _maybeSendStartupCommand(session, delayMs = 400) {
     if (!session.startupCommand || session.startupSent || !session.shellReady || !session.alive) return;
     session.startupSent = true;
-    // Small delay so the remote prompt is drawn before the command arrives
+    if (session.startupFallbackTimer) {
+      clearTimeout(session.startupFallbackTimer);
+      session.startupFallbackTimer = null;
+    }
+    // Small delay so the prompt is drawn before the command arrives
     session.startupTimer = setTimeout(() => {
       session.startupTimer = null;
       if (!session.alive) return;
@@ -741,7 +836,8 @@ export class TerminalManager {
       } catch {
         // Session went away
       }
-    }, 400);
+    }, delayMs);
+    session.startupTimer.unref?.();
   }
 
   // ---- Tab title = foreground process (VS Code's "${process}") ----
@@ -835,10 +931,13 @@ export class TerminalManager {
     projectRoot = '',
     projectRoots = [],
     forceNew = false,
+    attachOnly = false,
     cols = 100,
     rows = 24,
     host = null,
     title = '',
+    customTitle = false,
+    startupCommand = '',
     shell = '',
     shellIntegration = true,
   } = {}) {
@@ -848,8 +947,11 @@ export class TerminalManager {
     // Asking for a live session by id is an attach, never a spawn, even with forceNew: a view that shows another
     // view's split pane sends both, and spawning there made every view add a PTY for the other's split.
     const idTarget = kind === 'local' && sessionId ? this.sessions.get(sessionId) : null;
-    const idLive = Boolean(idTarget && idTarget.kind === 'local' && idTarget.alive);
-    if (kind === 'local' && (slottedLive || idLive || !forceNew)) {
+    const idAttachable = Boolean(idTarget && idTarget.kind === 'local');
+    if (attachOnly && sessionId && !idAttachable) {
+      throw new Error(this.closedIds.has(sessionId) ? 'Terminal session was closed.' : 'Terminal session not found.');
+    }
+    if (kind === 'local' && (slottedLive || idAttachable || !forceNew)) {
       let lookupRoot = projectRoot || '';
       if (!lookupRoot && cwd && existsSync(cwd)) {
         try {
@@ -860,7 +962,7 @@ export class TerminalManager {
       }
       if (!lookupRoot && !projectRoots?.length) lookupRoot = homedir();
       const byId = sessionId ? this.sessions.get(sessionId) : null;
-      const matchedById = Boolean(byId && byId.kind === 'local' && byId.alive);
+      const matchedById = Boolean(byId && byId.kind === 'local');
       const existing = slottedLive
         ? slottedLive
         : matchedById
@@ -877,14 +979,17 @@ export class TerminalManager {
         }
         const wsInfo = await this.ensureWsServer();
         const size = sanitizeColsRows(cols, rows);
-        try {
-          existing.pty.resize(size.cols, size.rows);
-        } catch {
-          // Ignore resize failures on shutting down PTY
+        if (existing.alive) {
+          try {
+            existing.pty.resize(size.cols, size.rows);
+          } catch {
+            // Ignore resize failures on shutting down PTY
+          }
         }
         return {
           sessionId: existing.id,
           title: existing.title,
+          customTitle: Boolean(existing.customTitle),
           processTitle: existing.processTitle || '',
           shellIntegration: Boolean(existing.shellIntegration),
           profiles: detectShellProfiles(),
@@ -893,7 +998,8 @@ export class TerminalManager {
           projectRoot: existing.projectKey,
           projectRoots: existing.projectRoots || [],
           containerKey: existing.containerKey || null,
-          alive: true,
+          alive: existing.alive,
+          exitCode: existing.exitCode,
           reused: true,
           cursor: existing.nextSeq,
           sshState: existing.sshState,
@@ -1093,10 +1199,12 @@ export class TerminalManager {
     const exitedPromise = new Promise((res) => {
       resolveExited = res;
     });
+    const localStartupCmd = kind === 'local' ? String(startupCommand || '').replace(/[\r\n]+$/, '') : '';
     const session = {
       id,
       kind,
       title: sessionTitle,
+      customTitle: Boolean(kind === 'local' && customTitle && title),
       cwd: spawnCwd,
       projectKey: sessionProjectKey,
       projectRoots: sessionProjectRoots,
@@ -1116,11 +1224,15 @@ export class TerminalManager {
       connLogs,
       protocol,
       startupCommand: (() => {
+        if (kind === 'local') return localStartupCmd;
         const cdCmd = kind === 'ssh' && cwd && !/[\r\n\0]/.test(cwd) ? `cd -- ${shellQuote(cwd)}` : '';
         const base = hostSessionOpts?.startupCommand || '';
         return cdCmd && base ? `${cdCmd} && ${base}` : cdCmd || base;
       })(),
+      shellReady: false,
       startupSent: false,
+      startupTimer: null,
+      startupFallbackTimer: null,
       logStream: null,
       logPath: null,
       shellIntegration: integrated,
@@ -1147,6 +1259,14 @@ export class TerminalManager {
     ptyProc.onExit(({ exitCode }) => {
       session.alive = false;
       this._stopTitleWatch(session);
+      if (session.startupFallbackTimer) {
+        clearTimeout(session.startupFallbackTimer);
+        session.startupFallbackTimer = null;
+      }
+      if (session.startupTimer) {
+        clearTimeout(session.startupTimer);
+        session.startupTimer = null;
+      }
       session.exitCode = exitCode ?? 0;
       markExited();
       this._closeLog(session);
@@ -1169,6 +1289,15 @@ export class TerminalManager {
     });
 
     this.sessions.set(id, session);
+    if (kind === 'local' && session.startupCommand) {
+      session.startupFallbackTimer = setTimeout(() => {
+        session.startupFallbackTimer = null;
+        if (!session.alive || session.startupSent) return;
+        session.shellReady = true;
+        this._maybeSendStartupCommand(session, 0);
+      }, 350);
+      session.startupFallbackTimer.unref?.();
+    }
     if (kind === 'local' && slotKey) {
       this.slots.set(slotKey, id);
       // slots only matter while their session lives: drop stale ones so the map cannot grow without bound
@@ -1181,6 +1310,7 @@ export class TerminalManager {
     return {
       sessionId: id,
       title: session.title,
+      customTitle: Boolean(session.customTitle),
       processTitle: session.processTitle,
       shellIntegration: session.shellIntegration,
       profiles: detectShellProfiles(),
@@ -1256,11 +1386,42 @@ export class TerminalManager {
     };
   }
 
+  readSessionLogs(sessionId, tail = 120) {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(this.closedIds.has(sessionId) ? 'Terminal session was closed.' : 'Terminal session not found.');
+    const raw = session.chunks.map((c) => c.data).join('');
+    const clean = stripAnsi(raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const allLines = clean.split('\n');
+    if (allLines.length > 0 && allLines[allLines.length - 1] === '') allLines.pop();
+    const limit = Math.max(1, Math.min(2000, Math.floor(Number(tail) || 120)));
+    const lines = allLines.slice(-limit);
+    return {
+      sessionId,
+      id: sessionId,
+      title: session.title,
+      customTitle: Boolean(session.customTitle),
+      processTitle: session.processTitle || '',
+      cwd: session.cwd,
+      pid: session.pty?.pid || null,
+      alive: session.alive,
+      status: session.alive ? 'running' : 'exited',
+      exitCode: session.exitCode,
+      totalLines: allLines.length,
+      truncated: allLines.length > lines.length,
+      output: lines.join('\n'),
+      cursor: session.nextSeq,
+    };
+  }
+
   closeSession(sessionId) {
     const session = this.sessions.get(sessionId);
     if (!session) return { closed: false };
     session.alive = false;
     this._stopTitleWatch(session);
+    if (session.startupFallbackTimer) {
+      clearTimeout(session.startupFallbackTimer);
+      session.startupFallbackTimer = null;
+    }
     if (session.startupTimer) {
       clearTimeout(session.startupTimer);
       session.startupTimer = null;
@@ -1306,6 +1467,7 @@ export class TerminalManager {
     return [...this.sessions.values()].map((s) => ({
       sessionId: s.id,
       title: s.title,
+      customTitle: Boolean(s.customTitle),
       processTitle: s.processTitle || '',
       kind: s.kind,
       cwd: s.cwd,
@@ -1326,6 +1488,14 @@ export class TerminalManager {
     for (const id of [...this.sessions.keys()]) {
       this.closeSession(id);
     }
+    for (const client of this.controlClients) {
+      try {
+        client.close();
+      } catch {
+        // Ignore
+      }
+    }
+    this.controlClients.clear();
     if (this.wss) {
       try {
         this.wss.close();

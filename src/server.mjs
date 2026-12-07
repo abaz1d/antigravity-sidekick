@@ -95,7 +95,7 @@ import { convertOfficeToPdf, isOfficeConvertible } from './office_pdf.mjs';
 import { PublicFileShare } from './public_share.mjs';
 import { defaultKnownHostsFile, listKnownHosts, removeKnownHostLine } from './known_hosts.mjs';
 import { generateSshKey, importSshKey } from './ssh_keys.mjs';
-import { TerminalManager, resolveTerminalDefaultCwd } from './terminal.mjs';
+import { TerminalManager, detectDestructiveCommand, resolveTerminalDefaultCwd } from './terminal.mjs';
 import { SftpManager } from './sftp.mjs';
 import { ReplaceUndoStore, SearchJobs } from './search_engine.mjs';
 import {
@@ -132,6 +132,7 @@ import {
   setMenuBarVpnVisible,
   stopMenuBarHelperSync,
 } from './vpn.mjs';
+import { readNetworkDns } from './network_dns.mjs';
 import {
   ApiCollectionStore,
   ApiHistoryStore,
@@ -448,6 +449,82 @@ async function resolveDefaultWorkspaces(
   }
 
   return pack([home], 'home');
+}
+
+function isBlockedSystemDir(dirPath, platform = process.platform) {
+  const clean = resolve(dirPath);
+  if (platform === 'win32') {
+    const root = resolve(clean.slice(0, 3));
+    const winDir = resolve(process.env.SystemRoot || 'C:\\Windows');
+    return clean === root || clean.toLowerCase() === winDir.toLowerCase() || clean.toLowerCase().startsWith(`${winDir.toLowerCase()}\\`);
+  }
+  const blocked = new Set(['/', '/bin', '/sbin', '/etc', '/usr', '/var', '/System', '/Library', '/private/etc', '/private/var']);
+  return blocked.has(clean);
+}
+
+async function resolveValidatedTerminalTarget({ cwd, explicitWs, server, stateStore, extra }) {
+  if (typeof cwd === 'string' && /[\x00-\x1f\x7f]/.test(cwd)) {
+    throw new Error('Invalid control characters in cwd.');
+  }
+  const resolved = await resolveDefaultWorkspaces(server, stateStore, explicitWs, extra, {
+    persist: false,
+    allowEmptyGlobal: true,
+    liftExplicit: false,
+  });
+  const hasRealWorkspace =
+    Boolean(explicitWs) ||
+    ['pinned', 'meta', 'project', 'clientRoots', 'inferred', 'saved', 'cwd'].includes(resolved.workspaceSource);
+  const allowedRoots = hasRealWorkspace ? resolved.workspaces : [];
+  const rawCwd = typeof cwd === 'string' ? cwd.trim() : '';
+
+  let targetCwd = '';
+  if (rawCwd) {
+    const expanded = expandHome(rawCwd);
+    const isRel = !expanded.startsWith('/') && !/^[A-Za-z]:[/\\]/.test(expanded);
+    if (isRel) {
+      if (!allowedRoots.length) {
+        throw new Error('workspace_path is required when passing a relative cwd.');
+      }
+      targetCwd = resolveInsideWorkspace(allowedRoots[0], expanded);
+      if (!existsSync(targetCwd) || !statSync(targetCwd).isDirectory()) {
+        throw new Error(`Path is not an existing directory: ${targetCwd}`);
+      }
+    } else {
+      targetCwd = resolveWorkspaceRoot(expanded);
+    }
+    if (allowedRoots.length > 0) {
+      const inside = allowedRoots.some((r) => targetCwd === r || targetCwd.startsWith(`${r}${sep}`));
+      if (!inside) {
+        throw new Error(`cwd (${targetCwd}) must be inside the active workspace.`);
+      }
+    } else if (isBlockedSystemDir(targetCwd)) {
+      throw new Error(`Refusing to open terminal in system directory: ${targetCwd}`);
+    }
+  } else {
+    targetCwd = resolved.terminalDefaultCwd || resolved.workspaces[0] || '';
+    if (!targetCwd) {
+      throw new Error('workspace_path or cwd is required.');
+    }
+  }
+
+  return {
+    cwd: targetCwd,
+    explicitCwd: Boolean(rawCwd),
+    projectRoot: resolved.workspaces[0] || targetCwd,
+    projectRoots: resolved.workspaces.length ? resolved.workspaces : [targetCwd],
+  };
+}
+
+function findMatchingTask(taskQuery, searchDirs = []) {
+  const q = String(taskQuery || '').trim();
+  if (!q) return null;
+  const uniqueDirs = [...new Set(searchDirs.filter(Boolean))];
+  const { groups } = listWorkspaceTasks(uniqueDirs);
+  for (const grp of groups) {
+    const match = grp.tasks.find((t) => t.id === q || t.name === q);
+    if (match) return { ...match, workspace: grp.workspace };
+  }
+  return null;
 }
 
 function toPublicGit(git) {
@@ -1186,9 +1263,13 @@ export function createSidekickServer(
           .optional()
           .describe('Optional list of absolute folder paths for multi-folder projects.'),
         view: z
-          .enum(['explorer', 'search', 'git', 'hosts', 'vpn', 'api', 'db', 'services'])
+          .enum(['explorer', 'search', 'git', 'hosts', 'vpn', 'api', 'db', 'services', 'terminal'])
           .optional()
-          .describe('Sidebar view to focus (explorer, search, git, hosts, vpn, api, db, or services). Omit to restore the last view used in this project.'),
+          .describe('Sidebar view to focus (explorer, search, git, hosts, vpn, api, db, services, or terminal). Omit to restore the last view used in this project.'),
+        terminal: z
+          .boolean()
+          .optional()
+          .describe('Open and focus the integrated Terminal Drawer.'),
         file: z
           .string()
           .optional()
@@ -1226,11 +1307,14 @@ export function createSidekickServer(
           rawInitialFile && !/^(?:.*[/\\])?agents?\.md$/i.test(rawInitialFile)
             ? rawInitialFile
             : null;
+        const initialView = args?.view && args.view !== 'terminal' ? args.view : args?.query ? 'search' : null;
+        const initialTerminal = Boolean(args?.terminal || args?.view === 'terminal');
         const snapshot = await buildTrackedSnapshot(workspaces, clientRoots, {
           conversationId,
           terminalDefaultCwd,
           // No view/file/query = restore the project's shared layout instead of forcing Explorer
-          initialView: args?.view || (args?.query ? 'search' : null),
+          initialView,
+          initialTerminal,
           initialFile,
           initialQuery: args?.query || '',
         });
@@ -2982,12 +3066,14 @@ export function createSidekickServer(
         projectRoot: z.string().optional(),
         projectRoots: z.array(z.string()).optional(),
         forceNew: z.boolean().optional(),
+        attachOnly: z.boolean().optional(),
         cols: z.number().int().optional(),
         rows: z.number().int().optional(),
         hostId: z.string().optional(),
         quickInput: z.string().optional(),
         host: sshHostInputSchema.optional(),
         title: z.string().optional(),
+        customTitle: z.boolean().optional(),
         shell: z.string().max(200).optional(),
         shellIntegration: z.boolean().optional(),
         slotKey: z.string().max(160).optional(),
@@ -3001,12 +3087,14 @@ export function createSidekickServer(
       projectRoot,
       projectRoots,
       forceNew = false,
+      attachOnly = false,
       cols = 100,
       rows = 24,
       hostId,
       quickInput,
       host,
       title,
+      customTitle = false,
       shell,
       shellIntegration = true,
       slotKey,
@@ -3028,10 +3116,12 @@ export function createSidekickServer(
           projectRoot,
           projectRoots,
           forceNew,
+          attachOnly,
           cols,
           rows,
           host: resolvedHost,
           title,
+          customTitle,
           shell,
           shellIntegration,
           slotKey,
@@ -3067,6 +3157,8 @@ export function createSidekickServer(
           return okResult(`Active terminals: ${sessions.length}`, {
             sessions,
             closedSessionIds: termManager.recentlyClosed?.() || [],
+            agentEvents: termManager.listAgentEvents?.() || [],
+            controlWsUrl: termManager.getControlWsUrl?.() || null,
             maxSessions: termManager.maxSessions ?? 12,
           });
         }
@@ -4427,7 +4519,7 @@ export function createSidekickServer(
     {
       title: 'Inspect Databases (Read-Only)',
       description:
-        'Read-only inspection of PostgreSQL, MySQL/MariaDB, MongoDB, Redis, and SQLite databases auto-detected from workspace .env/files or saved in Sidekick. Supports listing connections (without secrets), listing tables/collections/keys, reading schemas & table structure (columns, indexes, foreign keys, referenced-by, DDL; MongoDB: sampled fields + indexes), previewing rows/documents, and running read-only SQL, mongosh (find/aggregate/count/distinct) or Redis queries.',
+        'Read-only inspection of PostgreSQL, MySQL/MariaDB, MongoDB, Redis, and SQLite databases auto-detected from workspace .env/files or saved in Sidekick. Supports listing connections (without secrets), listing tables/collections/keys, reading schemas & table structure (columns, indexes, foreign keys, referenced-by, DDL; MongoDB: sampled fields + indexes), previewing rows/documents, reading query history, and running read-only SQL, mongosh (find/aggregate/count/distinct) or Redis queries.',
       inputSchema: {
         action: z.enum([
           'list_connections',
@@ -4436,6 +4528,7 @@ export function createSidekickServer(
           'table_structure',
           'preview_table',
           'run_query',
+          'history',
         ]),
         workspace_path: z.string().optional().describe('Active workspace absolute path for .env/SQLite discovery.'),
         workspaces: z.array(z.string()).optional().describe('Optional list of workspace paths.'),
@@ -4501,10 +4594,14 @@ export function createSidekickServer(
         if (args.action === 'run_query') {
           const res = await dbManager.runQuery(
             args.connId || '',
-            { sql: args.sql || '', limit: args.limit ?? 100, readOnly: true, mongoDb: args.mongoDb || '' },
+            { sql: args.sql || '', limit: args.limit ?? 100, readOnly: true, database: args.database || '', mongoDb: args.mongoDb || '' },
             ws,
           );
           return modelResult(`Read-only ${res.command} returned ${res.rowCount} row(s) (${res.durationMs} ms)`, res);
+        }
+        if (args.action === 'history') {
+          const res = dbHistory.list(args.connId || '');
+          return modelResult(`Loaded ${res.history.length} query history item(s)`, res);
         }
         throw new Error(`Unsupported db inspect action: ${args.action}`);
       } catch (err) {
@@ -4516,11 +4613,26 @@ export function createSidekickServer(
   server.registerTool(
     'sidekick_api_client',
     {
-      title: 'Workspace API Client (.bru / OpenCollection)',
+      title: 'Workspace API Client (.bru / OpenCollection + WebSocket)',
       description:
-        'List, get, save, import (Postman/Bruno/OpenCollection/cURL/Folder), convert (parse_curl/to_curl), and execute HTTP API requests stored as Bruno .bru or OpenCollection .yml files in the workspace or linked collections. Secrets from .env/environments are masked automatically, and can only be sent to hosts already used by the workspace .bru requests or environment URLs (redirects are not followed).',
+        'List, get, save, import (Postman/Bruno/OpenCollection/cURL/Folder), convert (parse_curl/to_curl), read request history, and execute HTTP or WebSocket API requests stored as Bruno .bru or OpenCollection .yml files in the workspace or linked collections. Secrets from .env/environments are masked automatically, and can only be sent to hosts already used by the workspace .bru requests or environment URLs (redirects are not followed).',
       inputSchema: {
-        action: z.enum(['list', 'get', 'save', 'import', 'link_collection', 'unlink_collection', 'send', 'parse_curl', 'to_curl']),
+        action: z.enum([
+          'list',
+          'get',
+          'save',
+          'import',
+          'link_collection',
+          'unlink_collection',
+          'send',
+          'parse_curl',
+          'to_curl',
+          'history',
+          'ws_connect',
+          'ws_send',
+          'ws_poll',
+          'ws_disconnect',
+        ]),
         workspace_path: z.string().optional().describe('Workspace absolute root path.'),
         envId: z.string().optional(),
         request: apiRequestSchema.optional(),
@@ -4534,6 +4646,10 @@ export function createSidekickServer(
         rawText: z.string().optional(),
         fileName: z.string().optional(),
         timeoutMs: z.number().int().optional(),
+        sessionId: z.string().optional().describe('WebSocket session ID (for ws_send, ws_poll, ws_disconnect).'),
+        payload: z.string().optional().describe('WebSocket text payload (for ws_send).'),
+        since: z.number().int().optional().describe('Event sequence cursor (for ws_poll).'),
+        rejectUnauthorized: z.boolean().optional().describe('Verify TLS certificates on wss:// (defaults to true).'),
       },
     },
     async (args) => {
@@ -4619,6 +4735,35 @@ export function createSidekickServer(
           });
           return modelResult(`${res.status} ${res.statusText} (${res.durationMs} ms)`, res);
         }
+        if (args.action === 'history') {
+          const res = apiHistory.list(ws);
+          return modelResult(`Loaded ${res.history.length} API history item(s)`, res);
+        }
+        if (args.action === 'ws_connect') {
+          const res = await wsApiManager.connect(args.request || {}, {
+            workspace: ws,
+            envId: args.envId || '',
+            rejectUnauthorized: args.rejectUnauthorized,
+            restrictSecretsToKnownHosts: true,
+            linkedCollections: linked,
+          });
+          return modelResult(`Connecting WebSocket to ${res.url}`, res);
+        }
+        if (args.action === 'ws_send') {
+          if (!args.sessionId) throw new Error('sessionId is required.');
+          const res = wsApiManager.send(args.sessionId, args.payload ?? '');
+          return modelResult('Sent WebSocket message', res);
+        }
+        if (args.action === 'ws_poll') {
+          if (!args.sessionId) throw new Error('sessionId is required.');
+          const res = wsApiManager.poll(args.sessionId, args.since || 0);
+          return modelResult(`Polled ${res.events.length} WebSocket event(s)`, res);
+        }
+        if (args.action === 'ws_disconnect') {
+          if (!args.sessionId) throw new Error('sessionId is required.');
+          const res = wsApiManager.disconnect(args.sessionId);
+          return modelResult('Disconnected WebSocket', res);
+        }
         throw new Error(`Unsupported API client action: ${args.action}`);
       } catch (err) {
         return errorResult(err);
@@ -4629,14 +4774,14 @@ export function createSidekickServer(
   server.registerTool(
     'sidekick_vpn_status',
     {
-      title: 'VPN Status (Read-Only)',
+      title: 'VPN & DNS Status (Read-Only)',
       description:
-        'Check VPN profile states (WireGuard, OpenVPN, macOS System VPN) configured in Sidekick without exposing private keys or raw config files.',
+        'Check VPN profile states (WireGuard, OpenVPN, macOS System VPN) configured in Sidekick and diagnose stale VPN DNS on macOS without exposing private keys or raw config files.',
       inputSchema: {},
     },
     async () => {
       try {
-        const snap = await tunnelStore.getSnapshot();
+        const [snap, dns] = await Promise.all([tunnelStore.getSnapshot(), readNetworkDns().catch(() => [])]);
         const safe = {
           supported: Boolean(snap.supported),
           primary: snap.primary
@@ -4658,10 +4803,13 @@ export function createSidekickServer(
             status: t.status,
             endpoint: t.endpoint || t.openvpn?.remotes?.[0] || '',
           })),
+          staleDns: snap.staleDns || [],
+          dns,
         };
+        const staleNote = safe.staleDns.length ? ` (stale DNS on ${safe.staleDns.length} service(s))` : '';
         const summary = safe.primary
-          ? `VPN ${safe.primary.name} (${safe.primary.protocolLabel}): ${safe.primary.status}`
-          : `VPN: ${safe.tunnels.length} profile(s) configured`;
+          ? `VPN ${safe.primary.name} (${safe.primary.protocolLabel}): ${safe.primary.status}${staleNote}`
+          : `VPN: ${safe.tunnels.length} profile(s) configured${staleNote}`;
         return modelResult(summary, safe);
       } catch (err) {
         return errorResult(err);
@@ -4674,7 +4822,7 @@ export function createSidekickServer(
     {
       title: 'List SSH Hosts & Snippets (Read-Only)',
       description:
-        'List SSH hosts (from ~/.ssh/config and Sidekick saved hosts) and saved terminal command snippets without exposing passwords or private keys.',
+        'List SSH hosts (from ~/.ssh/config and Sidekick saved hosts), their port-forwarding rules, and saved terminal command snippets without exposing passwords or private keys.',
       inputSchema: {},
     },
     async () => {
@@ -4690,6 +4838,14 @@ export function createSidekickServer(
           username: h.username || '',
           group: h.group || '',
           source: h.source,
+          portForwards: (h.portForwards || []).map((r, index) => ({
+            index,
+            type: r.type,
+            bindAddress: r.bindAddress || '127.0.0.1',
+            localPort: r.localPort,
+            remoteHost: r.remoteHost || '',
+            remotePort: r.remotePort || null,
+          })),
         }));
         return modelResult(
           `Found ${safeHosts.length} SSH host(s) and ${snippets.length} snippet(s)`,
@@ -4702,20 +4858,130 @@ export function createSidekickServer(
   );
 
   server.registerTool(
+    'sidekick_ssh_tunnel',
+    {
+      title: 'SSH Port Forwarding Tunnels',
+      description: 'List, start, or stop SSH port-forwarding tunnels configured on saved hosts in Sidekick (never returns credentials).',
+      inputSchema: {
+        action: z.enum(['list', 'start', 'stop']),
+        hostId: z.string().optional().describe('Host ID from sidekick_ssh_list (required for start/stop).'),
+        index: z.number().int().min(0).optional().describe('Zero-based portForwards rule index on the host (required for start/stop).'),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.action === 'list') {
+          const tunnels = portForwards.list();
+          return modelResult(`${tunnels.length} SSH tunnel(s)`, { tunnels });
+        }
+        if (!args.hostId || !Number.isInteger(args.index)) {
+          throw new Error('hostId and rule index are required for start/stop.');
+        }
+        if (args.action === 'start') {
+          const host = hostStore.findById(args.hostId);
+          if (!host) throw new Error('SSH host not found.');
+          const tunnel = await portForwards.start(host, args.index);
+          if (tunnel.status === 'active') hostStore.markUsed(host.id);
+          return modelResult(tunnel.status === 'failed' ? `Tunnel failed: ${tunnel.error}` : `Tunnel ${tunnel.description}`, {
+            tunnel,
+            tunnels: portForwards.list(),
+          });
+        }
+        if (args.action === 'stop') {
+          const res = portForwards.stop(args.hostId, args.index);
+          return modelResult('Tunnel stopped', { ...res, tunnels: portForwards.list() });
+        }
+        throw new Error(`Unsupported ssh tunnel action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_sftp_inspect',
+    {
+      title: 'Inspect Remote Files via SFTP (Read-Only)',
+      description:
+        'Read-only SFTP inspection using saved SSH hosts from sidekick_ssh_list (connect, disconnect, list_remote, read_file). Never accepts raw credentials or mutates remote files.',
+      inputSchema: {
+        action: z.enum(['connect', 'disconnect', 'list_remote', 'read_file']),
+        hostId: z.string().optional().describe('Saved SSH host ID from sidekick_ssh_list (required for connect).'),
+        connId: z.string().optional().describe('Active SFTP connection ID returned by connect (required for disconnect/list_remote/read_file).'),
+        path: z.string().optional().describe('Remote directory or file path (defaults to "/" for list_remote).'),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.action === 'connect') {
+          if (!args.hostId) throw new Error('hostId is required for connect.');
+          const hostObj = hostStore.findById(args.hostId);
+          if (!hostObj) throw new Error('SSH host not found.');
+          const res = await sftpManager.connect(hostObj, {
+            resolveJumpHost: (spec) => {
+              const name = String(spec || '').replace(/^[^@]*@/, '');
+              const all = hostStore.listAll().hosts;
+              return (
+                all.find((h) => h.sshAlias === name) ||
+                all.find((h) => h.label === name) ||
+                all.find((h) => h.hostname === name) ||
+                null
+              );
+            },
+          });
+          if (hostObj.id) hostStore.markUsed(hostObj.id);
+          return modelResult(`Connected SFTP ${res.hostLabel}`, res);
+        }
+        if (args.action === 'disconnect') {
+          if (!args.connId) throw new Error('connId is required for disconnect.');
+          const res = await sftpManager.disconnect(args.connId);
+          return modelResult('Disconnected SFTP', res);
+        }
+        if (args.action === 'list_remote') {
+          if (!args.connId) throw new Error('connId is required for list_remote.');
+          const res = await sftpManager.listRemote(args.connId, args.path || '/');
+          return modelResult(`Listed ${res.entries.length} item(s) in ${res.path}`, res);
+        }
+        if (args.action === 'read_file') {
+          if (!args.connId || !args.path) throw new Error('connId and path are required for read_file.');
+          const res = await sftpManager.readRemoteFile({ connId: args.connId, remotePath: args.path });
+          const MAX_SFTP_TEXT_CHARS = 131072;
+          const truncated = !res.binary && res.content.length > MAX_SFTP_TEXT_CHARS;
+          const content = truncated ? res.content.slice(0, MAX_SFTP_TEXT_CHARS) : res.content;
+          return modelResult(`Read remote file ${res.path}`, {
+            path: res.path,
+            size: res.size,
+            mtime: res.mtime,
+            binary: Boolean(res.binary),
+            language: res.binary ? res.language : detectLanguage(basename(res.path)),
+            mimeType: res.mimeType || null,
+            truncated,
+            content,
+          });
+        }
+        throw new Error(`Unsupported sftp inspect action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     'sidekick_services_inspect',
     {
-      title: 'Inspect Services, Ports, Docker & Tasks (Read-Only)',
+      title: 'Inspect Services, Ports, Docker, System & AI Usage (Read-Only)',
       description:
-        'Read-only inspection of workspace tasks/scripts (package.json, Makefile, mise.toml), listening TCP ports, Docker containers, and container logs. Never kills processes or mutates containers.',
+        'Read-only inspection of workspace tasks/scripts (package.json, Makefile, mise.toml), listening TCP ports, Docker containers & logs, system CPU/RAM/disk/battery, and Antigravity AI quota/usage. Never kills processes or mutates containers.',
       inputSchema: {
         action: z
-          .enum(['snapshot', 'list_tasks', 'list_ports', 'list_docker', 'docker_logs'])
+          .enum(['snapshot', 'list_tasks', 'list_ports', 'list_docker', 'docker_logs', 'system', 'ai_quota', 'ai_usage'])
           .optional()
           .describe('Inspection action (defaults to snapshot).'),
-        workspace_path: z.string().optional().describe('Active workspace absolute path for tasks discovery.'),
+        workspace_path: z.string().optional().describe('Active workspace absolute path for tasks/system/AI usage scope.'),
         workspaces: z.array(z.string()).optional().describe('Optional list of workspace paths.'),
         containerId: z.string().optional().describe('Docker container ID or name (for docker_logs).'),
         tail: z.number().int().optional().describe('Number of log lines to fetch (10-500, default 100).'),
+        detail: z.boolean().optional().describe('Include detailed breakdown for system or force refresh for ai_quota.'),
       },
     },
     async (args) => {
@@ -4753,7 +5019,433 @@ export function createSidekickServer(
           const res = await getDockerLogs(args.containerId || '', args.tail);
           return modelResult(`Loaded logs for ${res.id}`, res);
         }
+        if (action === 'system') {
+          const snap = await systemSnapshot({ root: ws[0] || '', detail: Boolean(args.detail) });
+          return modelResult(`CPU ${snap.cpu.pct}%, memory ${snap.mem.pct}%`, snap);
+        }
+        if (action === 'ai_quota') {
+          const snap = await quotaSnapshot({ force: Boolean(args.detail) });
+          return modelResult(snap.ok ? `AI quota (${snap.groups.length} groups)` : `AI quota unavailable (${snap.reason})`, snap);
+        }
+        if (action === 'ai_usage') {
+          const snap = await aiUsageSnapshot({ dataDir, root: ws[0] || '' });
+          return modelResult(`AI usage (${snap.scope.name})`, snap);
+        }
         throw new Error(`Unsupported services inspect action: ${action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_services_action',
+    {
+      title: 'Docker Container & Port Process Actions',
+      description:
+        'Start, stop, or restart a Docker container or terminate a listening port PID. Always ask for explicit user confirmation first and pass confirmed: true.',
+      inputSchema: {
+        action: z.enum(['docker_start', 'docker_stop', 'docker_restart', 'kill_port']),
+        containerId: z.string().optional().describe('Docker container ID or name (for docker_* actions).'),
+        pid: z.number().int().optional().describe('Target PID (for kill_port).'),
+        signal: z.enum(['SIGTERM', 'SIGKILL']).optional().describe('Signal for kill_port (defaults to SIGTERM).'),
+        confirmed: z.boolean().optional().describe('Set true only after explicit user confirmation.'),
+      },
+    },
+    async (args) => {
+      try {
+        if (!args.confirmed) {
+          const target = args.action === 'kill_port' ? `PID ${args.pid ?? '?'} (${args.signal || 'SIGTERM'})` : `${args.action} ${args.containerId || '?'}`;
+          throw new Error(`Confirmation required before running ${target}. Ask the user to confirm first, then retry with confirmed: true.`);
+        }
+        if (args.action === 'kill_port') {
+          const res = killPortProcess(args.pid, args.signal || 'SIGTERM');
+          return modelResult(`Sent ${res.signal} to PID ${res.pid}`, res);
+        }
+        if (args.action === 'docker_start' || args.action === 'docker_stop' || args.action === 'docker_restart') {
+          const act = args.action.slice('docker_'.length);
+          const res = await dockerContainerAction(args.containerId || '', act);
+          return modelResult(`Docker ${act} succeeded for ${res.id}`, res);
+        }
+        throw new Error(`Unsupported services action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_git_inspect',
+    {
+      title: 'Inspect Git History, Stashes, Blame & Remote URLs (Read-Only)',
+      description:
+        'Read-only Git context from Sidekick: branches, paginated commit log, commit details/files, stashes, line-by-line file blame, and GitHub/GitLab/Bitbucket remote URLs.',
+      inputSchema: {
+        action: z.enum(['branches', 'log', 'commit_details', 'commit_files', 'stashes', 'blame', 'remote_url']),
+        workspace_path: z.string().describe('Absolute path of the git repository.'),
+        hash: z.string().optional().describe('Commit hash (for commit_details, commit_files, or remote_url).'),
+        relPath: z.string().optional().describe('Workspace-relative file path (for blame or remote_url).'),
+        limit: z.number().int().min(1).max(200).optional().describe('Max commits to return for log (default 30).'),
+        skip: z.number().int().min(0).optional().describe('Commits to skip for log pagination.'),
+        search: z.string().optional().describe('Filter commit log by message/author.'),
+        target: z.enum(['file', 'commit', 'branch', 'repo']).optional().describe('Remote URL target kind (for remote_url).'),
+        line: z.number().int().min(0).optional().describe('Start line number (for remote_url).'),
+        endLine: z.number().int().min(0).optional().describe('End line number (for remote_url).'),
+      },
+    },
+    async (args) => {
+      try {
+        const root = resolveWorkspaceRoot(args.workspace_path);
+        if (args.action === 'branches') {
+          const data = await gitListBranches(root);
+          return modelResult(`Listed ${data.local.length} local branch(es)`, data);
+        }
+        if (args.action === 'log') {
+          const data = await gitLogPage(root, { skip: args.skip || 0, limit: args.limit || 30, search: args.search || '' });
+          return modelResult(`Loaded ${data.commits.length} commit(s)`, data);
+        }
+        if (args.action === 'commit_details') {
+          const data = await gitCommitDetails(root, args.hash || '');
+          return modelResult(data.message.split('\n')[0] || data.shortHash, data);
+        }
+        if (args.action === 'commit_files') {
+          const data = await gitCommitFiles(root, args.hash || '');
+          return modelResult(`${data.files.length} file(s) changed in ${data.shortHash}`, data);
+        }
+        if (args.action === 'stashes') {
+          const data = await gitStashList(root);
+          return modelResult(`${data.stashes.length} stash(es)`, data);
+        }
+        if (args.action === 'blame') {
+          if (!args.relPath) throw new Error('relPath is required for blame.');
+          resolveInsideWorkspace(root, args.relPath);
+          const data = await getGitFileBlame(root, args.relPath);
+          return modelResult(`Blame for ${data.relPath}`, data);
+        }
+        if (args.action === 'remote_url') {
+          if (args.relPath) resolveInsideWorkspace(root, args.relPath, { allowMissing: true });
+          const data = await gitRemoteUrl(root, {
+            kind: args.target || 'file',
+            relPath: args.relPath || '',
+            line: args.line || 0,
+            endLine: args.endLine || 0,
+            hash: args.hash || '',
+          });
+          return modelResult(data.url, data);
+        }
+        throw new Error(`Unsupported git inspect action: ${args.action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_terminal',
+    {
+      title: 'Sidekick Integrated Terminal',
+      description:
+        'Open or focus a tab in Sidekick Terminal Drawer, run commands or workspace tasks (package.json, Makefile, mise.toml), list sessions, send input, read logs, or close a specific session.',
+      inputSchema: {
+        action: z
+          .enum(['open', 'run', 'list', 'send_input', 'logs', 'close'])
+          .describe('Terminal action: open, run, list, send_input, logs, or close.'),
+        workspace_path: z
+          .string()
+          .optional()
+          .describe('Active workspace root absolute path (for cwd validation, task discovery, and drawer routing).'),
+        workspace_paths: z
+          .array(z.string())
+          .optional()
+          .describe('Optional list of workspace root paths for multi-folder projects.'),
+        cwd: z
+          .string()
+          .optional()
+          .describe('Working directory for the terminal (must stay inside the active workspace).'),
+        title: z
+          .string()
+          .max(80)
+          .optional()
+          .describe('Custom tab label in the Terminal Drawer (e.g. "auth-service", "dev").'),
+        command: z
+          .string()
+          .max(4000)
+          .optional()
+          .describe('Shell command to execute in the session (for open/run; mutually exclusive with task).'),
+        task: z
+          .string()
+          .max(200)
+          .optional()
+          .describe('Workspace task name or id from package.json, Makefile, mise.toml, etc. (for open/run).'),
+        sessionId: z
+          .string()
+          .max(64)
+          .optional()
+          .describe('Target terminal session ID (to focus/run in open/run, or required for send_input, logs, close).'),
+        input: z
+          .string()
+          .max(4000)
+          .optional()
+          .describe('Text to send to the terminal session (for send_input).'),
+        submit: z
+          .boolean()
+          .optional()
+          .describe('Press Enter ("\\r") after input in send_input (default false).'),
+        focusDrawer: z
+          .boolean()
+          .optional()
+          .describe('Open and focus the Terminal Drawer in Sidekick UI (default true for open/run).'),
+        forceNew: z
+          .boolean()
+          .optional()
+          .describe('Force creating a new terminal tab instead of reusing an existing one (defaults to true for run or when title/command/task is set).'),
+        tail: z
+          .number()
+          .int()
+          .min(1)
+          .max(2000)
+          .optional()
+          .describe('Maximum number of recent output lines to return for logs (default 120).'),
+        confirmed: z
+          .boolean()
+          .optional()
+          .describe('Set true only after explicit user confirmation for potentially destructive commands.'),
+      },
+    },
+    async (args = {}, extra) => {
+      try {
+        const action = args.action;
+        if (action === 'list') {
+          const sessions = termManager.listSessions().map((s) => ({
+            ...s,
+            id: s.sessionId,
+            status: s.alive ? 'running' : 'exited',
+          }));
+          return modelResult(`Terminal sessions: ${sessions.length} / ${termManager.maxSessions ?? 12}`, {
+            sessions,
+            maxSessions: termManager.maxSessions ?? 12,
+          });
+        }
+
+        if (action === 'logs') {
+          const sid = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+          if (!sid) throw new Error('sessionId is required for action "logs".');
+          const res = termManager.readSessionLogs(sid, args.tail);
+          return modelResult(`Logs for ${res.title} (${sid}, ${res.status})`, res);
+        }
+
+        if (action === 'send_input') {
+          const sid = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+          if (!sid) throw new Error('sessionId is required for action "send_input".');
+          if (typeof args.input !== 'string') throw new Error('input string is required for action "send_input".');
+          if (args.input.includes('\0')) throw new Error('NUL byte is not allowed in terminal input.');
+          const willExecute = Boolean(args.submit) || /[\r\n]/.test(args.input);
+          if (willExecute && !args.confirmed) {
+            const risky = detectDestructiveCommand(args.input);
+            if (risky) {
+              throw new Error(
+                `Confirmation required for potentially destructive command (${risky.reason}). Ask the user to confirm first, then retry with confirmed: true.`,
+              );
+            }
+          }
+          const payload = args.submit && !/[\r\n]$/.test(args.input) ? `${args.input}\r` : args.input;
+          termManager.writeSession(sid, payload);
+          const session = termManager.sessions.get(sid);
+          return modelResult(`Sent input to terminal ${session?.title || sid}`, {
+            ok: true,
+            sessionId: sid,
+            id: sid,
+            submitted: willExecute,
+          });
+        }
+
+        if (action === 'close') {
+          const sid = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+          if (!sid) throw new Error('sessionId is required for action "close".');
+          if (!termManager.sessions.has(sid)) {
+            throw new Error(termManager.closedIds?.has(sid) ? 'Terminal session was already closed.' : 'Terminal session not found.');
+          }
+          const res = termManager.closeSession(sid);
+          termManager.emitAgentEvent?.({ action: 'close', sessionId: sid });
+          return modelResult(`Closed terminal session ${sid}`, { ...res, id: sid });
+        }
+
+        if (action === 'open' || action === 'run') {
+          const rawTitle = typeof args.title === 'string' ? args.title.trim() : '';
+          if (/[\r\n\0]/.test(rawTitle)) throw new Error('Invalid characters in title.');
+          const rawCommand = typeof args.command === 'string' ? args.command.trim() : '';
+          const rawTask = typeof args.task === 'string' ? args.task.trim() : '';
+          if (rawCommand && rawTask) {
+            throw new Error('Provide either command or task, not both.');
+          }
+          if (rawCommand.includes('\0')) {
+            throw new Error('NUL byte is not allowed in command.');
+          }
+          if (action === 'run' && !rawCommand && !rawTask) {
+            throw new Error('command or task is required for action "run".');
+          }
+
+          const explicitWs = args.workspace_paths?.length
+            ? args.workspace_paths
+            : args.workspace_path;
+          const sid = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+          const shouldFocusDrawer = args.focusDrawer !== false;
+
+          let resolvedCommand = rawCommand;
+          let matchedTask = null;
+
+          if (sid) {
+            const target = termManager.sessions.get(sid);
+            if (!target || target.kind !== 'local') {
+              throw new Error(termManager.closedIds?.has(sid) ? 'Terminal session was closed.' : 'Terminal session not found.');
+            }
+            if (!target.alive) {
+              throw new Error('Terminal session has exited.');
+            }
+            if (rawTask) {
+              const taskDirs = [target.cwd, target.projectKey, ...(target.projectRoots || [])];
+              matchedTask = findMatchingTask(rawTask, taskDirs);
+              if (!matchedTask) throw new Error(`Workspace task "${rawTask}" not found in ${target.cwd}.`);
+              resolvedCommand = matchedTask.command;
+            }
+            if (resolvedCommand && !args.confirmed) {
+              const risky = detectDestructiveCommand(resolvedCommand);
+              if (risky) {
+                throw new Error(
+                  `Confirmation required for potentially destructive command (${risky.reason}). Ask the user to confirm first, then retry with confirmed: true.`,
+                );
+              }
+            }
+            const nextTitle = rawTitle || (!target.customTitle && matchedTask ? matchedTask.name : '');
+            if (nextTitle) {
+              target.title = nextTitle;
+              target.customTitle = true;
+            }
+            if (resolvedCommand) {
+              termManager.writeSession(sid, `${resolvedCommand}\r`);
+            }
+            const data = await termManager.openSession({ kind: 'local', sessionId: sid });
+            termManager.emitAgentEvent?.({
+              action: 'open',
+              sessionId: data.sessionId,
+              title: data.title,
+              customTitle: Boolean(data.customTitle),
+              cwd: data.cwd,
+              projectRoot: data.projectRoot,
+              projectRoots: data.projectRoots,
+              containerKey: data.containerKey,
+              focusDrawer: shouldFocusDrawer,
+              alive: data.alive,
+            });
+            return modelResult(
+              resolvedCommand
+                ? `Executed command in terminal ${data.title} (${data.sessionId})`
+                : `Focused terminal ${data.title} (${data.sessionId})`,
+              {
+                sessionId: data.sessionId,
+                id: data.sessionId,
+                title: data.title,
+                customTitle: Boolean(data.customTitle),
+                cwd: data.cwd,
+                projectRoot: data.projectRoot,
+                alive: data.alive,
+                status: data.alive ? 'running' : 'exited',
+                reused: true,
+                focusDrawer: shouldFocusDrawer,
+                commandExecuted: resolvedCommand || null,
+                task: matchedTask?.name || null,
+              },
+            );
+          }
+
+          const target = await resolveValidatedTerminalTarget({
+            cwd: args.cwd,
+            explicitWs,
+            server,
+            stateStore,
+            extra,
+          });
+          if (rawTask) {
+            matchedTask = findMatchingTask(rawTask, [target.cwd, ...target.projectRoots]);
+            if (!matchedTask) {
+              throw new Error(`Workspace task "${rawTask}" not found in ${target.cwd}.`);
+            }
+            resolvedCommand = matchedTask.command;
+          }
+          if (resolvedCommand && !args.confirmed) {
+            const risky = detectDestructiveCommand(resolvedCommand);
+            if (risky) {
+              throw new Error(
+                `Confirmation required for potentially destructive command (${risky.reason}). Ask the user to confirm first, then retry with confirmed: true.`,
+              );
+            }
+          }
+
+          const finalTitle = rawTitle || matchedTask?.name || '';
+          let forceNew = typeof args.forceNew === 'boolean'
+            ? args.forceNew
+            : Boolean(action === 'run' || resolvedCommand || finalTitle);
+
+          let matchedExistingId = '';
+          if (!forceNew) {
+            const liveMatching = termManager.listSessions().find((s) => {
+              if (s.kind !== 'local' || !s.alive) return false;
+              if (target.explicitCwd && s.cwd !== target.cwd) return false;
+              if (finalTitle && s.title !== finalTitle) return false;
+              return s.cwd === target.cwd || s.projectRoot === target.projectRoot;
+            });
+            if (liveMatching) matchedExistingId = liveMatching.sessionId;
+            else forceNew = true;
+          }
+
+          const data = await termManager.openSession({
+            kind: 'local',
+            sessionId: matchedExistingId || undefined,
+            cwd: target.cwd,
+            projectRoot: target.projectRoot,
+            projectRoots: target.projectRoots,
+            forceNew: matchedExistingId ? false : forceNew,
+            title: finalTitle || undefined,
+            customTitle: Boolean(finalTitle),
+            startupCommand: matchedExistingId ? '' : resolvedCommand,
+          });
+          if (matchedExistingId && resolvedCommand) {
+            termManager.writeSession(matchedExistingId, `${resolvedCommand}\r`);
+          }
+          termManager.emitAgentEvent?.({
+            action: 'open',
+            sessionId: data.sessionId,
+            title: data.title,
+            customTitle: Boolean(data.customTitle),
+            cwd: data.cwd,
+            projectRoot: data.projectRoot,
+            projectRoots: data.projectRoots,
+            containerKey: data.containerKey,
+            focusDrawer: shouldFocusDrawer,
+            alive: data.alive,
+          });
+          return modelResult(
+            resolvedCommand
+              ? `Opened terminal ${data.title} (${data.sessionId}) and running: ${resolvedCommand}`
+              : `Opened terminal ${data.title} (${data.sessionId})`,
+            {
+              sessionId: data.sessionId,
+              id: data.sessionId,
+              title: data.title,
+              customTitle: Boolean(data.customTitle),
+              cwd: data.cwd,
+              projectRoot: data.projectRoot,
+              alive: data.alive,
+              status: data.alive ? 'running' : 'exited',
+              reused: Boolean(data.reused),
+              focusDrawer: shouldFocusDrawer,
+              commandExecuted: resolvedCommand || null,
+              task: matchedTask?.name || null,
+            },
+          );
+        }
+
+        throw new Error(`Unsupported terminal action: ${action}`);
       } catch (err) {
         return errorResult(err);
       }

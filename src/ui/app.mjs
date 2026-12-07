@@ -1285,16 +1285,23 @@ function applyWorkspaceSnapshot(snap, { preserveTabs = false } = {}) {
       if (appConnected) {
         termSyncTask = terminalCtrl.syncWithServer({
           workspaces: nextWorkspaces,
-          restoreOpen: state.savedTerminalOpen,
+          restoreOpen: snap.initialTerminal ? true : state.savedTerminalOpen,
           restoreHeight: state.savedTerminalHeight,
           restoreSidebarVisible: state.savedTerminalSidebarVisible,
           restoreMaximized: state.savedTerminalMaximized,
           restoreActiveSessionId: state.savedTerminalActiveSessionId,
           restoreLayout: state.savedTerminalLayout,
         });
+        if (snap.initialTerminal) {
+          termSyncTask = termSyncTask.then(() => {
+            if (!terminalCtrl.isOpen()) return terminalCtrl.openDrawer();
+          });
+        }
         initialTermSyncPromise = termSyncTask;
         if (!workbenchRevealed) hydrationTasks.push(termSyncTask);
       }
+    } else if (snap.initialTerminal && appConnected) {
+      hydrationTasks.push(terminalCtrl.openDrawer());
     }
 
     if (snap.initialQuery) {
@@ -7631,7 +7638,12 @@ async function boot() {
     const scheduleUiPull = () => {
       clearTimeout(uiPullTimer);
       uiPullTimer = setTimeout(async () => {
-        if (document.visibilityState === 'visible') await pullUiSession();
+        if (document.visibilityState === 'visible') {
+          await pullUiSession();
+          if (state.workspaces.length > 0 && !terminalCtrl.isControlWsConnected()) {
+            await terminalCtrl.syncAgentEvents();
+          }
+        }
         scheduleUiPull();
       }, 2000);
     };
@@ -7641,6 +7653,9 @@ async function boot() {
       'pointerenter',
       () => {
         pullUiSession({ minIntervalMs: 500 });
+        if (state.workspaces.length > 0 && !terminalCtrl.isControlWsConnected()) {
+          terminalCtrl.syncAgentEvents();
+        }
         gitUi.checkPending();
       },
       { signal: windowAbort.signal },
