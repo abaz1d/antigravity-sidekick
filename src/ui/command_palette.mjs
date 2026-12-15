@@ -1,3 +1,12 @@
+import { UI_THEME_CHOICES } from './settings_view.mjs';
+
+const THEME_CMD_IDS = {
+  dark: 'prefs.themeDark',
+  black: 'prefs.themeBlack',
+  light: 'prefs.themeLight',
+  auto: 'prefs.themeAuto',
+};
+
 export function isCommandPaletteShortcut(e, { inTerminal = false } = {}) {
   const mod = Boolean(e?.metaKey || e?.ctrlKey);
   const key = String(e?.key || '').toLowerCase();
@@ -116,10 +125,12 @@ export function buildCommandPaletteItems(ctx) {
 
     // Preferences & Developer
     { id: 'prefs.settings', category: 'Preferences', label: 'Open Settings', shortcut: k('⌘,', 'Ctrl+,'), run: () => actions.openSettings?.() },
-    { id: 'prefs.themeDark', category: 'Preferences', label: 'Color Theme: Dark', run: () => actions.setTheme?.('dark') },
-    { id: 'prefs.themeBlack', category: 'Preferences', label: 'Color Theme: Black (OLED)', run: () => actions.setTheme?.('black') },
-    { id: 'prefs.themeLight', category: 'Preferences', label: 'Color Theme: Light', run: () => actions.setTheme?.('light') },
-    { id: 'prefs.themeAuto', category: 'Preferences', label: 'Color Theme: Auto (Follow Host)', run: () => actions.setTheme?.('auto') },
+    ...UI_THEME_CHOICES.map((t) => ({
+      id: THEME_CMD_IDS[t.value] || `prefs.theme.${t.value}`,
+      category: 'Preferences',
+      label: `Color Theme: ${t.label}`,
+      run: () => actions.setTheme?.(t.value),
+    })),
     { id: 'dev.checkUpdate', category: 'Sidekick', label: 'Check for Updates', run: () => actions.checkUpdates?.() },
     { id: 'dev.reload', category: 'Developer', label: 'Reload & Rebuild Sidekick Plugin', shortcut: k('⌥⇧⌘R', 'Alt+Shift+Ctrl+R'), run: () => actions.reloadPlugin?.() },
   ];
