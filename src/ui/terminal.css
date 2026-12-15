@@ -24,17 +24,25 @@
   background: var(--sk-term-bg, var(--sk-panel-bg));
 }
 
-/* xterm sits flush with a 20px gutter for command decorations (VS Code: .xterm{padding-left:20px}) */
+/* 20px gutter for command decorations (VS Code: .xterm{padding-left:20px}). FitAddon subtracts the
+   .xterm padding, so the vertical gap lives there; the leftover partial row is split by centering. */
 .term-pane {
+  --sk-term-gap-y: 8px;
   padding: 0;
   background: var(--sk-term-bg, var(--sk-panel-bg));
 }
 
+.term-pane.visible {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
 .term-pane .xterm {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  flex: none;
   height: auto;
-  padding-left: 20px;
+  padding: var(--sk-term-gap-y) 0 var(--sk-term-gap-y) 20px;
 }
 
 .term-pane .xterm .xterm-scrollable-element {
@@ -79,7 +87,7 @@
   left: 0;
   right: 14px;
   z-index: 32;
-  padding-left: 20px;
+  padding: var(--sk-term-gap-y) 0 0 20px;
   background: var(--sk-term-bg-color, var(--sk-term-bg, var(--sk-panel-bg)));
   color: var(--sk-term-fg-color, var(--sk-text));
   box-shadow: var(--sk-term-scroll-shadow) 0 3px 2px -2px;
@@ -173,7 +181,8 @@
   color: var(--sk-list-active-fg, var(--sk-text-bright));
 }
 
-/* terminal.tab.activeBorder: 1px on the left of the active terminal */
+/* terminal.tab.activeBorder: 1px on the left of the active terminal. Resets the 3x12px centered pill that
+   vscode_parity.css gives every active row (height/transform/radius would otherwise leak into this bar). */
 .terminal-drawer .term-tree-row.active::before {
   content: '';
   position: absolute;
@@ -181,6 +190,9 @@
   top: 0;
   bottom: 0;
   width: 1px;
+  height: auto;
+  transform: none;
+  border-radius: 0;
   background: var(--sk-tab-active-border);
 }
 

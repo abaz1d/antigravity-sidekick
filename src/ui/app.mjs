@@ -535,8 +535,12 @@ function applySettingsToUi(s) {
     codeEditorCtrl.setWordWrap(s.wordWrap, { silent: true });
   }
   if (typeof codeEditorCtrl !== 'undefined') codeEditorCtrl.applySettings();
-  if (typeof terminalCtrl !== 'undefined') terminalCtrl.applySettings(s);
+  if (typeof terminalCtrl !== 'undefined') {
+    terminalCtrl.applySettings(s);
+    terminalCtrl.syncLayout?.();
+  }
   if (typeof sshTabCtrl !== 'undefined') sshTabCtrl.applySettings(s);
+  if (typeof renderActivityBar === 'function' && $('sidebar')) renderActivityBar();
   if (typeof renderStatusBar === 'function' && $('statusPrivacy')) renderStatusBar();
   if (typeof systemMonitor !== 'undefined') systemMonitor.setPillEnabled(s.showSystemStats !== false);
   if (document.body) document.body.dataset.indentGuides = s.explorerIndentGuides || 'onHover';
