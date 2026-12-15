@@ -12,6 +12,27 @@
   inset: 0;
 }
 
+/* Keep Monaco editor canvas & gutter seamless with curated dark/light workbench themes */
+.monaco-editor {
+  --vscode-editor-background: var(--sk-editor-bg);
+  --vscode-editorGutter-background: var(--sk-editor-bg);
+  --vscode-editorStickyScroll-background: var(--sk-editor-bg);
+  --vscode-editorWidget-background: var(--sk-widget-bg);
+  --vscode-editorWidget-border: var(--sk-widget-border);
+}
+
+.monaco-editor,
+.monaco-editor-background,
+.monaco-editor .inputarea.ime-input,
+.monaco-editor .margin,
+.monaco-editor .sticky-widget {
+  background-color: var(--sk-editor-bg) !important;
+}
+
+.monaco-editor .sticky-widget {
+  border-bottom: 1px solid var(--sk-border);
+}
+
 /* Shown for the first file only, while the editor payload unpacks */
 .sk-ed-placeholder {
   margin: 0;
@@ -36,7 +57,8 @@
   white-space: pre;
 }
 
-:root[data-theme="light"] .monaco-editor .sk-gitlens-blame::after {
+:root[data-theme="light"] .monaco-editor .sk-gitlens-blame::after,
+:root[data-theme-mode="light"] .monaco-editor .sk-gitlens-blame::after {
   color: rgba(153, 153, 153, 0.6);
 }
 

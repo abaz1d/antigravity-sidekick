@@ -3,7 +3,7 @@
 // Revert per block straight from the diff (built with git apply on patches made from line_diff.mjs).
 // The previous hand-built renderer stays as a fallback for when the editor runtime cannot load.
 import { highlightLine } from '../highlight.mjs';
-import { currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
+import { currentThemeKey, currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import { diffLines, inlineRows, intraLineRange, selectedChangesPatch, sideBySideRows, splitLines } from './line_diff.mjs';
 import { wrapRangesInHtml } from './code_editor.mjs';
 
@@ -370,10 +370,10 @@ export function createDiffView(deps) {
 
   function syncTheme() {
     if (!rt) return;
-    const kind = currentThemeKind();
-    if (kind === themeKind) return;
-    themeKind = kind;
-    rt.setThemeKind(kind);
+    const key = currentThemeKey();
+    if (key === themeKind) return;
+    themeKind = key;
+    rt.setThemeKind(currentThemeKind());
   }
 
   function diffOptions() {

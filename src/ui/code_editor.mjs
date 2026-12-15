@@ -1,5 +1,5 @@
 import { esc } from '../highlight.mjs';
-import { currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
+import { currentThemeKey, currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import { isSensitiveFilePath } from './settings_view.mjs';
 import { outlineSymbols } from './explorer_model.mjs';
 
@@ -614,10 +614,10 @@ export function createCodeEditorController({
 
   function syncTheme() {
     if (!rt) return;
-    const kind = currentThemeKind();
-    if (kind === themeKind) return;
-    themeKind = kind;
-    rt.setThemeKind(kind);
+    const key = currentThemeKey();
+    if (key === themeKind) return;
+    themeKind = key;
+    rt.setThemeKind(currentThemeKind());
   }
 
   function editorFontOptions() {

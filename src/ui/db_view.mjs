@@ -1,6 +1,6 @@
 import { esc } from '../highlight.mjs';
 import { ci } from './codicons.mjs';
-import { currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
+import { currentThemeKey, currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import {
   analyzeSqlStatements,
   buildInsertStatements,
@@ -1635,10 +1635,10 @@ export function createDbController({
           const monaco = rt.monaco;
           const lang = queryLanguage(q.driver);
           rt.ensureLanguage(lang);
-          const kind = currentThemeKind();
-          if (edThemeKind !== kind) {
-            edThemeKind = kind;
-            rt.setThemeKind(kind);
+          const key = currentThemeKey();
+          if (edThemeKind !== key) {
+            edThemeKind = key;
+            rt.setThemeKind(currentThemeKind());
           }
           const host = document.createElement('div');
           host.className = 'db-sql-monaco sk-monaco-host';

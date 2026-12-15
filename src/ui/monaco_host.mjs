@@ -8,9 +8,19 @@ let runtime = null;
 /** VS Code's editor defaults on macOS (Menlo 12px, line height 1.5×), Dark/Light Modern. */
 export const VSCODE_EDITOR_FONT = "Menlo, Monaco, 'Courier New', monospace";
 
+export const LIGHT_UI_THEMES = new Set(['light', 'solarized-light', 'warm-ivory']);
+
 export function currentThemeKind() {
-  const t = typeof document !== 'undefined' ? document.documentElement?.dataset?.theme : '';
-  return t === 'light' || t === 'black' ? t : 'dark';
+  const el = typeof document !== 'undefined' ? document.documentElement : null;
+  const t = el?.dataset?.theme || '';
+  if (t === 'black') return 'black';
+  if (LIGHT_UI_THEMES.has(t) || el?.dataset?.themeMode === 'light') return 'light';
+  return 'dark';
+}
+
+export function currentThemeKey() {
+  const el = typeof document !== 'undefined' ? document.documentElement : null;
+  return `${currentThemeKind()}:${el?.dataset?.theme || ''}:${el?.dataset?.themeMode || ''}`;
 }
 
 function decodeBase64(b64) {

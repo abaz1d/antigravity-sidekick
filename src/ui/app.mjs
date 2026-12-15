@@ -45,6 +45,7 @@ import {
   createSettingsController,
   resolveXtermTheme,
 } from './settings_view.mjs';
+import { LIGHT_UI_THEMES } from './monaco_host.mjs';
 import { copyTextReliable, installClipboardBridge, isTerminalFindShortcut } from './terminal_copy.mjs';
 import { ci } from './codicons.mjs';
 import { fileIconFor, folderIconFor } from './file_icons.mjs';
@@ -419,9 +420,10 @@ function applyTheme(ctx) {
   const pref = typeof settingsCtrl !== 'undefined' ? settingsCtrl.getSettings().theme : 'auto';
   const effectiveTheme = pref !== 'auto' ? pref : lastHostTheme;
   if (ctx?.theme || pref !== 'auto' || !ctx) {
-    const mode = effectiveTheme === 'light' ? 'light' : 'dark';
+    const mode = LIGHT_UI_THEMES.has(effectiveTheme) ? 'light' : 'dark';
     applyDocumentTheme(mode);
     document.documentElement.dataset.theme = effectiveTheme;
+    document.documentElement.dataset.themeMode = mode;
     document.documentElement.style.background = '';
     document.documentElement.style.colorScheme = mode;
     if (document.body) {
@@ -433,8 +435,8 @@ function applyTheme(ctx) {
     if (mode === 'light') {
       const ov = $('skBootOverlay');
       if (ov) {
-        ov.style.background = 'var(--sk-editor-bg, #ffffff)';
-        ov.style.color = 'var(--sk-text-muted, #616161)';
+        ov.style.background = 'var(--sk-editor-bg, #f4f5f7)';
+        ov.style.color = 'var(--sk-text-muted, #525866)';
       }
     }
   }
@@ -4718,12 +4720,21 @@ function renderActivityBar() {
   }
 }
 
+let lastRenderedSidebarView = null;
+
 function renderSidebar() {
   const titleEl = $('sidebarTitle');
   const actionsEl = $('sidebarActions');
   const bodyEl = $('sidebarBody');
+  const switchedView = lastRenderedSidebarView !== null && lastRenderedSidebarView !== state.activeView;
+  lastRenderedSidebarView = state.activeView;
   bodyEl.onclick = null;
   bodyEl.dataset.scrollScope = `side:${state.activeView}`;
+  if (switchedView) {
+    bodyEl.classList.remove('is-entering');
+    void bodyEl.offsetWidth;
+    bodyEl.classList.add('is-entering');
+  }
 
   if (state.activeView === 'explorer') {
     titleEl.textContent = 'Explorer';

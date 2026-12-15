@@ -4,14 +4,15 @@
    ========================================================================== */
 
 :root {
-  --sk-progress: #0078d4;
-  --sk-find-match-bg: rgba(234, 92, 0, 0.33);
+  --sk-progress: #3b82f6;
+  --sk-find-match-bg: rgba(245, 158, 11, 0.28);
   --sk-find-match-border: transparent;
 }
 
-:root[data-theme="light"] {
-  --sk-progress: #005fb8;
-  --sk-find-match-bg: rgba(234, 92, 0, 0.25);
+:root[data-theme="light"],
+:root[data-theme-mode="light"] {
+  --sk-progress: #2563eb;
+  --sk-find-match-bg: rgba(245, 158, 11, 0.24);
 }
 
 .search-view {
