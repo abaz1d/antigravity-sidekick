@@ -1026,7 +1026,7 @@ export function createDbController({
         ? '<div class="sidebar-empty">No column metadata returned for this table.</div>'
         : `<div class="db-grid-wrap scroller">
             <table class="db-grid db-schema-grid">
-              <thead><tr><th>#</th><th>Column</th><th>Type</th><th>Nullable</th><th>Default</th><th>Key</th></tr></thead>
+              <thead><tr><th class="db-rownum-col">#</th><th>Column</th><th>Type</th><th>Nullable</th><th>Default</th><th>Key</th></tr></thead>
               <tbody>
                 ${cols
                   .map((col, i) => {
@@ -1654,6 +1654,7 @@ export function createDbController({
             model,
             automaticLayout: true,
             fixedOverflowWidgets: true,
+            scrollbar: { ...MONACO_SCROLLBAR },
             minimap: { enabled: false },
             lineNumbers: 'on',
             lineNumbersMinChars: 3,
@@ -2392,8 +2393,8 @@ export function createDbController({
   function getSidebarHeaderActionsHtml() {
     return `
       <button type="button" class="icon-btn" id="actDbAdd" title="Add Database Connection" aria-label="Add Database Connection">${DB_ICONS.add}</button>
-      <button type="button" class="icon-btn" id="actDbImport" title="Import URI / pgAdmin / DBeaver" aria-label="Import Database Connections">${DB_ICONS.importIcon}</button>
       <button type="button" class="icon-btn" id="actDbRefresh" title="Refresh Connections (.env &amp; SQLite)" aria-label="Refresh Database Connections">${ICONS.refresh}</button>
+      <button type="button" class="icon-btn" id="actDbMore" title="Import URI / pgAdmin / DBeaver..." aria-label="Database Import Options">${ICONS.ellipsis}</button>
     `;
   }
 
@@ -2405,8 +2406,6 @@ export function createDbController({
         else openAddForm();
       };
     }
-    const impBtn = document.getElementById('actDbImport');
-    if (impBtn) impBtn.onclick = () => openImportPanel();
     const refBtn = document.getElementById('actDbRefresh');
     if (refBtn) {
       refBtn.onclick = async () => {
@@ -3809,22 +3808,9 @@ export function createDbController({
                   </span>
                 </button>
                 <div class="db-conn-actions">
-                  ${
-                    c.driver === 'redis'
-                      ? `<button type="button" class="row-action-btn" data-db-redis-add="${esc(c.id)}" title="Add Redis Key" aria-label="Add key to ${esc(c.label)}">${DB_ICONS.add}</button>
-                         <button type="button" class="row-action-btn" data-db-redis-monitor="${esc(c.id)}" title="Live Command Monitor (MONITOR)" aria-label="Open Redis Monitor for ${esc(c.label)}">${DB_ICONS.broadcast}</button>`
-                      : ''
-                  }
-                  ${c.driver === 'redis' ? `<button type="button" class="row-action-btn" data-db-redis-info="${esc(c.id)}" title="Server Info" aria-label="Redis server info for ${esc(c.label)}">${DB_ICONS.info}</button>` : ''}
                   ${c.driver !== 'redis' && c.driver !== 'mongodb' ? `<button type="button" class="row-action-btn" data-db-erd="${esc(c.id)}" title="Open ER Diagram" aria-label="Open ER Diagram for ${esc(c.label)}">${DB_ICONS.erd}</button>` : ''}
                   <button type="button" class="row-action-btn" data-db-sql="${esc(c.id)}" title="${c.driver === 'redis' ? 'Open Redis CLI' : c.driver === 'mongodb' ? 'Open Mongo Shell' : 'Open SQL Query Runner'}" aria-label="${c.driver === 'redis' ? 'Open Redis CLI' : c.driver === 'mongodb' ? 'Open Mongo Shell' : 'Open SQL Runner'} for ${esc(c.label)}">${DB_ICONS.sql}</button>
-                  ${
-                    c.source === 'saved'
-                      ? `
-                    <button type="button" class="row-action-btn" data-db-edit="${esc(c.id)}" title="Edit Connection" aria-label="Edit ${esc(c.label)}">${DB_ICONS.edit}</button>
-                    <button type="button" class="row-action-btn" data-db-del="${esc(c.id)}" title="Delete Connection" aria-label="Delete ${esc(c.label)}">${DB_ICONS.trash}</button>`
-                      : ''
-                  }
+                  <button type="button" class="row-action-btn" data-db-more="${esc(c.id)}" title="More Connection Actions" aria-label="More actions for ${esc(c.label)}">${ICONS.ellipsis}</button>
                 </div>
               </div>
               ${deleteConfirmHtml}
