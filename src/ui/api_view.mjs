@@ -103,6 +103,8 @@ export function createApiController({
   closeApiTabByKey,
   rerenderSidebar,
   rerenderViewer,
+  pickFolder,
+  revealSidebar,
 }) {
   const apiState = {
     workspace: '',
@@ -129,8 +131,145 @@ export function createApiController({
     importError: null,
     importBusy: false,
     confirmDeleteRel: null,
-    envEditor: null, // { id, name, rows: [{ key, value, secret }], error, busy }
+    envEditor: null, // { scope: 'project' | 'global', id, name, rows: [{ key, value, secret }], error, busy }
+    globalEnv: { varCount: 0, preview: [] },
   };
+
+  // The chosen environment is a per-project setting: remember it across reloads
+  const envStorageKey = (ws) => `sidekick.apiEnv:${ws}`;
+  function recallEnv(ws) {
+    try {
+      return localStorage.getItem(envStorageKey(ws));
+    } catch {
+      return null;
+    }
+  }
+  function setActiveEnv(id) {
+    apiState.activeEnvId = id;
+    try {
+      localStorage.setItem(envStorageKey(apiState.workspace || getWorkspace()), id);
+    } catch {
+      // Storage can be unavailable in the sandboxed view; the choice then lasts for this session
+    }
+  }
+
+  const activeEnvironment = () => apiState.environments.find((e) => e.id === apiState.activeEnvId) || null;
+  const isEditableEnv = (env) => env?.source === 'bru' || env?.source === 'opencollection';
+
+  function envOptionsHtml() {
+    return [
+      `<option value="" ${!apiState.activeEnvId ? 'selected' : ''}>No Environment</option>`,
+      ...apiState.environments.map((e) => {
+        const prefix = e.collection ? `${e.collection} — ` : '';
+        return `<option value="${esc(e.id)}" ${e.id === apiState.activeEnvId ? 'selected' : ''}>${esc(prefix + e.name)} (${e.varCount})</option>`;
+      }),
+    ].join('');
+  }
+
+  // Same layering as the server: global first, then the chosen environment (.env when none is chosen)
+  function variableMap() {
+    const map = new Map();
+    for (const v of apiState.globalEnv.preview) map.set(v.key, { ...v, from: 'global', scope: 'global' });
+    const env = activeEnvironment() || apiState.environments.find((e) => e.id === 'dotenv');
+    for (const v of env?.preview || []) {
+      map.set(v.key, { ...v, from: env.name, scope: isEditableEnv(env) ? 'project' : 'dotenv' });
+    }
+    return map;
+  }
+
+  function usedVariables(req) {
+    const texts = [req.url];
+    for (const row of [...(req.params || []), ...(req.headers || [])]) {
+      if (row.enabled !== false) texts.push(row.key, row.value);
+    }
+    const auth = req.auth || {};
+    if (auth.type === 'bearer') texts.push(auth.token);
+    if (auth.type === 'basic') texts.push(auth.username, auth.password);
+    if (auth.type === 'apikey') texts.push(auth.key, auth.value);
+    if (req.body && req.body.mode !== 'none') {
+      texts.push(req.body.raw);
+      for (const f of req.body.form || []) if (f.enabled !== false) texts.push(f.key, f.value);
+    }
+    const keys = new Set();
+    for (const m of texts.filter((t) => typeof t === 'string').join('\n').matchAll(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g)) {
+      keys.add(m[1]);
+    }
+    return [...keys];
+  }
+
+  let envStripReq = null;
+  function paintEnvStrip() {
+    const el = document.getElementById('apiEnvStrip');
+    if (!el || !envStripReq) return;
+    if (!apiState.loaded) {
+      el.innerHTML = '<span class="status-muted">Loading environments…</span>';
+      if (!apiState.loading && !apiState.error) queueMicrotask(() => loadCollections());
+      return;
+    }
+    const env = activeEnvironment();
+    const vars = variableMap();
+    const chips = usedVariables(envStripReq)
+      .map((key) => {
+        const v = vars.get(key);
+        const title = v ? `{{${key}}} from ${v.from}. Click to edit.` : `{{${key}}} is not set. Click to add it.`;
+        return `<button type="button" class="api-var-chip${v ? '' : ' missing'}" data-var="${esc(key)}" title="${esc(title)}">
+          <span class="api-env-key">${esc(key)}</span>
+          <span class="api-env-val sk-sensitive">${v ? esc(v.value) : 'not set'}</span>
+          ${v ? `<span class="api-var-from">${esc(v.from)}</span>` : ''}
+        </button>`;
+      })
+      .join('');
+    el.innerHTML = `
+      <select id="apiTabEnvSel" class="hosts-select" aria-label="Project environment" title="Project environment">${envOptionsHtml()}</select>
+      ${isEditableEnv(env) ? '<button type="button" class="action-chip" id="btnApiTabEnvEdit" title="Edit the project environment">Edit</button>' : ''}
+      <button type="button" class="action-chip" id="btnApiTabGlobal" title="Variables shared by every project">Global (${apiState.globalEnv.varCount})</button>
+      ${chips}
+    `;
+    el.querySelector('#apiTabEnvSel').onchange = (e) => {
+      setActiveEnv(e.target.value);
+      rerenderSidebar();
+      paintEnvStrip();
+    };
+    const editBtn = el.querySelector('#btnApiTabEnvEdit');
+    if (editBtn) editBtn.onclick = () => openEnvEditor('project');
+    el.querySelector('#btnApiTabGlobal').onclick = () => openEnvEditor('global');
+    el.querySelectorAll('[data-var]').forEach((chip) => {
+      chip.onclick = () => {
+        const key = chip.dataset.var;
+        const found = vars.get(key);
+        if (found?.scope === 'dotenv') showToast(`${key} comes from .env. Edit that file to change it.`);
+        else if (found) openEnvEditor(found.scope);
+        else openEnvEditor(isEditableEnv(env) ? 'project' : 'global', key);
+      };
+    });
+    const urlInput = document.getElementById('apiUrlInput');
+    if (urlInput) {
+      urlInput.title = String(envStripReq.url || '').replace(
+        /\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g,
+        (match, key) => vars.get(key)?.value ?? match,
+      );
+    }
+  }
+
+  async function openEnvEditor(scope, newKey = '') {
+    try {
+      const data = await callTool('sidekick_api', {
+        action: scope === 'global' ? 'global_env_get' : 'env_get',
+        workspace: getWorkspace(),
+        envId: scope === 'global' ? undefined : apiState.activeEnvId,
+      });
+      const secSet = new Set(data.secretKeys || []);
+      const rows = Object.entries(data.vars || {}).map(([k, v]) => ({ key: k, value: v, secret: secSet.has(k) }));
+      if (newKey && !rows.some((r) => r.key === newKey)) rows.push({ key: newKey, value: '', secret: false });
+      if (!rows.length) rows.push({ key: '', value: '', secret: false });
+      apiState.envEditor = { scope, id: data.id || '', name: data.name || '', rows, error: null, busy: false };
+      apiState.importOpen = false;
+      revealSidebar();
+      rerenderSidebar();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
 
   function syncDefaultExpanded(ws) {
     if (apiState.autoExpandedForWs === ws) return;
@@ -164,23 +303,20 @@ export function createApiController({
       apiState.requests = res.requests || [];
       apiState.collections = res.collections || [];
       apiState.environments = res.environments || [];
+      apiState.globalEnv = res.globalEnv || { varCount: 0, preview: [] };
       if (Array.isArray(res.history)) apiState.history = res.history;
       syncDefaultExpanded(ws);
-      if (
-        apiState.activeEnvId &&
-        !apiState.environments.some((e) => e.id === apiState.activeEnvId)
-      ) {
-        apiState.activeEnvId = '';
-      }
-      if (!apiState.activeEnvId && apiState.environments.length > 0) {
-        apiState.activeEnvId = apiState.environments[0].id;
-      }
+      const known = (id) => apiState.environments.some((e) => e.id === id);
+      const remembered = recallEnv(ws);
+      if (remembered === '' || known(remembered)) apiState.activeEnvId = remembered;
+      else if (!known(apiState.activeEnvId)) apiState.activeEnvId = apiState.environments[0]?.id || '';
       apiState.loaded = true;
     } catch (err) {
       apiState.error = err.message;
     } finally {
       apiState.loading = false;
       rerenderSidebar();
+      paintEnvStrip();
     }
   }
 
@@ -317,7 +453,10 @@ export function createApiController({
             ? `
         <div class="hosts-field">
           <label for="aiFolderPath">Collection / Repo Folder Path</label>
-          <div class="input-wrap"><input id="aiFolderPath" type="text" placeholder="/path/to/bruno-or-opencollection-repo" value="${esc(apiState.importFolderPath)}" autocomplete="off" spellcheck="false" /></div>
+          <div class="api-folder-row">
+            <div class="input-wrap"><input id="aiFolderPath" type="text" placeholder="/path/to/bruno-or-opencollection-repo" value="${esc(apiState.importFolderPath)}" autocomplete="off" spellcheck="false" /></div>
+            <button type="button" class="btn-sm secondary" id="aiFolderBrowse" title="Choose a folder with the system dialog">Browse…</button>
+          </div>
         </div>
         <div class="hosts-field">
           <label for="aiFolderMode">Mode</label>
@@ -351,14 +490,8 @@ export function createApiController({
       queueMicrotask(() => loadCollections());
     }
 
-    const activeEnv = apiState.environments.find((e) => e.id === apiState.activeEnvId) || null;
-    const envOptions = [
-      `<option value="" ${!apiState.activeEnvId ? 'selected' : ''}>No Environment</option>`,
-      ...apiState.environments.map((e) => {
-        const prefix = e.collection ? `${e.collection} — ` : '';
-        return `<option value="${esc(e.id)}" ${e.id === apiState.activeEnvId ? 'selected' : ''}>${esc(prefix + e.name)} (${e.varCount})</option>`;
-      }),
-    ].join('');
+    const activeEnv = activeEnvironment();
+    const envOptions = envOptionsHtml();
 
     const envVarsHtml =
       apiState.showEnvVars && activeEnv
@@ -535,11 +668,12 @@ export function createApiController({
       ? `
       <form id="apiEnvForm" class="hosts-form" novalidate>
         <div class="hosts-form-title">
-          <span>${apiState.envEditor.id ? `Edit Env: ${esc(apiState.envEditor.name)}` : 'New .bru Environment'}</span>
+          <span>${apiState.envEditor.scope === 'global' ? 'Global Env (all projects)' : apiState.envEditor.id ? `Edit Env: ${esc(apiState.envEditor.name)}` : 'New .bru Environment'}</span>
           <button type="button" class="icon-btn" id="apiEnvCancelTop" title="Close" aria-label="Close">${ICONS.clear}</button>
         </div>
+        ${apiState.envEditor.scope === 'global' ? '<div class="status-muted" style="font-size:12px">Used in every project. A project environment with the same key wins.</div>' : ''}
         ${
-          apiState.envEditor.id
+          apiState.envEditor.id || apiState.envEditor.scope === 'global'
             ? ''
             : `<div class="hosts-field">
                 <label for="apiEnvName">Environment Name</label>
@@ -551,7 +685,7 @@ export function createApiController({
           ${apiState.envEditor.rows
             .map(
               (r, i) => `
-            <div class="api-kv-row" data-env-row="${i}">
+            <div class="api-kv-row env" data-env-row="${i}">
               <div class="input-wrap"><input type="text" data-env-key="${i}" placeholder="KEY" value="${esc(r.key)}" autocomplete="off" spellcheck="false" /></div>
               <div class="input-wrap"><input type="${r.secret ? 'password' : 'text'}" data-env-val="${i}" placeholder="Value" value="${esc(r.value)}" autocomplete="off" spellcheck="false" /></div>
               <label title="Mark as vars:secret" style="display:flex;align-items:center;gap:2px;font-size:11px"><input type="checkbox" data-env-sec="${i}" ${r.secret ? 'checked' : ''} />🔒</label>
@@ -585,6 +719,7 @@ export function createApiController({
             : ''
         }
         <button type="button" id="btnApiNewEnv" class="btn-sm secondary" title="Create .bru Environment">+ Env</button>
+        <button type="button" id="btnApiGlobalEnv" class="btn-sm secondary" title="Variables shared by every project">Global</button>
       </div>
       ${envVarsHtml}
       ${envEditorHtml}
@@ -607,8 +742,9 @@ export function createApiController({
     const envSel = document.getElementById('apiEnvSelect');
     if (envSel) {
       envSel.onchange = () => {
-        apiState.activeEnvId = envSel.value;
+        setActiveEnv(envSel.value);
         rerenderSidebar();
+        paintEnvStrip();
       };
     }
     const varsBtn = document.getElementById('btnApiToggleVars');
@@ -621,31 +757,15 @@ export function createApiController({
     const newEnvBtn = document.getElementById('btnApiNewEnv');
     if (newEnvBtn) {
       newEnvBtn.onclick = () => {
-        apiState.envEditor = { id: '', name: '', rows: [{ key: 'BASE_URL', value: '', secret: false }], error: null, busy: false };
+        apiState.envEditor = { scope: 'project', id: '', name: '', rows: [{ key: 'BASE_URL', value: '', secret: false }], error: null, busy: false };
         apiState.importOpen = false;
         rerenderSidebar();
       };
     }
     const editEnvBtn = document.getElementById('btnApiEditEnv');
-    if (editEnvBtn && (activeEnv?.source === 'bru' || activeEnv?.source === 'opencollection')) {
-      editEnvBtn.onclick = async () => {
-        try {
-          const data = await callTool('sidekick_api', {
-            action: 'env_get',
-            workspace: getWorkspace(),
-            envId: activeEnv.id,
-          });
-          const secSet = new Set(data.secretKeys || []);
-          const rows = Object.entries(data.vars || {}).map(([k, v]) => ({ key: k, value: v, secret: secSet.has(k) }));
-          if (!rows.length) rows.push({ key: '', value: '', secret: false });
-          apiState.envEditor = { id: data.id, name: data.name, rows, error: null, busy: false };
-          apiState.importOpen = false;
-          rerenderSidebar();
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      };
-    }
+    if (editEnvBtn) editEnvBtn.onclick = () => openEnvEditor('project');
+    const globalEnvBtn = document.getElementById('btnApiGlobalEnv');
+    if (globalEnvBtn) globalEnvBtn.onclick = () => openEnvEditor('global');
 
     const envForm = document.getElementById('apiEnvForm');
     if (envForm && apiState.envEditor) {
@@ -685,9 +805,10 @@ export function createApiController({
               envId: ed.id,
             });
             apiState.environments = res.environments || [];
-            if (apiState.activeEnvId === ed.id) apiState.activeEnvId = apiState.environments[0]?.id || '';
+            if (apiState.activeEnvId === ed.id) setActiveEnv(apiState.environments[0]?.id || '');
             apiState.envEditor = null;
             showToast('Deleted environment');
+            paintEnvStrip();
           } catch (err) {
             ed.error = err.message;
             ed.busy = false;
@@ -710,6 +831,20 @@ export function createApiController({
             vars[key] = r.value;
             if (r.secret) secretKeys.push(key);
           }
+          if (ed.scope === 'global') {
+            const saved = await callTool('sidekick_api', {
+              action: 'global_env_save',
+              workspace: getWorkspace(),
+              vars,
+              secretKeys,
+            });
+            apiState.globalEnv = saved.globalEnv;
+            apiState.envEditor = null;
+            showToast('Saved global environment');
+            rerenderSidebar();
+            paintEnvStrip();
+            return;
+          }
           const res = await callTool('sidekick_api', {
             action: 'env_save',
             workspace: getWorkspace(),
@@ -719,9 +854,10 @@ export function createApiController({
             secretKeys,
           });
           apiState.environments = res.environments || [];
-          if (res.saved?.id) apiState.activeEnvId = res.saved.id;
+          if (res.saved?.id) setActiveEnv(res.saved.id);
           apiState.envEditor = null;
           showToast(`Saved environment ${res.saved?.name || ''}`.trim());
+          paintEnvStrip();
         } catch (err) {
           ed.error = err.message;
           ed.busy = false;
@@ -786,6 +922,27 @@ export function createApiController({
       if (fPathInp) {
         fPathInp.oninput = (e) => {
           apiState.importFolderPath = e.target.value;
+        };
+      }
+      const fBrowseBtn = document.getElementById('aiFolderBrowse');
+      if (fBrowseBtn) {
+        fBrowseBtn.onclick = async () => {
+          const res = await pickFolder({
+            defaultPath: apiState.importFolderPath.trim() || getWorkspace(),
+            prompt: 'Open Bruno / OpenCollection Folder',
+          });
+          // The form may have been closed while the system dialog was open
+          if (res.cancelled || !apiState.importOpen) return;
+          if (!res.path) {
+            apiState.importError = res.reason || 'Folder dialog is not available. Type the path instead.';
+            rerenderSidebar();
+            return;
+          }
+          apiState.importFolderPath = res.path;
+          apiState.importError = null;
+          rerenderSidebar();
+          // "Open in place" copies nothing, so open right away; "Copy" still waits for Import
+          if (apiState.importFolderMode === 'link') document.getElementById('apiImportForm')?.requestSubmit();
         };
       }
       const fModeSel = document.getElementById('aiFolderMode');
@@ -970,7 +1127,7 @@ export function createApiController({
   // ---- Main Left Pane: Postman-Style Request Builder + Response Viewer ----
   function renderKvRowHtml(kind, r, i, isMultipart) {
     return `
-      <div class="api-kv-row" data-kv-kind="${kind}" data-kv-idx="${i}">
+      <div class="api-kv-row${isMultipart ? ' multipart' : ''}" data-kv-kind="${kind}" data-kv-idx="${i}">
         <input type="checkbox" data-kv-enabled="${i}" ${r.enabled !== false ? 'checked' : ''} aria-label="Enable row ${i + 1}" />
         <div class="input-wrap"><input type="text" data-kv-key="${i}" placeholder="Key" value="${esc(r.key)}" autocomplete="off" spellcheck="false" aria-label="Key ${i + 1}" /></div>
         ${
@@ -1708,6 +1865,7 @@ export function createApiController({
           ${isWs ? '' : '<button type="button" id="btnApiCopyCurl" class="btn-sm secondary" title="Copy request as cURL">cURL</button>'}
         </div>
         ${saveStripHtml}
+        <div id="apiEnvStrip" class="api-env-strip"></div>
 
         <div class="api-req-section">
           <div class="api-subtabs" role="tablist">
@@ -1732,6 +1890,12 @@ export function createApiController({
         <div class="api-res-section">${responseHtml}</div>
       </div>
     `;
+
+    envStripReq = req;
+    paintEnvStrip();
+    const workbench = body.querySelector('.api-workbench');
+    workbench.addEventListener('input', paintEnvStrip);
+    workbench.addEventListener('change', paintEnvStrip);
 
     // Wire Method & URL (with auto Paste cURL detection!)
     const methodSel = document.getElementById('apiMethodSel');

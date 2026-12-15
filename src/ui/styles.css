@@ -4569,6 +4569,31 @@ textarea:focus-visible,
   align-items: center;
   gap: 6px;
 }
+/* Multipart rows carry an extra Text/File select */
+.api-kv-row.multipart {
+  grid-template-columns: 18px minmax(0, 1fr) 74px minmax(0, 1.4fr) 26px;
+}
+/* Env editor lives in the narrow sidebar: key on one line, value on its own full-width line */
+.api-kv-row.env {
+  grid-template-columns: minmax(0, 1fr) auto 26px;
+  grid-template-areas:
+    'key secret remove'
+    'value value value';
+  row-gap: 3px;
+  margin-bottom: 8px;
+}
+.api-kv-row.env > :nth-child(1) {
+  grid-area: key;
+}
+.api-kv-row.env > :nth-child(2) {
+  grid-area: value;
+}
+.api-kv-row.env > :nth-child(3) {
+  grid-area: secret;
+}
+.api-kv-row.env > :nth-child(4) {
+  grid-area: remove;
+}
 
 .api-auth-panel,
 .api-body-panel {
@@ -10063,3 +10088,300 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   white-space: pre-wrap;
   user-select: text;
 }
+
+.api-folder-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.api-folder-row .input-wrap {
+  flex: 1;
+  min-width: 0;
+}
+.api-folder-row .btn-sm {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Environment picker and variable values under the request URL */
+.api-env-strip {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-height: 96px;
+  overflow-y: auto;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--sk-border);
+  font-size: 12px;
+}
+.api-env-strip .hosts-select {
+  width: auto;
+  max-width: 200px;
+}
+.api-var-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--sk-border);
+  border-radius: 4px;
+  background: var(--sk-editor-bg);
+  color: inherit;
+  font-family: var(--sk-font-mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+.api-var-chip .api-env-val {
+  max-width: 320px;
+}
+.api-var-chip.missing {
+  border-color: var(--sk-git-deleted);
+}
+.api-var-chip.missing .api-env-val {
+  color: var(--sk-git-deleted);
+}
+.api-var-from {
+  color: var(--sk-text-muted);
+  font-size: 10px;
+  opacity: 0.7;
+}
+.api-env-bar .hosts-select {
+  flex: 1 1 100%;
+}
+
+/* File fields: show only the picker button; the chosen path already sits in the text box */
+.api-kv-row input[type='file'] {
+  flex: none;
+  width: 92px;
+  color: transparent;
+}
+.api-kv-row .input-wrap:has(input[type='file']) {
+  flex-wrap: wrap;
+  height: auto;
+}
+.api-kv-row .input-wrap:has(input[type='file']) input[type='text'] {
+  flex: 1 1 90px;
+}
+
+/* ---- Editor groups (two groups; the focused one is #editorMain) ---- */
+.sk-groups {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+.sk-groups > .editor-main { min-width: 0; min-height: 0; }
+.sk-groups:not(.is-split) > .sk-group-sash,
+.sk-groups:not(.is-split) > .sk-group-alt { display: none; }
+.sk-groups.is-column { flex-direction: column; }
+.sk-group-alt {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.sk-group-sash {
+  flex: 0 0 1px;
+  position: relative;
+  z-index: 6;
+  background: var(--sk-border);
+  cursor: col-resize;
+  touch-action: none;
+}
+.sk-group-sash::after { content: ''; position: absolute; inset: 0 -3px; }
+.sk-group-sash:hover, .sk-group-sash:active { background: var(--sk-focus); }
+.sk-groups.is-column > .sk-group-sash { cursor: row-resize; }
+.sk-groups.is-column > .sk-group-sash::after { inset: -3px 0; }
+.tabs-bar.sk-group-tabs { flex: 0 0 35px; height: 35px; }
+.sk-group-tabs .tab-item.active::before { opacity: 0.35; }
+.sk-group-body { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: hidden; }
+.sk-group-body > .sk-monaco-host { flex: 1; min-height: 0; width: 100%; height: 100%; }
+.sk-group-preview { flex: 1; min-height: 0; overflow: auto; }
+.sk-group-placeholder {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 12px;
+  background: none;
+  border: 0;
+  color: var(--sk-text-muted);
+  cursor: pointer;
+}
+.tab-item.is-preview .tab-label { font-style: italic; }
+.tab-item.sk-drop-target { box-shadow: inset 2px 0 0 var(--sk-focus); }
+.tabs-bar.sk-drop-target,
+.sk-group-alt.sk-drop-target,
+.editor-main.sk-drop-target { outline: 1px solid var(--sk-focus); outline-offset: -1px; }
+
+/* ---- Database tree: sticky headers and nesting ---------------------------- */
+.db-conn-list {
+  padding-top: 0;
+}
+
+/* Connection header stays while its own tables scroll; the next connection pushes it away */
+.db-conn-row {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  height: 46px;
+  flex-shrink: 0;
+  background: var(--sk-sidebar-bg);
+}
+
+.db-conn-row.expanded {
+  border-bottom: 1px solid var(--sk-border);
+}
+
+.db-conn-row:hover,
+.db-conn-row:focus-within {
+  background: linear-gradient(var(--sk-hover), var(--sk-hover)), var(--sk-sidebar-bg);
+}
+
+/* Database header (PostgreSQL / MongoDB) sticks right under its connection */
+.tree-row.db-mongo-db-row {
+  position: sticky;
+  top: 46px;
+  z-index: 2;
+  flex-shrink: 0;
+  background: var(--sk-sidebar-bg);
+}
+
+.tree-row.db-mongo-db-row:hover {
+  background: linear-gradient(var(--sk-hover), var(--sk-hover)), var(--sk-sidebar-bg);
+}
+
+.db-table-filter-wrap {
+  padding: 6px 10px 4px;
+}
+
+.db-table-row {
+  flex-shrink: 0;
+}
+
+/* Tables sit under their parent, with a guide line down from its chevron */
+.db-table-list .db-table-row:not(.db-redis-key-row) {
+  padding-left: 35px;
+}
+
+.db-table-list .db-table-row:not(.db-redis-key-row)::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 15px;
+  width: 1px;
+  background: var(--sk-border);
+}
+
+/* Icons already carry their own margin: without this the database row spaces twice as wide as tables */
+.db-mongo-db-main {
+  gap: 0;
+}
+
+.db-mongo-db-main .db-row-hint {
+  padding-left: 6px;
+}
+
+/* One small step (8px) in from the database icon */
+.db-mongo-db .db-table-row.db-tree-indent {
+  padding-left: 48px !important;
+}
+
+.db-mongo-db .db-table-row.db-tree-indent::before {
+  left: 26px !important;
+}
+
+/* ER Diagram tab viewport & zoom controls */
+.db-erd-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px;
+  cursor: grab;
+  background: var(--sk-editor-bg);
+}
+
+.db-erd-stage.is-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.db-erd-canvas {
+  display: inline-block;
+  min-width: min-content;
+}
+
+.db-erd-stage .mmd-stage {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.db-erd-stage .mmd-svg {
+  max-width: none;
+  margin: 0;
+}
+
+.db-erd-toolbar .db-actionbar {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.db-erd-zoom,
+.db-erd-theme {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.db-erd-stage[data-erd-theme='light'] {
+  --sk-editor-bg: #ffffff;
+  --sk-sidebar-bg: #f8f8f8;
+  --sk-border-strong: #cecece;
+  --sk-text: #3b3b3b;
+  --sk-text-bright: #1f1f1f;
+  --sk-text-muted: #616161;
+  --sk-focus: #005fb8;
+  --sk-diff-hunk-fg: #0550ae;
+}
+
+.db-erd-stage[data-erd-theme='dark'] {
+  --sk-editor-bg: #1f1f1f;
+  --sk-sidebar-bg: #181818;
+  --sk-border-strong: #3c3c3c;
+  --sk-text: #cccccc;
+  --sk-text-bright: #ffffff;
+  --sk-text-muted: #9d9d9d;
+  --sk-focus: #0078d4;
+  --sk-diff-hunk-fg: #79c0ff;
+}
+
+.db-erd-stage [data-erd-table] {
+  cursor: pointer;
+}
+
+.db-erd-stage svg.has-focus [data-erd-table]:not(.is-focus):not(.is-neighbor),
+.db-erd-stage svg.has-focus .erd-edge:not(.is-focus) {
+  opacity: 0.22;
+}
+
+.db-erd-stage svg.has-focus [data-erd-table].is-focus > rect:first-child {
+  stroke: var(--sk-focus);
+  stroke-width: 2.2;
+}
+
+.db-erd-stage svg.has-focus .erd-edge.is-focus path {
+  stroke: var(--sk-focus);
+  stroke-width: 2;
+}
+

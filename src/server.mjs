@@ -971,7 +971,7 @@ export function createSidekickServer(
       if (!res.headersSent) res.writeHead(404);
       res.end();
     }
-  });
+  }, { ownAuth: true });
   termManager.registerHttpHandler('/media', (url, req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405);

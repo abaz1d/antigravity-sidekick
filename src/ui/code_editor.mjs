@@ -1,6 +1,7 @@
 import { esc } from '../highlight.mjs';
 import { currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import { isSensitiveFilePath } from './settings_view.mjs';
+import { outlineSymbols } from './explorer_model.mjs';
 
 // ---- Search view match highlights in the editor (VS Code findMatchHighlight) ----
 
@@ -127,6 +128,145 @@ export function createCodeEditorController({
 
   function isWordWrap() {
     return wordWrap;
+  }
+
+  // Format Document (⇧⌥F, context menu, palette) runs the project's own formatter on the server
+  async function provideFormatting(model) {
+    const tab = edTab;
+    if (!tab || tab.untitled || tab.remote || ed.getModel() !== model) {
+      showToast('Format Document works on saved local files');
+      return [];
+    }
+    const version = model.getVersionId();
+    try {
+      const res = await callTool('sidekick_format', {
+        workspace: tab.workspace || state.workspace,
+        relPath: tab.relPath,
+        content: model.getValue(),
+      });
+      if (typeof res?.formatted !== 'string') {
+        showToast(res?.reason || 'No formatter for this file');
+        return [];
+      }
+      if (model.isDisposed() || model.getVersionId() !== version) return []; // typed meanwhile
+      return res.formatted === model.getValue() ? [] : [{ range: model.getFullModelRange(), text: res.formatted }];
+    } catch (err) {
+      showToast(`Format failed: ${err.message}`, 'error');
+      return [];
+    }
+  }
+
+  // Go to Symbol (⇧⌘O) reuses the Outline view's parser; JSON has its own provider in the runtime
+  function provideSymbols(model) {
+    if (model.getLanguageId().startsWith('json') || model.getValueLength() > 2_000_000) return [];
+    const { monaco } = rt;
+    const K = monaco.languages.SymbolKind;
+    const kinds = {
+      class: K.Class, interface: K.Interface, enum: K.Enum, type: K.TypeParameter, function: K.Function,
+      method: K.Method, constant: K.Constant, variable: K.Variable, namespace: K.Namespace, struct: K.Struct,
+      key: K.Key, string: K.String,
+    };
+    const convert = (list) =>
+      list.map((s, i) => {
+        const start = Math.min(s.line, model.getLineCount());
+        const next = list[i + 1]?.line;
+        const childEnd = s.children?.length ? s.children[s.children.length - 1].line : start;
+        const end = Math.max(childEnd, Math.min(model.getLineCount(), next ? next - 1 : childEnd), start);
+        return {
+          name: s.name,
+          detail: '',
+          kind: kinds[s.kind] ?? K.Variable,
+          tags: [],
+          range: new monaco.Range(start, 1, end, model.getLineMaxColumn(end)),
+          selectionRange: new monaco.Range(start, 1, start, model.getLineMaxColumn(start)),
+          children: convert(s.children || []),
+        };
+      });
+    return convert(outlineSymbols(model.getValue(), model.uri.path));
+  }
+
+  // ---- Second editor group: a light read-only view that shares the tab's model ----
+  let mirror = null; // { el, editor, tab }
+  let runtimeLoading = false;
+
+  /** Shows `tab` in `slot`. Clicking it calls `onFocus(position)`, which moves the main editor there. */
+  function renderMirror(tab, slot, onFocus) {
+    if (!rt) {
+      slot.textContent = 'Loading…';
+      if (!runtimeLoading) {
+        runtimeLoading = true;
+        loadEditorRuntime()
+          .then((runtime) => {
+            rt = runtime;
+            renderViewer?.();
+          })
+          .catch((err) => {
+            slot.textContent = err.message;
+          })
+          .finally(() => {
+            runtimeLoading = false;
+          });
+      }
+      return;
+    }
+    ensureTabEditorInitialized(tab);
+    if (!mirror) {
+      const el = document.createElement('div');
+      el.className = 'sk-monaco-host';
+      slot.textContent = '';
+      slot.appendChild(el);
+      const editor = rt.monaco.editor.create(el, {
+        ...baseEditorOptions(),
+        readOnly: true,
+        domReadOnly: true,
+        minimap: { enabled: false },
+        codeLens: false,
+        renderLineHighlight: 'none',
+      });
+      mirror = { el, editor, tab: null };
+      editor.onMouseDown((e) => {
+        const position = e.target?.position || null;
+        // After Monaco finished handling the mouse event: focusing moves editors around
+        setTimeout(() => mirror?.onFocus?.(position), 0);
+      });
+    }
+    mirror.onFocus = onFocus;
+    if (mirror.el.parentElement !== slot) {
+      slot.textContent = '';
+      slot.appendChild(mirror.el);
+    }
+    syncTheme();
+    const rec = getOrCreateModel(tab);
+    if (mirror.editor.getModel() !== rec.model) {
+      mirror.editor.setModel(rec.model);
+      if (rec.viewState) mirror.editor.restoreViewState(rec.viewState);
+    }
+    mirror.tab = tab;
+    rt.ensureLanguage(rec.model.getLanguageId());
+    mirror.editor.updateOptions({ ...editorFontOptions(), wordWrap: wordWrap ? 'on' : 'off', ariaLabel: `${tab.name} (other group)` });
+    mirror.editor.layout();
+  }
+
+  /** Detaches the mirror, keeping its scroll position for when that group gets the focus. */
+  function releaseMirror() {
+    if (!mirror?.tab) return;
+    const rec = models.get(mirror.tab);
+    if (rec && !rec.model.isDisposed() && mirror.editor.getModel() === rec.model && mirror.el.isConnected) {
+      rec.viewState = mirror.editor.saveViewState();
+    }
+    mirror.editor.setModel(null);
+    mirror.tab = null;
+  }
+
+  /** Puts the cursor where the other group was clicked, once its tab is in the main editor. */
+  function focusAt(tab, position) {
+    if (!tab) return;
+    if (ed && edTab === tab) {
+      if (position) ed.setPosition(position);
+      ed.focus();
+    } else {
+      tab._focusOnMount = true;
+    }
   }
 
   function setWordWrap(next, { silent = true } = {}) {
@@ -354,7 +494,7 @@ export function createCodeEditorController({
           diskMtimeMs: res.diskMtimeMs,
           message: res.message || 'File was modified on disk since it was opened.',
         };
-        renderEditorChrome(tab);
+        if (tab.key === state.activeTabKey) renderEditorChrome(tab);
         showToast('Disk conflict detected — choose Overwrite or Reload');
         return false;
       }
@@ -380,11 +520,13 @@ export function createCodeEditorController({
       }
 
       renderTabs();
-      renderBreadcrumbs(tab);
-      renderStatusBar();
-      renderEditorChrome(tab);
+      if (tab.key === state.activeTabKey) {
+        renderBreadcrumbs(tab);
+        renderStatusBar();
+        renderEditorChrome(tab);
+      }
       onDraftChange?.(tab);
-      showToast(`Saved ${tab.name}`);
+      if (!quiet) showToast(`Saved ${tab.name}`);
       return true;
     } catch (err) {
       showToast(`Save failed: ${err.message}`);
@@ -657,6 +799,12 @@ export function createCodeEditorController({
       },
       resolveCodeLens: (_model, lens) => lens,
     });
+
+    monaco.languages.registerDocumentFormattingEditProvider('*', {
+      displayName: 'Sidekick',
+      provideDocumentFormattingEdits: provideFormatting,
+    });
+    monaco.languages.registerDocumentSymbolProvider('*', { displayName: 'Sidekick', provideDocumentSymbols: provideSymbols });
 
     // Follow Sidekick's light/dark switch
     new MutationObserver(() => syncTheme()).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
@@ -1480,6 +1628,9 @@ export function createCodeEditorController({
   }
 
   return {
+    renderMirror,
+    releaseMirror,
+    focusAt,
     setEditorDecorator: (fn) => {
       editorDecorator = fn;
     },
