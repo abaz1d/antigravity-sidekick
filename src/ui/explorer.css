@@ -6,35 +6,36 @@
    ========================================================================== */
 
 :root {
-  --sk-list-drop-bg: #383b3d;
-  --sk-list-error-fg: #f88070;
-  --sk-list-warning-fg: #cca700;
-  --sk-list-highlight-fg: #2aaaff;
-  --sk-tree-guide-active: #585858;
-  --sk-input-error-border: #be1100;
-  --sk-input-error-bg: #5a1d1d;
-  --sk-input-warning-border: #b89500;
-  --sk-input-warning-bg: #352a05;
-  --sk-sticky-shadow: rgba(0, 0, 0, 0.36);
-  --sk-symbol-orange: #ee9d28;
-  --sk-symbol-purple: #b180d7;
-  --sk-symbol-blue: #75beff;
+  --sk-list-drop-bg: #1e293b;
+  --sk-list-error-fg: #f87171;
+  --sk-list-warning-fg: #fbbf24;
+  --sk-list-highlight-fg: #60a5fa;
+  --sk-tree-guide-active: #4b5563;
+  --sk-input-error-border: #ef4444;
+  --sk-input-error-bg: rgba(239, 68, 68, 0.14);
+  --sk-input-warning-border: #f59e0b;
+  --sk-input-warning-bg: rgba(245, 158, 11, 0.14);
+  --sk-sticky-shadow: rgba(0, 0, 0, 0.45);
+  --sk-symbol-orange: #f59e0b;
+  --sk-symbol-purple: #c084fc;
+  --sk-symbol-blue: #60a5fa;
 }
 
-:root[data-theme="light"] {
-  --sk-list-drop-bg: #d6ebff;
-  --sk-list-error-fg: #b01011;
-  --sk-list-warning-fg: #855f00;
-  --sk-list-highlight-fg: #0066bf;
-  --sk-tree-guide-active: #939393;
-  --sk-input-error-border: #be1100;
-  --sk-input-error-bg: #f2dede;
-  --sk-input-warning-border: #b89500;
-  --sk-input-warning-bg: #f6f5d2;
-  --sk-sticky-shadow: rgba(0, 0, 0, 0.16);
-  --sk-symbol-orange: #d67e00;
-  --sk-symbol-purple: #652d90;
-  --sk-symbol-blue: #007acc;
+:root[data-theme="light"],
+:root[data-theme-mode="light"] {
+  --sk-list-drop-bg: #dbeafe;
+  --sk-list-error-fg: #dc2626;
+  --sk-list-warning-fg: #b45309;
+  --sk-list-highlight-fg: #2563eb;
+  --sk-tree-guide-active: #94a3b8;
+  --sk-input-error-border: #dc2626;
+  --sk-input-error-bg: rgba(220, 38, 38, 0.10);
+  --sk-input-warning-border: #d97706;
+  --sk-input-warning-bg: rgba(217, 119, 6, 0.10);
+  --sk-sticky-shadow: rgba(15, 23, 42, 0.12);
+  --sk-symbol-orange: #d97706;
+  --sk-symbol-purple: #7c3aed;
+  --sk-symbol-blue: #2563eb;
 }
 
 /* ---- Pane layout ---------------------------------------------------------- */
@@ -111,13 +112,14 @@
 .pane-badge {
   flex: 0 0 auto;
   margin-left: 6px;
-  padding: 0 5px;
-  border-radius: 9px;
+  padding: 0 6px;
+  border-radius: 999px;
   background: var(--sk-count-badge-bg);
   color: var(--sk-count-badge-fg);
-  font-size: 11px;
-  font-weight: 400;
+  font-size: 10.5px;
+  font-weight: 600;
   line-height: 16px;
+  font-variant-numeric: tabular-nums;
 }
 
 .pane-empty {
@@ -146,6 +148,7 @@ body[data-explorer-density='compact'] .explorer-panes .tree-row {
 
 /* ---- Selection & focus (list widget semantics) ---------------------------- */
 .tree-list .tree-row {
+  position: relative;
   cursor: pointer;
 }
 
@@ -155,9 +158,25 @@ body[data-explorer-density='compact'] .explorer-panes .tree-row {
   outline: none;
 }
 
+.tree-list .tree-row.selected::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 12px;
+  border-radius: 1.5px;
+  background: var(--sk-border-strong);
+}
+
 .tree-list:focus .tree-row.selected {
   background: var(--sk-list-active-bg);
   color: var(--sk-list-active-fg);
+}
+
+.tree-list:focus .tree-row.selected::before {
+  background: var(--sk-focus);
 }
 
 .tree-list:focus .tree-row.focused {
