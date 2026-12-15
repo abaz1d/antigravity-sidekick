@@ -866,7 +866,7 @@ export function createSearchController(deps) {
       openReplacePreview(f);
       return;
     }
-    openFileTab(f.relPath, m.line, f.workspace, { select: { line: m.line, col: m.rawCol, len: m.matchLen }, preserveFocus }).then(() => {
+    openFileTab(f.relPath, m.line, f.workspace, { select: { line: m.line, col: m.rawCol, len: m.matchLen }, preserveFocus, preview: true }).then(() => {
       if (preserveFocus) document.getElementById('searchResults')?.focus({ preventScroll: true });
     });
   }
@@ -892,7 +892,7 @@ export function createSearchController(deps) {
     renderResults();
     const f = target.file;
     const m = target.match;
-    openFileTab(f.relPath, m.line, f.workspace, { select: { line: m.line, col: m.rawCol, len: m.matchLen } });
+    openFileTab(f.relPath, m.line, f.workspace, { select: { line: m.line, col: m.rawCol, len: m.matchLen }, preview: true });
     return true;
   }
 

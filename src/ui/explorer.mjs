@@ -775,14 +775,14 @@ export function createExplorerController(deps) {
         toggleRow(row);
         return;
       }
-      openFileTab(row.rel, null, row.ws);
+      openFileTab(row.rel, null, row.ws, { preview: true });
     };
 
     tree.ondblclick = (e) => {
       const hit = rowFromEvent(e);
       if (hit?.row && !hit.row.isDir) {
-        const tab = state.tabs.find((t) => t.kind === 'file' && t.workspace === hit.row.ws && t.relPath === hit.row.rel);
-        if (tab) tab.pinned = true;
+        // Double-click keeps the file open (no longer a preview tab)
+        openFileTab(hit.row.rel, null, hit.row.ws);
       }
     };
 
@@ -1783,8 +1783,11 @@ export function createExplorerController(deps) {
 
   function downloadUrlFor(ws, rel) {
     const fs = ex.fileServer;
-    if (!fs?.origin || !fs.token) return null;
-    return `${fs.origin}/download?token=${encodeURIComponent(fs.token)}&workspace=${encodeURIComponent(ws)}&relPath=${encodeURIComponent(rel)}`;
+    if (!fs?.origin) return null;
+    // dragstart is synchronous: the ticket is made here and registered while the drag is still in the air
+    const ticket = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    callTool('sidekick_explorer', { action: 'download_ticket', workspace: ws, relPaths: [rel], ticket }).catch(() => {});
+    return `${fs.origin}/download?ticket=${ticket}`;
   }
 
   let dragKeys = null;

@@ -37,6 +37,7 @@ export function buildCommandPaletteItems(ctx) {
     isMac = true,
     hasWorkspaces = false,
     hasTabs = false,
+    isSplit = false,
     tabCount = 0,
     activeTab = null,
     canToggleSidebar = true,
