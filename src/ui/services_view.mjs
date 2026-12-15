@@ -10,13 +10,76 @@ const SVC_ICONS = {
   external: ci('link-external'),
   kill: ci('trash'),
   usage: ci('device-desktop'),
+  pin: ci('pinned'),
+  runAll: ci('run-all'),
+  loading: ci('loading', 'codicon-modifier-spin'),
+  hotReload: ci('flame'),
+  hotRestart: ci('refresh'),
 };
+
+/** Tasks that accept Flutter's r / R keys while running. */
+export function isFlutterRunTask(task) {
+  return /^flutter\s+run\b/.test(String(task?.command || ''));
+}
+
+// Scripts people usually leave running: offered as pins while nothing is pinned yet.
+const LIKELY_LONG_RUNNING_RE = /^(dev|start|serve|watch|air|run|run [\w.-]+|start:dev|dev:.+|serve:.+)$/i;
+
+/**
+ * Slot key of the terminal a task runs in. The same task always reuses the same terminal (in every
+ * Sidekick view of the project), and the server recognises task terminals by the "task:" prefix.
+ * The workspace is hashed (FNV-1a) because the server caps slot keys at 160 characters.
+ */
+export function taskSlotKey(workspace, taskId) {
+  let h = 0x811c9dc5;
+  const text = String(workspace || '');
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `task:${h.toString(36)}:${String(taskId || '').slice(0, 140)}`;
+}
+
+/**
+ * Short, distinct names for task folders, used in terminal titles: words shared with the workspace name
+ * or with a sibling folder are dropped ("komcad-mobile-publik-2026" -> "publik"). Falls back to the
+ * whole path when nothing distinct is left.
+ */
+export function shortDirNames(dirs, workspaceName = '') {
+  const words = (s) => String(s).split(/[-_ .]+/).filter(Boolean);
+  const list = [...new Set((dirs || []).filter(Boolean))];
+  const wsWords = new Set(words(String(workspaceName).toLowerCase()));
+  const own = list.map((d) => words(d.split('/').pop()).filter((w) => !wsWords.has(w.toLowerCase())));
+  const seen = new Map();
+  for (const parts of own) {
+    for (const w of new Set(parts.map((x) => x.toLowerCase()))) seen.set(w, (seen.get(w) || 0) + 1);
+  }
+  const short = own.map((parts) => parts.filter((w) => seen.get(w.toLowerCase()) === 1).join('-'));
+  return new Map(
+    list.map((d, i) => [d, short[i] && short.indexOf(short[i]) === short.lastIndexOf(short[i]) ? short[i] : d]),
+  );
+}
+
+/** Pin id of a Compose file (pins are stored per workspace, next to task ids). */
+export function composePinId(relPath) {
+  return `compose:${relPath}`;
+}
+
+function insidePath(path, root) {
+  if (!path || !root) return false;
+  const p = String(path).replace(/[\\/]+$/, '');
+  const r = String(root).replace(/[\\/]+$/, '');
+  return p === r || p.startsWith(`${r}/`) || p.startsWith(`${r}\\`);
+}
 
 export function createServicesController({
   callTool,
   ICONS,
   getWorkspaces,
   runCommandInTerminal,
+  runTaskInTerminal,
+  showTerminal,
+  isVisible,
   openExternalUrl,
   showToast,
   rerenderSidebar,
@@ -33,6 +96,7 @@ export function createServicesController({
     portsError: null,
     ports: [],
     portFilter: '',
+    showOtherPorts: false,
     confirmKillPid: null,
     confirmDockerStopId: null,
     confirmComposeDownId: null,
@@ -41,8 +105,14 @@ export function createServicesController({
     containers: [],
     composeFiles: [],
     busyDockerIds: new Set(),
-    collapsed: new Set(), // 'tasks' | 'ports' | 'docker' (expanded by default)
+    collapsed: new Set(), // 'project' | 'tasks' | 'ports' | 'docker' (expanded by default)
+    runs: new Map(), // slotKey -> { sessionId, alive, running, process, pids }
+    pins: {}, // workspace -> [task id | compose:<relPath>]
+    busyTasks: new Set(), // slot keys being started / stopped
+    statusSig: '',
   };
+  let pollTimer = null;
+  let disposed = false;
 
   function getWorkspaceList() {
     const ws = getWorkspaces?.();
@@ -50,13 +120,96 @@ export function createServicesController({
     return ws ? [ws] : [];
   }
 
+  const visible = () => (typeof isVisible === 'function' ? Boolean(isVisible()) : true);
+
+  // ---- Task / pin model ----
+
+  function taskEntries() {
+    const out = [];
+    for (const g of svcState.taskGroups) {
+      for (const t of g.tasks || []) {
+        out.push({ kind: 'task', ws: g.workspace, wsName: g.workspaceName, task: t, id: t.id, key: taskSlotKey(g.workspace, t.id) });
+      }
+    }
+    return out;
+  }
+
+  function composeEntries() {
+    return svcState.composeFiles.map((cf) => {
+      const id = composePinId(cf.relPath);
+      return { kind: 'compose', ws: cf.workspace, wsName: cf.workspaceName, cf, id, key: taskSlotKey(cf.workspace, id) };
+    });
+  }
+
+  const pinsOf = (ws) => (Array.isArray(svcState.pins[ws]) ? svcState.pins[ws] : []);
+  const isPinned = (ws, id) => pinsOf(ws).includes(id);
+  const isRunning = (key) => Boolean(svcState.runs.get(key)?.running);
+
+  /** Pinned tasks and Compose files (in pin order), then running tasks that are not pinned. */
+  function projectEntries() {
+    const all = [...taskEntries(), ...composeEntries()];
+    const byWsId = new Map(all.map((e) => [`${e.ws}\n${e.id}`, e]));
+    const out = [];
+    const seen = new Set();
+    for (const g of svcState.taskGroups) {
+      for (const id of pinsOf(g.workspace)) {
+        const e = byWsId.get(`${g.workspace}\n${id}`);
+        if (e && !seen.has(e.key)) {
+          seen.add(e.key);
+          out.push(e);
+        }
+      }
+    }
+    for (const e of all) {
+      if (e.kind === 'task' && !seen.has(e.key) && isRunning(e.key)) {
+        seen.add(e.key);
+        out.push(e);
+      }
+    }
+    return out;
+  }
+
+  function composeContainers(cf) {
+    return svcState.containers.filter((c) => c.composeDir && insidePath(c.composeDir, cf.workspace) && insidePath(cf.workspace, c.composeDir));
+  }
+
+  function isProjectContainer(c) {
+    return Boolean(c.composeDir) && getWorkspaceList().some((ws) => insidePath(c.composeDir, ws));
+  }
+
+  function applyRuns(list) {
+    const next = new Map();
+    const now = Date.now();
+    for (const r of Array.isArray(list) ? list : []) next.set(r.slotKey, r);
+    // A task that was just started may not show up as running yet (the shell is still reading the command)
+    for (const [key, prev] of svcState.runs) {
+      if (!prev.startedAt || now - prev.startedAt > 6000) continue;
+      const cur = next.get(key);
+      if (!cur || (!cur.running && cur.alive !== false)) next.set(key, { ...(cur || prev), running: true, startedAt: prev.startedAt });
+    }
+    svcState.runs = next;
+  }
+
+  function applyPorts(ports) {
+    svcState.portsAvailable = ports?.available !== false;
+    svcState.portsError = ports?.error || null;
+    svcState.ports = Array.isArray(ports?.ports) ? ports.ports : [];
+    if (svcState.confirmKillPid !== null && !svcState.ports.some((p) => p.pid === svcState.confirmKillPid)) {
+      svcState.confirmKillPid = null;
+    }
+  }
+
   function updateBadge() {
     const runningContainers = svcState.containers.filter((c) => c.running).length;
+    const runningTasks = [...svcState.runs.values()].filter((r) => r.running).length;
     onBadgeChange?.({
       ports: svcState.ports.length,
       runningContainers,
+      runningTasks,
     });
   }
+
+  // ---- Loading & status polling ----
 
   async function refresh({ silent = false } = {}) {
     if (svcState.loading) return;
@@ -70,16 +223,14 @@ export function createServicesController({
         workspaces: getWorkspaceList(),
       });
       svcState.taskGroups = Array.isArray(res.tasks?.groups) ? res.tasks.groups : [];
-      svcState.portsAvailable = res.ports?.available !== false;
-      svcState.portsError = res.ports?.error || null;
-      svcState.ports = Array.isArray(res.ports?.ports) ? res.ports.ports : [];
+      applyPorts(res.ports);
       svcState.dockerAvailable = res.docker?.available !== false;
       svcState.dockerError = res.docker?.error || null;
       svcState.containers = Array.isArray(res.docker?.containers) ? res.docker.containers : [];
       svcState.composeFiles = Array.isArray(res.compose?.files) ? res.compose.files : [];
-      if (svcState.confirmKillPid !== null && !svcState.ports.some((p) => p.pid === svcState.confirmKillPid)) {
-        svcState.confirmKillPid = null;
-      }
+      if (Array.isArray(res.runs)) applyRuns(res.runs);
+      if (res.pins && typeof res.pins === 'object') svcState.pins = { ...res.pins };
+      svcState.statusSig = JSON.stringify([res.runs || [], svcState.ports]);
       if (
         svcState.confirmDockerStopId !== null &&
         !svcState.containers.some((c) => c.id === svcState.confirmDockerStopId)
@@ -99,17 +250,228 @@ export function createServicesController({
     } finally {
       svcState.loading = false;
       rerenderSidebar();
+      schedulePoll();
     }
   }
 
-  async function runTask(workspace, task) {
+  /**
+   * Light status poll (one `ps`, one `lsof`): every 4 s while the view is shown, every 15 s in the
+   * background while a task runs (for the activity-bar badge), not at all otherwise.
+   */
+  function schedulePoll(delayMs) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+    if (disposed || !svcState.loaded) return;
+    const anyRunning = [...svcState.runs.values()].some((r) => r.running);
+    const ms = delayMs ?? (visible() ? 4000 : anyRunning ? 15000 : 0);
+    if (!ms) return;
+    pollTimer = setTimeout(pollStatus, ms);
+    pollTimer?.unref?.();
+  }
+
+  async function pollStatus() {
+    pollTimer = null;
+    if (disposed) return;
+    if (svcState.loading) {
+      schedulePoll();
+      return;
+    }
+    try {
+      const res = await callTool('sidekick_services', { action: 'task_status', workspaces: getWorkspaceList() });
+      const sig = JSON.stringify([res.runs || [], res.ports?.ports || []]);
+      const hasOptimistic = [...svcState.runs.values()].some((r) => r.startedAt);
+      if (sig !== svcState.statusSig || hasOptimistic) {
+        svcState.statusSig = sig;
+        applyRuns(res.runs);
+        if (res.ports) applyPorts(res.ports);
+        updateBadge();
+        if (visible()) rerenderSidebar();
+      }
+    } catch {
+      // Server restarting or an older server without task_status: the next poll retries
+    }
+    schedulePoll();
+  }
+
+  // ---- Running & stopping tasks ----
+
+  function taskTitle(workspace, task) {
+    if (!task.dir) return task.name;
+    const group = svcState.taskGroups.find((g) => g.workspace === workspace);
+    const names = shortDirNames((group?.tasks || []).map((t) => t.dir), group?.workspaceName);
+    return `${task.name} · ${names.get(task.dir) || task.dir}`;
+  }
+
+  async function runTask(workspace, task, { focus = true, quiet = false } = {}) {
     if (!task?.command) return;
-    await runCommandInTerminal({
-      cwd: workspace,
-      title: task.name,
-      command: task.command,
+    const key = taskSlotKey(workspace, task.id);
+    const run = svcState.runs.get(key);
+    if (run?.running && run.sessionId) {
+      showTerminal?.(run.sessionId);
+      return;
+    }
+    if (svcState.busyTasks.has(key)) return;
+
+    if (!runTaskInTerminal) {
+      await runCommandInTerminal({ cwd: task.cwd || workspace, title: task.name, command: task.command });
+      if (!quiet) showToast(`Running "${task.command}" in terminal`);
+      return;
+    }
+
+    svcState.busyTasks.add(key);
+    rerenderSidebar();
+    try {
+      const sessionId = await runTaskInTerminal({
+        cwd: task.cwd || workspace,
+        title: taskTitle(workspace, task),
+        command: task.command,
+        slotKey: key,
+        focus,
+      });
+      if (sessionId) {
+        svcState.runs.set(key, { slotKey: key, sessionId, alive: true, running: true, process: '', pids: [], startedAt: Date.now() });
+        updateBadge();
+      }
+    } catch (err) {
+      showToast(`Could not start "${task.name}": ${err.message || err}`, { type: 'error' });
+    } finally {
+      svcState.busyTasks.delete(key);
+      rerenderSidebar();
+      schedulePoll(1500);
+    }
+  }
+
+  async function stopTask(key, { quiet = false } = {}) {
+    const run = svcState.runs.get(key);
+    if (!run?.sessionId || svcState.busyTasks.has(key)) return false;
+    svcState.busyTasks.add(key);
+    rerenderSidebar();
+    let ok = false;
+    try {
+      const res = await callTool('sidekick_services', { action: 'task_stop', sessionId: run.sessionId });
+      ok = res?.stopped !== false;
+      if (ok) svcState.runs.set(key, { ...run, running: false, process: '', startedAt: 0 });
+      else if (!quiet) showToast('The task did not stop. Check its terminal.', { type: 'warning' });
+    } catch (err) {
+      if (!quiet) showToast(`Stop failed: ${err.message || err}`, { type: 'error' });
+    } finally {
+      svcState.busyTasks.delete(key);
+      updateBadge();
+      rerenderSidebar();
+      schedulePoll(800);
+    }
+    return ok;
+  }
+
+  /** Flutter hot reload ('r') / hot restart ('R') for one running task. */
+  async function sendKey(key, char) {
+    const run = svcState.runs.get(key);
+    if (!run?.running || !run.sessionId) return false;
+    try {
+      await callTool('sidekick_services', { action: 'task_key', sessionId: run.sessionId, key: char });
+      showToast(char === 'R' ? 'Hot restart' : 'Hot reload', { type: 'info', duration: 1500 });
+      return true;
+    } catch (err) {
+      showToast(`Could not send ${char === 'R' ? 'hot restart' : 'hot reload'}: ${err.message || err}`, { type: 'error' });
+      return false;
+    }
+  }
+
+  /** Hot reload / restart every running `flutter run` task (Command Palette). */
+  async function flutterKeyAll(char) {
+    const targets = taskEntries().filter((e) => isFlutterRunTask(e.task) && isRunning(e.key));
+    if (!targets.length) {
+      showToast('No running "flutter run" task.');
+      return 0;
+    }
+    const res = await Promise.all(targets.map((e) => sendKey(e.key, char)));
+    return res.filter(Boolean).length;
+  }
+
+  async function restartTask(workspace, task) {
+    const key = taskSlotKey(workspace, task.id);
+    if (isRunning(key)) {
+      const stopped = await stopTask(key);
+      if (!stopped) return;
+    }
+    await runTask(workspace, task);
+  }
+
+  async function runComposeAction(item, action, { quiet = false } = {}) {
+    const safeRel = String(item?.relPath || '').replace(/[^a-zA-Z0-9_.-]/g, '');
+    if (!safeRel || !item?.workspace) return;
+    const cmdMap = {
+      up: `docker compose -f ${safeRel} up -d`,
+      down: `docker compose -f ${safeRel} down`,
+      restart: `docker compose -f ${safeRel} restart`,
+      logs: `docker compose -f ${safeRel} logs -f --tail 100`,
+    };
+    const cmd = cmdMap[action];
+    if (!cmd) return;
+    if (runTaskInTerminal && action !== 'logs') {
+      // One terminal per Compose file, reused for up / restart / down
+      await runTaskInTerminal({
+        cwd: item.workspace,
+        title: `compose ${action}`,
+        command: cmd,
+        slotKey: taskSlotKey(item.workspace, composePinId(item.relPath)),
+        focus: !quiet,
+      });
+    } else {
+      await runCommandInTerminal({ cwd: item.workspace, title: `compose:${action}`, command: cmd });
+    }
+    if (!quiet) showToast(`Running "${cmd}" in terminal`);
+    if (action !== 'logs') setTimeout(() => refresh({ silent: true }), 4000);
+  }
+
+  /** Starts every pinned task and Compose file that is not running (Compose first, so databases come up before APIs). */
+  async function startAllPinned() {
+    const todo = projectEntries().filter((e) => {
+      if (!isPinned(e.ws, e.id)) return false;
+      if (e.kind === 'compose') return !composeContainers(e.cf).some((c) => c.running);
+      return !isRunning(e.key);
     });
-    showToast(`Running "${task.command}" in terminal`);
+    if (!todo.length) {
+      showToast(projectEntries().length ? 'All pinned tasks are already running.' : 'Nothing is pinned yet.');
+      return 0;
+    }
+    todo.sort((a, b) => (a.kind === 'compose' ? 0 : 1) - (b.kind === 'compose' ? 0 : 1));
+    for (let i = 0; i < todo.length; i++) {
+      const e = todo[i];
+      const last = i === todo.length - 1;
+      if (e.kind === 'compose') await runComposeAction(e.cf, 'up', { quiet: true });
+      else await runTask(e.ws, e.task, { focus: last, quiet: true });
+    }
+    showToast(`Started ${todo.length} pinned item${todo.length === 1 ? '' : 's'}`);
+    return todo.length;
+  }
+
+  async function stopAllRunning() {
+    const keys = new Set(taskEntries().map((e) => e.key));
+    const running = [...svcState.runs.values()].filter((r) => r.running && keys.has(r.slotKey));
+    if (!running.length) return 0;
+    const results = await Promise.all(running.map((r) => stopTask(r.slotKey, { quiet: true })));
+    const stopped = results.filter(Boolean).length;
+    showToast(
+      stopped === running.length ? `Stopped ${stopped} task${stopped === 1 ? '' : 's'}` : `${running.length - stopped} task(s) did not stop`,
+      { type: stopped === running.length ? 'info' : 'warning' },
+    );
+    return stopped;
+  }
+
+  async function togglePin(ws, id) {
+    const before = pinsOf(ws);
+    const next = before.includes(id) ? before.filter((x) => x !== id) : [...before, id];
+    svcState.pins = { ...svcState.pins, [ws]: next };
+    rerenderSidebar();
+    try {
+      const res = await callTool('sidekick_services', { action: 'pins_set', workspace: ws, pins: next });
+      if (Array.isArray(res?.pins)) svcState.pins = { ...svcState.pins, [ws]: res.pins };
+    } catch (err) {
+      svcState.pins = { ...svcState.pins, [ws]: before };
+      showToast(`Could not save pins: ${err.message || err}`, { type: 'error' });
+      rerenderSidebar();
+    }
   }
 
   async function killPort(pid, signal = 'SIGTERM') {
@@ -164,24 +526,7 @@ export function createServicesController({
     });
   }
 
-  async function runComposeAction(item, action) {
-    const safeRel = String(item?.relPath || '').replace(/[^a-zA-Z0-9_.-]/g, '');
-    if (!safeRel || !item?.workspace) return;
-    const cmdMap = {
-      up: `docker compose -f ${safeRel} up -d`,
-      down: `docker compose -f ${safeRel} down`,
-      restart: `docker compose -f ${safeRel} restart`,
-      logs: `docker compose -f ${safeRel} logs -f --tail 100`,
-    };
-    const cmd = cmdMap[action];
-    if (!cmd) return;
-    await runCommandInTerminal({
-      cwd: item.workspace,
-      title: `compose:${action}`,
-      command: cmd,
-    });
-    showToast(`Running "${cmd}" in terminal`);
-  }
+  // ---- Rendering ----
 
   function renderSidebarHeader(actionsEl) {
     actionsEl.innerHTML = `
@@ -211,103 +556,301 @@ export function createServicesController({
       <button type="button" class="section-header" data-svc-toggle="${esc(id)}" aria-expanded="${!isCollapsed}">
         <span class="tree-chevron">${isCollapsed ? ICONS.chevronRight : ICONS.chevronDown}</span>
         <span>${esc(title)}</span>
-        <span class="section-count">${esc(countText)}</span>
+        ${countText ? `<span class="section-count">${esc(countText)}</span>` : ''}
       </button>
     `;
+  }
+
+  const actionBtn = (attrs, title, icon, extraClass = '') =>
+    `<button type="button" class="row-action-btn ${extraClass}" ${attrs} title="${esc(title)}" aria-label="${esc(title)}">${icon}</button>`;
+
+  const rowStyle = (nActions) => `style="padding-right:${12 + nActions * 24}px"`;
+
+  function taskPorts(key) {
+    return svcState.ports.filter((p) => p.taskSlot === key);
+  }
+
+  function renderTaskRow(e, { showDir = false, multiRoot = false, compact = false, showSource = false } = {}) {
+    const { ws, task, key } = e;
+    const run = svcState.runs.get(key);
+    const running = Boolean(run?.running);
+    const busy = svcState.busyTasks.has(key);
+    const pinned = isPinned(ws, task.id);
+    const ports = taskPorts(key);
+    const portText = ports.map((p) => `:${p.port}`).join(' ');
+    const dotState = running ? 'running' : run?.alive ? 'idle' : '';
+    const sub = running
+      ? `${run.process || 'running'}${portText ? ` · ${portText}` : ''}`
+      : task.detail || task.command;
+
+    const acts = [];
+    if (busy) {
+      acts.push(`<span class="row-action-btn" aria-label="Working">${SVC_ICONS.loading}</span>`);
+    } else if (running) {
+      if (ports[0]) acts.push(actionBtn(`data-svc-open-url="${esc(ports[0].url)}"`, `Open ${ports[0].url}`, SVC_ICONS.external));
+      acts.push(actionBtn(`data-svc-task-term="${esc(key)}"`, 'Show Terminal', SVC_ICONS.shell));
+      if (isFlutterRunTask(task)) {
+        acts.push(actionBtn(`data-svc-task-key="r" data-svc-task-keyslot="${esc(key)}"`, 'Hot Reload (r)', SVC_ICONS.hotReload));
+        acts.push(actionBtn(`data-svc-task-key="R" data-svc-task-keyslot="${esc(key)}"`, 'Hot Restart (R)', SVC_ICONS.hotRestart));
+      }
+      acts.push(actionBtn(`data-svc-task-restart="${esc(key)}"`, `Restart ${task.name} (stop and run again)`, SVC_ICONS.restart));
+      acts.push(actionBtn(`data-svc-task-stop="${esc(key)}"`, `Stop ${task.name}`, SVC_ICONS.stop, 'danger'));
+    } else {
+      if (run?.alive) acts.push(actionBtn(`data-svc-task-term="${esc(key)}"`, 'Show Terminal (last output)', SVC_ICONS.shell));
+      acts.push(actionBtn(`data-svc-run-ws="${esc(ws)}" data-svc-run-id="${esc(task.id)}"`, `${run?.alive ? 'Run again' : 'Run'}: ${task.command}`, SVC_ICONS.play));
+    }
+    acts.push(
+      actionBtn(
+        `data-svc-pin-ws="${esc(ws)}" data-svc-pin-id="${esc(task.id)}" aria-pressed="${pinned}"`,
+        pinned ? 'Unpin' : 'Pin (Start All starts pinned tasks)',
+        SVC_ICONS.pin,
+        `svc-pin ${pinned ? 'is-pinned' : ''}`,
+      ),
+    );
+
+    const tags = [
+      multiRoot ? `<span class="host-meta-tag">${esc(e.wsName)}</span>` : '',
+      showDir && task.dir ? `<span class="host-meta-tag">${esc(task.dir)}/</span>` : '',
+      showDir || compact ? '' : `<span class="host-meta-tag">${esc(task.source)}</span>`,
+    ].join('');
+
+    return `
+      <div class="svc-row svc-hover-acts ${compact ? 'svc-compact' : ''} ${busy ? 'is-busy' : ''} ${running ? 'is-running' : ''}" style="--svc-acts:${12 + acts.length * 24}px" title="${compact ? `${esc(task.name)}\n` : ''}${esc(task.command)}${task.detail ? `\n${esc(task.detail)}` : ''}${task.dir ? `\n${esc(task.dir)}/` : ''}${compact ? `\n${esc(task.source)}` : ''}">
+        <div class="svc-row-main">
+          ${dotState ? `<span class="svc-state-dot ${dotState}" aria-hidden="true"></span>` : ''}
+          <span class="svc-row-title">${esc(task.name)}</span>
+          ${tags}
+        </div>
+        <div class="svc-row-sub">${esc(sub)}</div>
+        ${compact && showSource ? `<span class="host-meta-tag">${esc(task.source)}</span>` : ''}
+        <div class="svc-row-actions">${acts.join('')}</div>
+      </div>
+    `;
+  }
+
+  function renderComposeProjectRow(e, { multiRoot = false } = {}) {
+    const { cf } = e;
+    const cs = composeContainers(cf);
+    const up = cs.filter((c) => c.running).length;
+    const acts = [
+      actionBtn(`data-svc-compose-act="up" data-svc-compose-id="${esc(cf.id)}"`, 'Docker Compose Up (-d)', SVC_ICONS.play),
+      actionBtn(`data-svc-compose-act="logs" data-svc-compose-id="${esc(cf.id)}"`, 'Tail Compose Logs', SVC_ICONS.logs),
+      actionBtn(
+        `data-svc-pin-ws="${esc(e.ws)}" data-svc-pin-id="${esc(e.id)}" aria-pressed="true"`,
+        'Unpin',
+        SVC_ICONS.pin,
+        'svc-pin is-pinned',
+      ),
+    ];
+    return `
+      <div class="svc-row" ${rowStyle(acts.length)} title="${esc(cf.file)}">
+        <div class="svc-row-main">
+          <span class="svc-state-dot ${up ? 'running' : 'stopped'}" aria-hidden="true"></span>
+          <span class="svc-row-title">${esc(cf.relPath)}</span>
+          ${multiRoot ? `<span class="host-meta-tag">${esc(e.wsName)}</span>` : ''}
+          <span class="host-meta-tag">compose</span>
+        </div>
+        <div class="svc-row-sub">${cs.length ? `${up}/${cs.length} container${cs.length === 1 ? '' : 's'} running` : 'not started'}</div>
+        <div class="svc-row-actions">${acts.join('')}</div>
+      </div>
+    `;
+  }
+
+  function renderProjectSection() {
+    const entries = projectEntries();
+    const multiRoot = svcState.taskGroups.length > 1;
+    const runningN = entries.filter((e) => (e.kind === 'task' ? isRunning(e.key) : composeContainers(e.cf).some((c) => c.running))).length;
+    const pinnedN = entries.filter((e) => isPinned(e.ws, e.id)).length;
+    const collapsed = svcState.collapsed.has('project');
+    let body = '';
+    if (!collapsed) {
+      if (!entries.length) {
+        const suggestions = taskEntries()
+          .filter((e) => LIKELY_LONG_RUNNING_RE.test(e.task.name))
+          .slice(0, 4);
+        body = `
+          <div class="svc-empty">
+            <div>Pin the tasks you start every day ${SVC_ICONS.pin}, then start them together with <strong>Start All</strong>. Running tasks show up here too.</div>
+            ${
+              suggestions.length
+                ? `<div class="svc-chips">${suggestions
+                    .map(
+                      (e) =>
+                        `<button type="button" class="btn-sm secondary" data-svc-pin-ws="${esc(e.ws)}" data-svc-pin-id="${esc(e.id)}">${SVC_ICONS.pin} ${esc(e.task.name)}${e.task.dir ? ` · ${esc(e.task.dir)}` : ''}</button>`,
+                    )
+                    .join('')}</div>`
+                : ''
+            }
+          </div>`;
+      } else {
+        const canStart = entries.some(
+          (e) => isPinned(e.ws, e.id) && (e.kind === 'task' ? !isRunning(e.key) : !composeContainers(e.cf).some((c) => c.running)),
+        );
+        const anyTaskRunning = entries.some((e) => e.kind === 'task' && isRunning(e.key));
+        const toolbar =
+          canStart || anyTaskRunning
+            ? `<div class="svc-toolbar">
+                ${canStart && pinnedN ? `<button type="button" class="btn-sm" data-svc-start-all="1">${SVC_ICONS.runAll} Start All</button>` : ''}
+                ${anyTaskRunning ? `<button type="button" class="btn-sm secondary" data-svc-stop-all="1">${SVC_ICONS.stop} Stop All</button>` : ''}
+              </div>`
+            : '';
+        body =
+          toolbar +
+          entries
+            .map((e) => (e.kind === 'compose' ? renderComposeProjectRow(e, { multiRoot }) : renderTaskRow(e, { showDir: true, multiRoot })))
+            .join('');
+      }
+    }
+    return `<section class="svc-section">${renderSectionHeader('project', 'Pinned & Running', entries.length ? `${runningN}/${entries.length}` : '')}${body}</section>`;
   }
 
   function renderTasksSection() {
     const allTasks = svcState.taskGroups.reduce((sum, g) => sum + (g.tasks?.length || 0), 0);
     const collapsed = svcState.collapsed.has('tasks');
     let body = '';
+    let nameWidth = 0;
     if (!collapsed) {
       if (allTasks === 0) {
-        body = '<div class="svc-empty">No scripts found in <code>package.json</code>, <code>Makefile</code>, <code>mise.toml</code>, <code>pyproject.toml</code>, <code>Cargo.toml</code>, <code>Justfile</code>, <code>Taskfile.yml</code>, or <code>composer.json</code>.</div>';
+        body = '<div class="svc-empty">No scripts found in <code>package.json</code>, <code>Makefile</code>, <code>go.mod</code>, <code>pubspec.yaml</code>, <code>mise.toml</code>, <code>pyproject.toml</code>, <code>Cargo.toml</code>, <code>Justfile</code>, <code>Taskfile.yml</code>, or <code>composer.json</code> (project root and two folder levels below it).</div>';
       } else {
         const multiRoot = svcState.taskGroups.length > 1;
+        // One shared name column, so commands line up across every folder
+        const longest = Math.max(...svcState.taskGroups.flatMap((g) => (g.tasks || []).map((t) => t.name.length)));
+        nameWidth = Math.min(22, Math.max(8, longest)) * 0.92;
         body = svcState.taskGroups
           .map((g) => {
             if (!g.tasks?.length) return '';
-            const rootLabel = multiRoot
-              ? `<div class="svc-group-label">${esc(g.workspaceName)}</div>`
-              : '';
-            const rows = g.tasks
-              .map(
-                (t) => `
-                <div class="svc-row" title="${esc(t.command)}${t.detail ? `\n${esc(t.detail)}` : ''}">
-                  <div class="svc-row-main">
-                    <span class="svc-row-title">${esc(t.name)}</span>
-                    <span class="host-meta-tag">${esc(t.source)}</span>
-                  </div>
-                  <div class="svc-row-sub">${esc(t.detail || t.command)}</div>
-                  <div class="svc-row-actions">
-                    <button type="button" class="row-action-btn" data-svc-run-ws="${esc(g.workspace)}" data-svc-run-id="${esc(t.id)}" title="Run ${esc(t.command)}" aria-label="Run ${esc(t.name)}">${SVC_ICONS.play}</button>
-                  </div>
-                </div>
-              `,
-              )
+            const byDir = new Map();
+            for (const t of g.tasks) {
+              const d = t.dir || '';
+              if (!byDir.has(d)) byDir.set(d, []);
+              byDir.get(d).push(t);
+            }
+            const dirs = [...byDir.keys()].sort((a, b) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)));
+            const showDirLabels = dirs.length > 1 || dirs[0] !== '';
+            return dirs
+              .map((d) => {
+                const label = multiRoot
+                  ? `${g.workspaceName}${d ? ` / ${d}` : ''}`
+                  : showDirLabels
+                    ? d || g.workspaceName
+                    : '';
+                const tasks = byDir.get(d);
+                const toggleId = `dir:${g.workspace}::${d}`;
+                const folded = Boolean(label) && svcState.collapsed.has(toggleId);
+                const showSource = new Set(tasks.map((t) => t.source)).size > 1;
+                const running = tasks.filter((t) => isRunning(taskSlotKey(g.workspace, t.id))).length;
+                const rows = folded
+                  ? ''
+                  : tasks
+                      .map((t) =>
+                        renderTaskRow(
+                          { kind: 'task', ws: g.workspace, wsName: g.workspaceName, task: t, id: t.id, key: taskSlotKey(g.workspace, t.id) },
+                          { compact: true, showSource },
+                        ),
+                      )
+                      .join('');
+                const header = label
+                  ? `<button type="button" class="svc-group-label" data-svc-toggle="${esc(toggleId)}" aria-expanded="${!folded}" title="${esc(label)}${d ? '/' : ''}">
+                      <span class="tree-chevron">${folded ? ICONS.chevronRight : ICONS.chevronDown}</span>
+                      <span class="svc-group-name">${esc(label)}</span>
+                      ${running ? `<span class="svc-group-running">${running} running</span>` : `<span class="svc-group-count">${tasks.length}</span>`}
+                    </button>`
+                  : '';
+                // Each folder is its own box, so its sticky header is pushed away by the next folder's
+                return `<div class="svc-task-group ${label ? 'has-label' : ''}">${header}${rows}</div>`;
+              })
               .join('');
-            return `${rootLabel}${rows}`;
           })
           .join('');
       }
     }
-    return `<section class="svc-section">${renderSectionHeader('tasks', 'Tasks & Scripts', String(allTasks))}${body}</section>`;
+    return `<section class="svc-section"${nameWidth ? ` style="--svc-name-w:${nameWidth.toFixed(1)}ch"` : ''}>${renderSectionHeader('tasks', 'Tasks & Scripts', String(allTasks))}${body}</section>`;
+  }
+
+  function taskNameForSlot(slotKey) {
+    if (!slotKey) return '';
+    const e = taskEntries().find((x) => x.key === slotKey);
+    return e ? e.task.name : '';
+  }
+
+  function renderPortRow(p) {
+    const canKill = !p.isSelf && Number.isInteger(p.pid) && p.pid > 1;
+    const confirming = canKill && svcState.confirmKillPid === p.pid;
+    const subText = p.pid > 0 ? `PID ${esc(String(p.pid))} · ${esc(p.address)}` : esc(p.address);
+    const owner = taskNameForSlot(p.taskSlot);
+    return `
+      <div class="svc-row">
+        <div class="svc-row-main">
+          <span class="svc-port-badge">:${esc(String(p.port))}</span>
+          <span class="svc-row-title">${esc(p.command)}</span>
+          ${owner ? `<span class="host-meta-tag">${esc(owner)}</span>` : ''}
+          ${p.docker ? '<span class="host-meta-tag">docker</span>' : ''}
+          ${p.isSelf ? '<span class="host-meta-tag">self</span>' : ''}
+        </div>
+        <div class="svc-row-sub">${subText}</div>
+        <div class="svc-row-actions">
+          <button type="button" class="row-action-btn" data-svc-open-url="${esc(p.url)}" title="Open ${esc(p.url)}" aria-label="Open port ${esc(String(p.port))} in browser">${SVC_ICONS.external}</button>
+          ${
+            canKill
+              ? `<button type="button" class="row-action-btn danger" data-svc-ask-kill="${esc(String(p.pid))}" title="Terminate PID ${esc(String(p.pid))}" aria-label="Kill PID ${esc(String(p.pid))}">${SVC_ICONS.kill}</button>`
+              : ''
+          }
+        </div>
+      </div>
+      ${
+        confirming
+          ? `
+        <div class="svc-confirm" role="alert">
+          <span>Terminate process "${esc(p.command)}" (PID ${esc(String(p.pid))}) on port :${esc(String(p.port))}?</span>
+          <div class="svc-confirm-btns">
+            <button type="button" class="btn-sm danger" data-svc-kill-pid="${esc(String(p.pid))}" data-svc-kill-sig="SIGTERM">Terminate</button>
+            <button type="button" class="btn-sm secondary" data-svc-kill-pid="${esc(String(p.pid))}" data-svc-kill-sig="SIGKILL">Force Kill (SIGKILL)</button>
+            <button type="button" class="btn-sm secondary" data-svc-cancel-kill="1">Cancel</button>
+          </div>
+        </div>`
+          : ''
+      }
+    `;
+  }
+
+  /** Ports are split into this project's and the rest only when the server marked them and a project is open. */
+  function portsAreScoped() {
+    return getWorkspaceList().length > 0 && svcState.ports.some((p) => p.scope);
   }
 
   function renderPortsRows() {
     const q = svcState.portFilter.trim().toLowerCase();
-    const filtered = q
-      ? svcState.ports.filter(
-          (p) =>
-            String(p.port).includes(q) ||
-            String(p.command || '').toLowerCase().includes(q) ||
-            (p.pid > 0 && String(p.pid).includes(q)),
-        )
-      : svcState.ports;
+    const matches = (p) =>
+      String(p.port).includes(q) ||
+      String(p.command || '').toLowerCase().includes(q) ||
+      (p.pid > 0 && String(p.pid).includes(q)) ||
+      taskNameForSlot(p.taskSlot).toLowerCase().includes(q);
 
-    if (filtered.length === 0) {
-      return `<div class="svc-empty">${svcState.ports.length === 0 ? 'No local TCP ports currently listening.' : 'No ports match this filter.'}</div>`;
+    if (!portsAreScoped() || q) {
+      const filtered = q ? svcState.ports.filter(matches) : svcState.ports;
+      if (filtered.length === 0) {
+        return `<div class="svc-empty">${svcState.ports.length === 0 ? 'No local TCP ports currently listening.' : 'No ports match this filter.'}</div>`;
+      }
+      const ordered = [...filtered.filter((p) => p.scope === 'project'), ...filtered.filter((p) => p.scope !== 'project')];
+      return ordered.map(renderPortRow).join('');
     }
 
-    return filtered
-      .map((p) => {
-        const canKill = !p.isSelf && Number.isInteger(p.pid) && p.pid > 1;
-        const confirming = canKill && svcState.confirmKillPid === p.pid;
-        const subText = p.pid > 0 ? `PID ${esc(String(p.pid))} · ${esc(p.address)}` : esc(p.address);
-        return `
-          <div class="svc-row">
-            <div class="svc-row-main">
-              <span class="svc-port-badge">:${esc(String(p.port))}</span>
-              <span class="svc-row-title">${esc(p.command)}</span>
-              ${p.isSelf ? '<span class="host-meta-tag">self</span>' : ''}
-            </div>
-            <div class="svc-row-sub">${subText}</div>
-            <div class="svc-row-actions">
-              <button type="button" class="row-action-btn" data-svc-open-url="${esc(p.url)}" title="Open ${esc(p.url)}" aria-label="Open port ${esc(String(p.port))} in browser">${SVC_ICONS.external}</button>
-              ${
-                canKill
-                  ? `<button type="button" class="row-action-btn danger" data-svc-ask-kill="${esc(String(p.pid))}" title="Terminate PID ${esc(String(p.pid))}" aria-label="Kill PID ${esc(String(p.pid))}">${SVC_ICONS.kill}</button>`
-                  : ''
-              }
-            </div>
-          </div>
-          ${
-            confirming
-              ? `
-            <div class="svc-confirm" role="alert">
-              <span>Terminate process "${esc(p.command)}" (PID ${esc(String(p.pid))}) on port :${esc(String(p.port))}?</span>
-              <div class="svc-confirm-btns">
-                <button type="button" class="btn-sm danger" data-svc-kill-pid="${esc(String(p.pid))}" data-svc-kill-sig="SIGTERM">Terminate</button>
-                <button type="button" class="btn-sm secondary" data-svc-kill-pid="${esc(String(p.pid))}" data-svc-kill-sig="SIGKILL">Force Kill (SIGKILL)</button>
-                <button type="button" class="btn-sm secondary" data-svc-cancel-kill="1">Cancel</button>
-              </div>
-            </div>`
-              : ''
-          }
-        `;
-      })
-      .join('');
+    const proj = svcState.ports.filter((p) => p.scope === 'project');
+    const other = svcState.ports.filter((p) => p.scope !== 'project');
+    const projHtml = proj.length
+      ? proj.map(renderPortRow).join('')
+      : '<div class="svc-empty">No ports from this project yet. Run a task to see its ports here.</div>';
+    const otherHtml = other.length
+      ? `
+        <button type="button" class="svc-subtoggle" data-svc-other-ports="1" aria-expanded="${svcState.showOtherPorts}">
+          <span class="tree-chevron">${svcState.showOtherPorts ? ICONS.chevronDown : ICONS.chevronRight}</span>
+          <span>Other ports on this computer</span>
+          <span class="section-count">${other.length}</span>
+        </button>
+        ${svcState.showOtherPorts ? other.map(renderPortRow).join('') : ''}`
+      : '';
+    return projHtml + otherHtml;
   }
 
   function renderPortsSection() {
@@ -323,13 +866,15 @@ export function createServicesController({
       } else {
         const filterHtml = `
           <div class="svc-filter-wrap">
-            <input type="text" id="svcPortFilter" class="svc-filter-input" value="${esc(svcState.portFilter)}" placeholder="Filter port, process, or PID..." aria-label="Filter listening ports" autocomplete="off" spellcheck="false" />
+            <input type="text" id="svcPortFilter" class="svc-filter-input" value="${esc(svcState.portFilter)}" placeholder="Filter port, process, PID, or task..." aria-label="Filter listening ports" autocomplete="off" spellcheck="false" />
           </div>
         `;
         body = `${filterHtml}<div id="svcPortsRows">${renderPortsRows()}</div>`;
       }
     }
-    return `<section class="svc-section">${renderSectionHeader('ports', 'Listening Ports', String(svcState.ports.length))}${body}</section>`;
+    const projN = svcState.ports.filter((p) => p.scope === 'project').length;
+    const count = portsAreScoped() ? `${projN}/${svcState.ports.length}` : String(svcState.ports.length);
+    return `<section class="svc-section">${renderSectionHeader('ports', 'Listening Ports', count)}${body}</section>`;
   }
 
   function renderDockerSection() {
@@ -354,8 +899,10 @@ export function createServicesController({
           ? svcState.composeFiles
               .map((cf) => {
                 const confirmingDown = svcState.confirmComposeDownId === cf.id;
+                const pinId = composePinId(cf.relPath);
+                const pinned = isPinned(cf.workspace, pinId);
                 return `
-                  <div class="svc-row" title="${esc(cf.file)}">
+                  <div class="svc-row" ${rowStyle(5)} title="${esc(cf.file)}">
                     <div class="svc-row-main">
                       <span class="svc-row-title">${esc(cf.relPath)}</span>
                       <span class="host-meta-tag">compose</span>
@@ -366,6 +913,7 @@ export function createServicesController({
                       <button type="button" class="row-action-btn" data-svc-compose-act="logs" data-svc-compose-id="${esc(cf.id)}" title="Tail Compose Logs" aria-label="Compose Logs ${esc(cf.relPath)}">${SVC_ICONS.logs}</button>
                       <button type="button" class="row-action-btn" data-svc-compose-act="restart" data-svc-compose-id="${esc(cf.id)}" title="Restart Compose Services" aria-label="Compose Restart ${esc(cf.relPath)}">${SVC_ICONS.restart}</button>
                       <button type="button" class="row-action-btn danger" data-svc-compose-ask-down="${esc(cf.id)}" title="Docker Compose Down" aria-label="Compose Down ${esc(cf.relPath)}">${SVC_ICONS.stop}</button>
+                      ${actionBtn(`data-svc-pin-ws="${esc(cf.workspace)}" data-svc-pin-id="${esc(pinId)}" aria-pressed="${pinned}"`, pinned ? 'Unpin' : 'Pin (Start All runs compose up)', SVC_ICONS.pin, `svc-pin ${pinned ? 'is-pinned' : ''}`)}
                     </div>
                   </div>
                   ${
@@ -384,15 +932,17 @@ export function createServicesController({
               })
               .join('')
           : '';
-        const containersHtml = svcState.containers
+        const ordered = [...svcState.containers].sort((a, b) => Number(isProjectContainer(b)) - Number(isProjectContainer(a)));
+        const containersHtml = ordered
           .map((c) => {
             const busy = svcState.busyDockerIds.has(c.id);
             const confirmingStop = svcState.confirmDockerStopId === c.id;
             return `
-              <div class="svc-row ${busy ? 'is-busy' : ''}">
+              <div class="svc-row ${busy ? 'is-busy' : ''}" ${rowStyle(c.running ? 4 : 2)}>
                 <div class="svc-row-main">
                   <span class="svc-state-dot ${c.running ? 'running' : 'stopped'}" aria-hidden="true"></span>
                   <span class="svc-row-title">${esc(c.name || c.id.slice(0, 12))}</span>
+                  ${isProjectContainer(c) ? '<span class="host-meta-tag">project</span>' : ''}
                 </div>
                 <div class="svc-row-sub">${esc(c.image)} · ${esc(c.status)}${c.ports ? ` · ${esc(c.ports)}` : ''}</div>
                 <div class="svc-row-actions">
@@ -432,10 +982,15 @@ export function createServicesController({
     return `<section class="svc-section">${renderSectionHeader('docker', 'Docker Containers', countLabel)}${body}</section>`;
   }
 
+  function findEntryByKey(key) {
+    return taskEntries().find((e) => e.key === key) || null;
+  }
+
   function renderSidebarBody(container) {
     if (!svcState.loaded && !svcState.loading) {
       queueMicrotask(() => refresh({ silent: false }));
     }
+    if (svcState.loaded && !pollTimer) schedulePoll();
 
     if (svcState.loading && !svcState.loaded) {
       container.innerHTML = '<div class="sidebar-empty">Scanning workspace tasks, local ports, and Docker...</div>';
@@ -462,6 +1017,7 @@ export function createServicesController({
 
     container.innerHTML = `
       <div class="svc-list scroller">
+        ${renderProjectSection()}
         ${renderTasksSection()}
         ${renderPortsSection()}
         ${renderDockerSection()}
@@ -500,12 +1056,68 @@ export function createServicesController({
         const id = toggleBtn.dataset.svcToggle;
         if (svcState.collapsed.has(id)) svcState.collapsed.delete(id);
         else svcState.collapsed.add(id);
+        // Folding from a stuck folder header: bring the list back to it instead of jumping further down
+        const list = toggleBtn.classList.contains('svc-group-label') && toggleBtn.closest('.svc-list');
+        if (list && svcState.collapsed.has(id)) {
+          const delta = toggleBtn.parentElement.getBoundingClientRect().top - list.getBoundingClientRect().top;
+          if (delta < 0) list.scrollTop += delta;
+        }
         rerenderSidebar();
+        return;
+      }
+
+      if (e.target.closest('[data-svc-other-ports]')) {
+        svcState.showOtherPorts = !svcState.showOtherPorts;
+        const rowsEl = container.querySelector('#svcPortsRows');
+        if (rowsEl) rowsEl.innerHTML = renderPortsRows();
+        else rerenderSidebar();
         return;
       }
 
       if (e.target.closest('[data-svc-retry]')) {
         refresh({ silent: false });
+        return;
+      }
+
+      if (e.target.closest('[data-svc-start-all]')) {
+        startAllPinned();
+        return;
+      }
+
+      if (e.target.closest('[data-svc-stop-all]')) {
+        stopAllRunning();
+        return;
+      }
+
+      const pinBtn = e.target.closest('[data-svc-pin-id]');
+      if (pinBtn) {
+        togglePin(pinBtn.dataset.svcPinWs, pinBtn.dataset.svcPinId);
+        return;
+      }
+
+      const termBtn = e.target.closest('[data-svc-task-term]');
+      if (termBtn) {
+        const run = svcState.runs.get(termBtn.dataset.svcTaskTerm);
+        if (run?.sessionId) showTerminal?.(run.sessionId);
+        return;
+      }
+
+      const keyBtn = e.target.closest('[data-svc-task-key]');
+      if (keyBtn) {
+        sendKey(keyBtn.dataset.svcTaskKeyslot, keyBtn.dataset.svcTaskKey);
+        return;
+      }
+
+      const stopBtn = e.target.closest('[data-svc-task-stop]');
+      if (stopBtn) {
+        stopTask(stopBtn.dataset.svcTaskStop);
+        return;
+      }
+
+      const restartBtn = e.target.closest('[data-svc-task-restart]');
+      if (restartBtn) {
+        const entry = findEntryByKey(restartBtn.dataset.svcTaskRestart);
+        if (entry) restartTask(entry.ws, entry.task);
         return;
       }
 
@@ -622,9 +1234,37 @@ export function createServicesController({
     svcState.loaded = false;
     svcState.taskGroups = [];
     svcState.composeFiles = [];
+    svcState.pins = {};
     svcState.confirmKillPid = null;
     svcState.confirmDockerStopId = null;
     svcState.confirmComposeDownId = null;
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+
+  /** Every task as a Quick Pick item (for "Tasks: Run Task…"), running ones first. */
+  async function getTaskPickItems() {
+    if (!svcState.loaded) await refresh({ silent: true });
+    const multiRoot = svcState.taskGroups.length > 1;
+    return taskEntries()
+      .map((e) => ({
+        label: `${isRunning(e.key) ? '● ' : isPinned(e.ws, e.id) ? '📌 ' : ''}${e.task.name}`,
+        description: [multiRoot ? e.wsName : '', e.task.dir ? `${e.task.dir}/` : '', e.task.source, e.task.command].filter(Boolean).join(' · '),
+        value: e.key,
+        running: isRunning(e.key),
+      }))
+      .sort((a, b) => Number(b.running) - Number(a.running));
+  }
+
+  async function runTaskByKey(key) {
+    const e = findEntryByKey(key);
+    if (e) await runTask(e.ws, e.task);
+  }
+
+  function dispose() {
+    disposed = true;
+    clearTimeout(pollTimer);
+    pollTimer = null;
   }
 
   return {
@@ -633,5 +1273,19 @@ export function createServicesController({
     renderSidebarHeader,
     renderSidebarBody,
     getState: () => svcState,
+    schedulePoll: () => schedulePoll(),
+    getTaskPickItems,
+    runTaskByKey,
+    startAllPinned: async () => {
+      if (!svcState.loaded) await refresh({ silent: true });
+      return startAllPinned();
+    },
+    stopAllRunning: async () => {
+      if (!svcState.loaded) await refresh({ silent: true });
+      return stopAllRunning();
+    },
+    flutterHotReload: () => flutterKeyAll('r'),
+    flutterHotRestart: () => flutterKeyAll('R'),
+    dispose,
   };
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -22,8 +22,22 @@ import {
   parsePyprojectTasks,
   parseSsOutput,
   parseTaskfileTargets,
+  parseGradleFlavors,
+  parsePubspecTasks,
 } from '../src/services.mjs';
-import { createServicesController } from '../src/ui/services_view.mjs';
+import { createServicesController, taskSlotKey } from '../src/ui/services_view.mjs';
+import {
+  TaskPinStore,
+  classifyPorts,
+  descendantsOf,
+  isShellProcess,
+  parseLsofCwd,
+  parseProcessTable,
+  publishedHostPorts,
+  sendTaskKey,
+  stopTaskRun,
+  taskRunStatus,
+} from '../src/task_runs.mjs';
 
 test('task parsers extract package.json, Makefile, and mise.toml tasks cleanly and escape unsafe names', () => {
   const pkgTasks = parsePackageScripts(
@@ -218,7 +232,8 @@ test('services_view controller renders expanded sections, hides kill for PID 0/s
   assert.equal(usageOpened, 1);
 
   await ctrl.refresh();
-  assert.deepEqual(badgeData, { ports: 3, runningContainers: 1 });
+  assert.deepEqual(badgeData, { ports: 3, runningContainers: 1, runningTasks: 0 });
+  ctrl.dispose();
   assert.equal(ctrl.getState().collapsed.size, 0);
 
   // Only PID 5555 should have a kill button (PID 0 and isSelf must not)
@@ -327,11 +342,12 @@ test('MCP stdio exposes model-accessible tools (db_inspect, api_client, vpn_stat
       assert.ok(!usageRes.result?.isError);
       assert.ok(usageRes.result?.structuredContent?.scope);
 
-      const unconfirmedKill = await rpc('tools/call', {
+      // Approval of service actions is covered in agent_policy.test.mjs
+      const invalidKill = await rpc('tools/call', {
         name: 'sidekick_services_action',
-        arguments: { action: 'kill_port', pid: 999999 },
+        arguments: { action: 'kill_port', pid: 1 },
       });
-      assert.equal(unconfirmedKill.result?.isError, true);
+      assert.equal(invalidKill.result?.isError, true);
 
       const badLogsRes = await rpc('tools/call', {
         name: 'sidekick_services_inspect',
@@ -438,4 +454,223 @@ lint = "ruff check ."
   } finally {
     rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test('tasks are found in sub-folders (skipping node_modules), Go modules and Flutter entrypoints/flavors', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'sk-sub-tasks-'));
+  try {
+    mkdirSync(join(ws, 'frontend'));
+    mkdirSync(join(ws, 'backend/cmd/api'), { recursive: true });
+    mkdirSync(join(ws, 'backend/cmd/lib'), { recursive: true });
+    mkdirSync(join(ws, 'node_modules/x'), { recursive: true });
+    mkdirSync(join(ws, 'mobile/lib'), { recursive: true });
+    mkdirSync(join(ws, 'mobile/android/app'), { recursive: true });
+    writeFileSync(join(ws, 'pnpm-lock.yaml'), '');
+    writeFileSync(join(ws, 'frontend/package.json'), JSON.stringify({ scripts: { dev: 'vite' } }));
+    writeFileSync(join(ws, 'node_modules/x/package.json'), JSON.stringify({ scripts: { hidden: 'x' } }));
+    writeFileSync(join(ws, 'backend/go.mod'), 'module demo\n');
+    writeFileSync(join(ws, 'backend/cmd/api/main.go'), 'package main\nfunc main() {}\n');
+    writeFileSync(join(ws, 'backend/cmd/lib/lib.go'), 'package lib\n');
+    writeFileSync(join(ws, 'mobile/pubspec.yaml'), 'name: app\ndependencies:\n  flutter:\n    sdk: flutter\n');
+    for (const f of ['main.dart', 'main_staging.dart', 'main_dev.dart', 'app.dart']) writeFileSync(join(ws, 'mobile/lib', f), '');
+    writeFileSync(join(ws, 'mobile/android/app/build.gradle'), 'android {\n  productFlavors {\n    staging {\n      dimension "env"\n    }\n  }\n}\n');
+
+    const tasks = listWorkspaceTasks([ws]).groups[0].tasks;
+    const byId = Object.fromEntries(tasks.map((t) => [t.id, t]));
+    assert.equal(byId['frontend/pkg:dev'].command, 'pnpm run dev', 'root lockfile picks the package manager');
+    assert.equal(byId['frontend/pkg:dev'].dir, 'frontend');
+    assert.equal(byId['frontend/pkg:dev'].cwd, join(ws, 'frontend'));
+    assert.equal(byId['backend/go:run:cmd/api'].command, 'go run ./cmd/api');
+    assert.ok(!byId['backend/go:run:cmd/lib'], 'non-main packages are not runnable');
+    assert.ok(!byId['backend/go:run'], 'no main package at the module root');
+    assert.equal(byId['mobile/pub:run'].command, 'flutter run');
+    assert.equal(byId['mobile/pub:run:staging'].command, 'flutter run --flavor staging -t lib/main_staging.dart');
+    assert.equal(byId['mobile/pub:run:dev'].command, 'flutter run -t lib/main_dev.dart');
+    assert.ok(!tasks.some((t) => t.id.includes('hidden')), 'node_modules is skipped');
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+
+  assert.deepEqual(parseGradleFlavors('android { productFlavors { create("staging") { }\n register("prod") { } } }'), ['staging', 'prod']);
+  assert.deepEqual(parseGradleFlavors('android { }'), []);
+  assert.deepEqual(parsePubspecTasks('name: cli\n').map((t) => t.command), ['dart run', 'dart pub get', 'dart test']);
+  // Only flavored entrypoints (no lib/main.dart): no plain "flutter run"
+  const onlyFlavors = parsePubspecTasks('name: a\nflutter:\n  uses-material-design: true\n', { entrypoints: ['main_prod.dart'] });
+  assert.ok(!onlyFlavors.some((t) => t.id === 'pub:run'));
+  assert.ok(onlyFlavors.some((t) => t.command === 'flutter run -t lib/main_prod.dart'));
+});
+
+test('task runs: process tree, busy detection, project ports, stop and pins', async () => {
+  const table = parseProcessTable('  1 0 launchd\n 10 1 /bin/zsh\n 11 10 node\n 12 11 esbuild\n 20 1 postgres\n');
+  assert.deepEqual([...descendantsOf(table, 10)].sort(), [11, 12]);
+  assert.equal(isShellProcess('-zsh'), true);
+  assert.equal(isShellProcess('node'), false);
+  assert.deepEqual(publishedHostPorts('0.0.0.0:5432->5432/tcp, :::8080->80/tcp'), [5432, 8080]);
+  assert.deepEqual([...parseLsofCwd('p11\nfcwd\nn/ws/web\n')], [[11, '/ws/web']]);
+
+  const writes = [];
+  let fg = 'node';
+  const session = { id: 's1', kind: 'local', alive: true, cwd: '/ws', projectRoots: ['/ws'], pty: { pid: 10 } };
+  const other = { id: 's2', kind: 'local', alive: true, cwd: '/elsewhere', projectRoots: [], pty: { pid: 99 } };
+  const tm = {
+    slots: new Map([[taskSlotKey('/ws', 'pkg:dev'), 's1']]),
+    sessions: new Map([['s1', session], ['s2', other]]),
+    foregroundProcess: () => fg,
+    writeSession: (id, data) => {
+      writes.push([id, data]);
+      fg = 'zsh';
+    },
+  };
+  const runs = taskRunStatus(tm, table);
+  assert.equal(runs.length, 1, 'only task terminals are reported');
+  assert.equal(runs[0].running, true);
+  assert.equal(runs[0].process, 'node');
+
+  const ports = await classifyPorts(
+    [
+      { pid: 12, port: 5173 },
+      { pid: 20, port: 5432 },
+      { pid: 30, port: 3000 },
+      { pid: 40, port: 9000 },
+    ],
+    {
+      workspaces: ['/ws'],
+      termManager: tm,
+      table,
+      containers: [{ composeDir: '/ws', ports: '0.0.0.0:5432->5432/tcp' }],
+      readCwds: async () => new Map([[30, '/ws/api'], [40, '/other']]),
+    },
+  );
+  assert.deepEqual(ports.map((p) => p.scope), ['project', 'project', 'project', 'other']);
+  assert.equal(ports[0].taskSlot, taskSlotKey('/ws', 'pkg:dev'));
+  assert.equal(ports[1].docker, true);
+  assert.deepEqual((await classifyPorts([{ pid: 12, port: 1 }], { workspaces: [] })).map((p) => p.scope), ['other']);
+
+  const res = await stopTaskRun(tm, 's1', { graceMs: 1000 });
+  assert.equal(res.stopped, true);
+  assert.deepEqual(writes, [['s1', '\x03']]);
+  await assert.rejects(() => stopTaskRun(tm, 's2'), /started from a task/);
+  assert.deepEqual(sendTaskKey(tm, 's1', 'R'), { sent: true, sessionId: 's1', key: 'R' });
+  assert.throws(() => sendTaskKey(tm, 's1', 'q\r'), /Unsupported key/);
+  assert.throws(() => sendTaskKey(tm, 's2', 'r'), /started from a task/);
+
+  const dir = mkdtempSync(join(tmpdir(), 'sk-pins-'));
+  try {
+    const store = new TaskPinStore(dir);
+    assert.deepEqual(store.set('/ws', ['pkg:dev', 'pkg:dev', 'compose:compose.yaml']), ['pkg:dev', 'compose:compose.yaml']);
+    store.set('/other', ['make:run']);
+    assert.deepEqual(new TaskPinStore(dir).getMany(['/ws', '/other']), { '/ws': ['pkg:dev', 'compose:compose.yaml'], '/other': ['make:run'] });
+    store.set('/ws', []);
+    assert.deepEqual(new TaskPinStore(dir).get('/ws'), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('services_view: pinned & running section, Start All, stop, pins and project ports', async () => {
+  const container = {
+    innerHTML: '',
+    ownerDocument: { activeElement: null },
+    querySelector: () => null,
+  };
+  const calls = [];
+  const started = [];
+  const devKey = taskSlotKey('/ws', 'web/pkg:dev');
+  const apiKey = taskSlotKey('/ws', 'api/go:run');
+  let runs = [];
+  const ctrl = createServicesController({
+    callTool: async (name, args) => {
+      calls.push(args);
+      if (args.action === 'snapshot') {
+        return {
+          tasks: {
+            groups: [
+              {
+                workspace: '/ws',
+                workspaceName: 'ws',
+                tasks: [
+                  { id: 'web/pkg:dev', source: 'package.json', name: 'dev', command: 'npm run dev', dir: 'web', cwd: '/ws/web' },
+                  { id: 'api/go:run', source: 'go.mod', name: 'run', command: 'go run .', dir: 'api', cwd: '/ws/api' },
+                  { id: 'pkg:lint', source: 'package.json', name: 'lint', command: 'npm run lint', dir: '', cwd: '/ws' },
+                ],
+              },
+            ],
+          },
+          ports: {
+            available: true,
+            ports: [
+              { pid: 12, port: 5173, address: '127.0.0.1', command: 'node', url: 'http://localhost:5173', scope: 'project', taskSlot: devKey },
+              { pid: 50, port: 7000, address: '*', command: 'ControlCe', url: 'http://localhost:7000', scope: 'other' },
+            ],
+          },
+          docker: { available: true, containers: [] },
+          compose: { files: [] },
+          runs,
+          pins: { '/ws': ['web/pkg:dev', 'api/go:run'] },
+        };
+      }
+      if (args.action === 'task_stop') return { stopped: true };
+      if (args.action === 'pins_set') return { pins: args.pins };
+      return {};
+    },
+    ICONS: { refresh: 'R', chevronRight: '>', chevronDown: 'v' },
+    getWorkspaces: () => ['/ws'],
+    runCommandInTerminal: async () => {},
+    runTaskInTerminal: async (opts) => {
+      started.push(opts);
+      return `sess-${started.length}`;
+    },
+    showTerminal: () => {},
+    isVisible: () => false,
+    openExternalUrl: () => {},
+    showToast: () => {},
+    rerenderSidebar: () => ctrl.renderSidebarBody(container),
+    onBadgeChange: () => {},
+  });
+
+  await ctrl.refresh();
+  let html = container.innerHTML;
+  assert.ok(html.includes('Pinned &amp; Running'));
+  assert.ok(html.includes('data-svc-start-all'));
+  assert.ok(html.includes('Other ports on this computer'));
+  assert.ok(html.includes(':5173'));
+  assert.ok(!html.includes(':7000'), 'other ports stay folded');
+
+  // Start All starts both pinned tasks in their own terminal slots, focusing only the last one
+  await ctrl.startAllPinned();
+  assert.deepEqual(started.map((s) => [s.slotKey, s.cwd, s.command, s.focus]), [
+    [devKey, '/ws/web', 'npm run dev', false],
+    [apiKey, '/ws/api', 'go run .', true],
+  ]);
+  html = container.innerHTML;
+  assert.ok(html.includes(`data-svc-task-stop="${devKey}"`));
+  assert.ok(html.includes('data-svc-stop-all'));
+
+  // Running tasks are reported by the server: the dev task shows its port and can be stopped
+  runs = [
+    { slotKey: devKey, sessionId: 'sess-1', alive: true, running: true, process: 'node', pids: [12] },
+    { slotKey: apiKey, sessionId: 'sess-2', alive: true, running: false, process: '', pids: [] },
+  ];
+  ctrl.getState().runs = new Map();
+  await ctrl.refresh();
+  html = container.innerHTML;
+  assert.ok(html.includes('node · :5173'));
+  assert.ok(html.includes('svc-state-dot idle'), 'finished task keeps an idle marker while its terminal is open');
+
+  assert.equal(await ctrl.stopAllRunning(), 1);
+  assert.ok(calls.some((c) => c.action === 'task_stop' && c.sessionId === 'sess-1'));
+
+  // A running flutter task gets hot reload / hot restart buttons that send r / R
+  const flutterKey = taskSlotKey('/ws', 'pub:run');
+  ctrl.getState().taskGroups[0].tasks.push({ id: 'pub:run', source: 'pubspec.yaml', name: 'run', command: 'flutter run -t lib/main_staging.dart', dir: '', cwd: '/ws' });
+  ctrl.getState().runs.set(flutterKey, { slotKey: flutterKey, sessionId: 'sess-f', alive: true, running: true, process: 'dart', pids: [] });
+  ctrl.renderSidebarBody(container);
+  assert.ok(container.innerHTML.includes(`data-svc-task-key="R" data-svc-task-keyslot="${flutterKey}"`));
+  assert.equal(await ctrl.flutterHotReload(), 1);
+  assert.ok(calls.some((c) => c.action === 'task_key' && c.sessionId === 'sess-f' && c.key === 'r'));
+
+  // Pick list lists every task
+  const items = await ctrl.getTaskPickItems();
+  assert.equal(items.length, 4);
+  ctrl.dispose();
 });

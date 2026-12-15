@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { friendlyCliError } from './shared.mjs';
@@ -40,11 +40,12 @@ function stripTomlComment(rawLine) {
 
 // ---- Workspace Task / Script Parsers ----
 
-export function detectPackageManager(workspaceRoot) {
-  if (existsSync(join(workspaceRoot, 'pnpm-lock.yaml'))) return 'pnpm';
-  if (existsSync(join(workspaceRoot, 'yarn.lock'))) return 'yarn';
-  if (existsSync(join(workspaceRoot, 'bun.lockb')) || existsSync(join(workspaceRoot, 'bun.lock'))) {
-    return 'bun';
+export function detectPackageManager(workspaceRoot, fallbackRoot = '') {
+  for (const dir of [workspaceRoot, fallbackRoot].filter(Boolean)) {
+    if (existsSync(join(dir, 'pnpm-lock.yaml'))) return 'pnpm';
+    if (existsSync(join(dir, 'yarn.lock'))) return 'yarn';
+    if (existsSync(join(dir, 'bun.lockb')) || existsSync(join(dir, 'bun.lock'))) return 'bun';
+    if (existsSync(join(dir, 'package-lock.json'))) return 'npm';
   }
   return 'npm';
 }
@@ -304,6 +305,158 @@ export function parseComposerScripts(rawJson) {
   return tasks;
 }
 
+const SAFE_DIR_NAME_RE = /^[a-zA-Z0-9._-]+$/;
+
+function hasMainPackage(dir) {
+  let names = [];
+  try {
+    names = readdirSync(dir).filter((f) => f.endsWith('.go') && !f.endsWith('_test.go')).slice(0, 30);
+  } catch {
+    return false;
+  }
+  for (const f of names) {
+    try {
+      if (/^\s*package\s+main\b/m.test(readFileSync(join(dir, f), 'utf-8').slice(0, 4096))) return true;
+    } catch {
+      // Unreadable file
+    }
+  }
+  return false;
+}
+
+/** Go module tasks: `go run` for the root and each cmd/<name> main package, air when configured, test/build/tidy. */
+export function detectGoTasks(dir) {
+  if (!existsSync(join(dir, 'go.mod'))) return [];
+  const tasks = [];
+  if (existsSync(join(dir, '.air.toml'))) {
+    tasks.push({ id: 'go:air', source: 'go.mod', name: 'air', command: 'air', detail: 'Live reload (.air.toml)' });
+  }
+  if (hasMainPackage(dir)) {
+    tasks.push({ id: 'go:run', source: 'go.mod', name: 'run', command: 'go run .', detail: 'go run .' });
+  }
+  try {
+    const cmdDir = join(dir, 'cmd');
+    if (existsSync(cmdDir)) {
+      const subs = readdirSync(cmdDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && SAFE_DIR_NAME_RE.test(d.name))
+        .slice(0, 20);
+      for (const d of subs) {
+        if (!hasMainPackage(join(cmdDir, d.name))) continue;
+        tasks.push({
+          id: `go:run:cmd/${d.name}`,
+          source: 'go.mod',
+          name: `run ${d.name}`,
+          command: `go run ./cmd/${d.name}`,
+          detail: `go run ./cmd/${d.name}`,
+        });
+      }
+    }
+  } catch {
+    // Unreadable cmd/
+  }
+  tasks.push(
+    { id: 'go:test', source: 'go.mod', name: 'test', command: 'go test ./...', detail: 'go test ./...' },
+    { id: 'go:build', source: 'go.mod', name: 'build', command: 'go build ./...', detail: 'go build ./...' },
+    { id: 'go:tidy', source: 'go.mod', name: 'mod tidy', command: 'go mod tidy', detail: 'go mod tidy' },
+  );
+  return tasks;
+}
+
+/** Android product flavor names declared in android/app/build.gradle(.kts), if any. */
+export function parseGradleFlavors(rawGradle) {
+  const text = String(rawGradle || '');
+  const at = text.search(/productFlavors\s*\{/);
+  if (at < 0) return [];
+  // Walk the productFlavors { … } block and collect its direct children
+  let i = text.indexOf('{', at) + 1;
+  let depth = 1;
+  let token = '';
+  const names = [];
+  for (; i < text.length && depth > 0; i++) {
+    const ch = text[i];
+    if (ch === '{') {
+      if (depth === 1) {
+        const m = token.match(/(?:create\(\s*["']([\w-]+)["']\s*\)|register\(\s*["']([\w-]+)["']\s*\)|\b([A-Za-z_][\w]*))\s*$/);
+        const name = m && (m[1] || m[2] || m[3]);
+        if (name && !['all', 'configureEach'].includes(name)) names.push(name);
+      }
+      depth++;
+      token = '';
+    } else if (ch === '}') {
+      depth--;
+      token = '';
+    } else if (ch === '\n' || ch === ';') {
+      token = '';
+    } else {
+      token += ch;
+    }
+  }
+  return [...new Set(names)];
+}
+
+/**
+ * Flutter / Dart tasks from pubspec.yaml. `entrypoints` are the lib/main*.dart files: each one gets its own
+ * run task (`flutter run -t lib/main_staging.dart`), with `--flavor staging` when Android declares that flavor.
+ */
+export function parsePubspecTasks(rawYaml, { entrypoints = [], flavors = [] } = {}) {
+  const text = String(rawYaml || '');
+  if (!/^name\s*:/m.test(text)) return [];
+  const flutter = /^\s+sdk\s*:\s*flutter\b/m.test(text) || /^flutter\s*:/m.test(text);
+  const list = [];
+  if (flutter) {
+    const mains = [...new Set(entrypoints)].filter((f) => /^main(?:[_.-][\w.-]+)?\.dart$/.test(f));
+    const variants = mains.filter((f) => f !== 'main.dart').sort();
+    if (!mains.length || mains.includes('main.dart')) {
+      list.push({ id: 'pub:run', name: 'run', command: 'flutter run', detail: 'Run lib/main.dart on a device or emulator' });
+    }
+    for (const f of variants) {
+      const variant = f.replace(/^main[_.-]/, '').replace(/\.dart$/, '');
+      const flavor = flavors.find((fl) => fl.toLowerCase() === variant.toLowerCase());
+      const command = `flutter run${flavor ? ` --flavor ${flavor}` : ''} -t lib/${f}`;
+      list.push({ id: `pub:run:${variant}`, name: `run ${variant}`, command, detail: command });
+    }
+    list.push(
+      { name: 'pub get', command: 'flutter pub get', detail: 'Fetch dependencies' },
+      { name: 'test', command: 'flutter test', detail: 'Run Flutter tests' },
+      { name: 'analyze', command: 'flutter analyze', detail: 'Static analysis' },
+    );
+  } else {
+    list.push(
+      { name: 'run', command: 'dart run', detail: 'Run the package' },
+      { name: 'pub get', command: 'dart pub get', detail: 'Fetch dependencies' },
+      { name: 'test', command: 'dart test', detail: 'Run Dart tests' },
+    );
+  }
+  if (/^\s+build_runner\s*:/m.test(text)) {
+    list.push(
+      { name: 'build_runner build', command: 'dart run build_runner build --delete-conflicting-outputs', detail: 'Generate code once' },
+      { name: 'build_runner watch', command: 'dart run build_runner watch --delete-conflicting-outputs', detail: 'Generate code on change' },
+    );
+  }
+  return list.map((t) => ({ ...t, id: t.id || `pub:${t.name.replace(/\s+/g, '-')}`, source: 'pubspec.yaml' }));
+}
+
+function readFlutterContext(dir) {
+  let entrypoints = [];
+  try {
+    entrypoints = readdirSync(join(dir, 'lib')).filter((f) => /^main(?:[_.-][\w.-]+)?\.dart$/.test(f)).slice(0, 20);
+  } catch {
+    // No lib/
+  }
+  let flavors = [];
+  for (const g of ['android/app/build.gradle', 'android/app/build.gradle.kts']) {
+    const gp = join(dir, g);
+    if (!existsSync(gp)) continue;
+    try {
+      flavors = parseGradleFlavors(readFileSync(gp, 'utf-8'));
+    } catch {
+      // Unreadable gradle file
+    }
+    break;
+  }
+  return { entrypoints, flavors };
+}
+
 export function listComposeFiles(workspaces = []) {
   const list = Array.isArray(workspaces) ? workspaces : [workspaces];
   const files = [];
@@ -337,7 +490,151 @@ export function listComposeFiles(workspaces = []) {
   return { files };
 }
 
-export function listWorkspaceTasks(workspaces = []) {
+const TASK_SCAN_DEPTH = 2;
+const TASK_SCAN_MAX_DIRS = 80;
+const TASK_SCAN_SKIP = new Set([
+  'node_modules', 'vendor', 'dist', 'build', 'out', 'target', 'coverage', 'tmp', 'temp', 'logs',
+  '__pycache__', 'venv', 'env', 'Pods', 'DerivedData', 'bin', 'obj', 'storage', 'public',
+]);
+
+/** Tasks defined directly in one directory (package.json, Makefile, mise, pyproject, Cargo, Justfile, Taskfile, composer, go.mod, pubspec). */
+export function collectDirTasks(dir, root = dir) {
+  const tasks = [];
+  const pkgPath = join(dir, 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const pm = detectPackageManager(dir, root);
+      tasks.push(...parsePackageScripts(readFileSync(pkgPath, 'utf-8'), pm));
+    } catch {
+      // Ignore unreadable package.json
+    }
+  }
+
+  for (const mf of ['Makefile', 'makefile']) {
+    const mfPath = join(dir, mf);
+    if (existsSync(mfPath)) {
+      try {
+        tasks.push(...parseMakefileTargets(readFileSync(mfPath, 'utf-8')));
+      } catch {
+        // Ignore unreadable Makefile
+      }
+      break;
+    }
+  }
+
+  for (const mt of ['mise.toml', '.mise.toml']) {
+    const mtPath = join(dir, mt);
+    if (existsSync(mtPath)) {
+      try {
+        tasks.push(...parseMiseTasks(readFileSync(mtPath, 'utf-8')));
+      } catch {
+        // Ignore unreadable mise.toml
+      }
+      break;
+    }
+  }
+
+  const pyPath = join(dir, 'pyproject.toml');
+  if (existsSync(pyPath)) {
+    try {
+      const runner = existsSync(join(dir, 'uv.lock'))
+        ? 'uv run'
+        : existsSync(join(dir, 'poetry.lock'))
+          ? 'poetry run'
+          : '';
+      tasks.push(...parsePyprojectTasks(readFileSync(pyPath, 'utf-8'), runner));
+    } catch {
+      // Ignore unreadable pyproject.toml
+    }
+  }
+
+  const cargoPath = join(dir, 'Cargo.toml');
+  if (existsSync(cargoPath)) {
+    try {
+      tasks.push(...parseCargoTasks(readFileSync(cargoPath, 'utf-8')));
+    } catch {
+      // Ignore unreadable Cargo.toml
+    }
+  }
+
+  for (const jf of ['Justfile', 'justfile']) {
+    const jfPath = join(dir, jf);
+    if (existsSync(jfPath)) {
+      try {
+        tasks.push(...parseJustfileTargets(readFileSync(jfPath, 'utf-8')));
+      } catch {
+        // Ignore unreadable Justfile
+      }
+      break;
+    }
+  }
+
+  for (const tf of ['Taskfile.yml', 'Taskfile.yaml']) {
+    const tfPath = join(dir, tf);
+    if (existsSync(tfPath)) {
+      try {
+        tasks.push(...parseTaskfileTargets(readFileSync(tfPath, 'utf-8')));
+      } catch {
+        // Ignore unreadable Taskfile
+      }
+      break;
+    }
+  }
+
+  const composerPath = join(dir, 'composer.json');
+  if (existsSync(composerPath)) {
+    try {
+      tasks.push(...parseComposerScripts(readFileSync(composerPath, 'utf-8')));
+    } catch {
+      // Ignore unreadable composer.json
+    }
+  }
+
+  tasks.push(...detectGoTasks(dir));
+
+  const pubPath = join(dir, 'pubspec.yaml');
+  if (existsSync(pubPath)) {
+    try {
+      tasks.push(...parsePubspecTasks(readFileSync(pubPath, 'utf-8'), readFlutterContext(dir)));
+    } catch {
+      // Ignore unreadable pubspec.yaml
+    }
+  }
+  return tasks;
+}
+
+/** Sub-folders (up to TASK_SCAN_DEPTH deep) worth looking for tasks in, as paths relative to ws. */
+function taskScanDirs(ws) {
+  const out = [];
+  let frontier = [''];
+  let visited = 0;
+  for (let depth = 1; depth <= TASK_SCAN_DEPTH && frontier.length; depth++) {
+    const next = [];
+    for (const rel of frontier) {
+      let entries = [];
+      try {
+        entries = readdirSync(rel ? join(ws, rel) : ws, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const d of entries) {
+        if (!d.isDirectory() || d.name.startsWith('.') || TASK_SCAN_SKIP.has(d.name)) continue;
+        if (++visited > TASK_SCAN_MAX_DIRS) return out;
+        const childRel = rel ? `${rel}/${d.name}` : d.name;
+        out.push(childRel);
+        next.push(childRel);
+      }
+    }
+    frontier = next;
+  }
+  return out;
+}
+
+/**
+ * Tasks of each workspace: the root's own, plus those of sub-folders up to two levels deep
+ * (frontend/, backend/, apps/web …). Sub-folder tasks carry `dir` and an id prefixed with it.
+ */
+export function listWorkspaceTasks(workspaces = [], { scanSubfolders = true } = {}) {
   const list = Array.isArray(workspaces) ? workspaces : [workspaces];
   const groups = [];
   for (const wsRaw of list) {
@@ -350,94 +647,13 @@ export function listWorkspaceTasks(workspaces = []) {
       continue;
     }
 
-    const tasks = [];
-    const pkgPath = join(ws, 'package.json');
-    if (existsSync(pkgPath)) {
-      try {
-        const pm = detectPackageManager(ws);
-        tasks.push(...parsePackageScripts(readFileSync(pkgPath, 'utf-8'), pm));
-      } catch {
-        // Ignore unreadable package.json
-      }
-    }
-
-    for (const mf of ['Makefile', 'makefile']) {
-      const mfPath = join(ws, mf);
-      if (existsSync(mfPath)) {
-        try {
-          tasks.push(...parseMakefileTargets(readFileSync(mfPath, 'utf-8')));
-        } catch {
-          // Ignore unreadable Makefile
+    const tasks = collectDirTasks(ws, ws).map((t) => ({ ...t, dir: '', cwd: ws }));
+    if (scanSubfolders) {
+      for (const rel of taskScanDirs(ws)) {
+        const dir = join(ws, rel);
+        for (const t of collectDirTasks(dir, ws)) {
+          tasks.push({ ...t, id: `${rel}/${t.id}`, dir: rel, cwd: dir });
         }
-        break;
-      }
-    }
-
-    for (const mt of ['mise.toml', '.mise.toml']) {
-      const mtPath = join(ws, mt);
-      if (existsSync(mtPath)) {
-        try {
-          tasks.push(...parseMiseTasks(readFileSync(mtPath, 'utf-8')));
-        } catch {
-          // Ignore unreadable mise.toml
-        }
-        break;
-      }
-    }
-
-    const pyPath = join(ws, 'pyproject.toml');
-    if (existsSync(pyPath)) {
-      try {
-        const runner = existsSync(join(ws, 'uv.lock'))
-          ? 'uv run'
-          : existsSync(join(ws, 'poetry.lock'))
-            ? 'poetry run'
-            : '';
-        tasks.push(...parsePyprojectTasks(readFileSync(pyPath, 'utf-8'), runner));
-      } catch {
-        // Ignore unreadable pyproject.toml
-      }
-    }
-
-    const cargoPath = join(ws, 'Cargo.toml');
-    if (existsSync(cargoPath)) {
-      try {
-        tasks.push(...parseCargoTasks(readFileSync(cargoPath, 'utf-8')));
-      } catch {
-        // Ignore unreadable Cargo.toml
-      }
-    }
-
-    for (const jf of ['Justfile', 'justfile']) {
-      const jfPath = join(ws, jf);
-      if (existsSync(jfPath)) {
-        try {
-          tasks.push(...parseJustfileTargets(readFileSync(jfPath, 'utf-8')));
-        } catch {
-          // Ignore unreadable Justfile
-        }
-        break;
-      }
-    }
-
-    for (const tf of ['Taskfile.yml', 'Taskfile.yaml']) {
-      const tfPath = join(ws, tf);
-      if (existsSync(tfPath)) {
-        try {
-          tasks.push(...parseTaskfileTargets(readFileSync(tfPath, 'utf-8')));
-        } catch {
-          // Ignore unreadable Taskfile
-        }
-        break;
-      }
-    }
-
-    const composerPath = join(ws, 'composer.json');
-    if (existsSync(composerPath)) {
-      try {
-        tasks.push(...parseComposerScripts(readFileSync(composerPath, 'utf-8')));
-      } catch {
-        // Ignore unreadable composer.json
       }
     }
 
@@ -654,6 +870,8 @@ export function parseDockerPsOutput(stdout) {
         state: state || (String(obj.Status || '').startsWith('Up') ? 'running' : 'exited'),
         running: state === 'running' || String(obj.Status || '').startsWith('Up'),
         ports: String(obj.Ports || ''),
+        composeDir: (String(obj.Labels || '').match(/com\.docker\.compose\.project\.working_dir=([^,]*)/) || [])[1] || '',
+        composeProject: (String(obj.Labels || '').match(/com\.docker\.compose\.project=([^,]*)/) || [])[1] || '',
       });
     } catch {
       // Skip malformed line

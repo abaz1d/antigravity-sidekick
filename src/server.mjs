@@ -4981,7 +4981,7 @@ export function createSidekickServer(
     {
       title: 'Inspect Services, Ports, Docker, System & AI Usage (Read-Only)',
       description:
-        'Read-only inspection of workspace tasks/scripts (package.json, Makefile, mise.toml), listening TCP ports, Docker containers & logs, system CPU/RAM/disk/battery, and Antigravity AI quota/usage. Never kills processes or mutates containers.',
+        'Read-only inspection of workspace tasks/scripts (package.json, Makefile, mise.toml, go.mod, pubspec.yaml …, including sub-folders two levels deep), listening TCP ports (each marked scope "project" or "other"), Docker containers & logs, system CPU/RAM/disk/battery, and Antigravity AI quota/usage. Never kills processes or mutates containers.',
       inputSchema: {
         action: z
           .enum(['snapshot', 'list_tasks', 'list_ports', 'list_docker', 'docker_logs', 'system', 'ai_quota', 'ai_usage'])

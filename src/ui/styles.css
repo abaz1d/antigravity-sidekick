@@ -7159,12 +7159,86 @@ select.db-field-input {
   border-bottom: 1px solid var(--sk-border);
 }
 
+/* This panel is long and grouped: keep the thumb visible (elsewhere it only shows on hover) */
+.svc-list::-webkit-scrollbar-thumb,
+.db-sidebar-wrap::-webkit-scrollbar-thumb,
+.palette-list::-webkit-scrollbar-thumb {
+  background: var(--sk-scrollbar-thumb);
+}
+
 .svc-group-label {
-  padding: 4px 12px 2px;
-  font-size: 11px;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 6px 12px 5px 10px;
+  background: var(--sk-sidebar-bg);
+  border: 0;
+  border-bottom: 1px solid var(--sk-border);
+  font-size: 12px;
   font-weight: 600;
-  color: var(--sk-text-muted);
+  color: var(--sk-text-bright);
   letter-spacing: 0.02em;
+  text-align: left;
+  user-select: none;
+  cursor: pointer;
+}
+
+.svc-group-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.svc-group-count {
+  font-weight: 400;
+  color: var(--sk-text-muted);
+}
+
+.svc-group-running {
+  font-weight: 400;
+  color: var(--sk-git-added);
+  white-space: nowrap;
+}
+
+/* One line per task under its folder header */
+.svc-row.svc-compact {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.svc-task-group.has-label .svc-row.svc-compact {
+  margin-left: 17px;
+  padding-left: 17px;
+  border-left: 1px solid var(--sk-border);
+}
+
+.svc-compact .svc-row-main {
+  flex: 0 0 var(--svc-name-w, 14ch);
+  max-width: 50%;
+  font-size: 13px; /* the column width is in ch of this size */
+}
+
+/* Status dot sits in the gutter so a running task's name stays in line */
+.svc-compact .svc-state-dot {
+  position: absolute;
+  left: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.svc-compact .svc-row-sub {
+  flex: 1;
+  min-width: 0;
 }
 
 .svc-filter-wrap {
@@ -7258,6 +7332,104 @@ select.db-field-input {
 
 .svc-state-dot.stopped {
   background: var(--sk-text-muted);
+}
+
+/* Terminal still open, task finished */
+.svc-state-dot.idle {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--sk-text-muted);
+}
+
+.svc-row.is-running .svc-row-sub {
+  color: var(--sk-text);
+}
+
+.svc-row .svc-pin {
+  opacity: 0;
+}
+
+.svc-row:hover .svc-pin,
+.svc-row .svc-pin:focus-visible,
+.svc-row .svc-pin.is-pinned {
+  opacity: 1;
+}
+
+.svc-pin:not(.is-pinned) .codicon {
+  opacity: 0.55;
+}
+
+.svc-pin.is-pinned .codicon {
+  color: var(--sk-focus);
+}
+
+/* Task rows show their actions on hover (like VS Code's inline actions); a pin stays visible */
+.svc-row.svc-hover-acts {
+  padding-right: 36px;
+}
+
+.svc-row.svc-hover-acts:hover,
+.svc-row.svc-hover-acts:focus-within {
+  padding-right: var(--svc-acts, 64px);
+}
+
+.svc-row.svc-hover-acts .svc-row-actions > :not(.is-pinned) {
+  display: none;
+}
+
+.svc-row.svc-hover-acts:hover .svc-row-actions > *,
+.svc-row.svc-hover-acts:focus-within .svc-row-actions > * {
+  display: inline-flex;
+}
+
+.svc-row.svc-hover-acts.is-busy .svc-row-actions > * {
+  display: inline-flex;
+}
+
+.svc-toolbar {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 12px 4px;
+}
+
+.svc-toolbar .btn-sm,
+.svc-chips .btn-sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.svc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.svc-empty .codicon {
+  vertical-align: -2px;
+}
+
+.svc-subtoggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 5px 10px;
+  background: none;
+  border: none;
+  color: var(--sk-text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.svc-subtoggle:hover {
+  background: var(--sk-hover);
+  color: var(--sk-text-bright);
+}
+
+.svc-subtoggle .section-count {
+  margin-left: auto;
 }
 
 .svc-empty {
@@ -8744,6 +8916,29 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   color: var(--sk-text-muted);
 }
 
+/* In a narrow sidebar the name shortens; the file count and the buttons stay whole */
+.scm-plan-include .git-meta-pill {
+  margin-left: 0;
+  padding: 1px 2px;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scm-plan-include .scm-plan-count {
+  white-space: nowrap;
+}
+
+.scm-plan-group-head {
+  flex-wrap: wrap;
+}
+
+.scm-plan-tools {
+  margin-left: auto;
+}
+
 .scm-plan-tools {
   display: flex;
   gap: 1px;
@@ -8884,10 +9079,12 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .scm-plan-hunk {
   border: 1px solid var(--sk-border);
   border-radius: 3px;
-  cursor: grab;
+  /* flex children otherwise size to their longest diff line */
+  min-width: 0;
 }
 
 .scm-plan-hunk-head {
+  cursor: grab;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
@@ -8968,8 +9165,13 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 
 #commitPlanAdd .codicon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
   font-size: 12px;
-  vertical-align: -2px;
+  line-height: 1;
 }
 
 /* File rows with a folder hint (Source Control, commit files, search): the file name keeps its width and
@@ -9190,16 +9392,23 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 .db-sql-editor-wrap:has(.db-sql-editor-slot) {
   min-height: 70px;
-  overflow: hidden;
 }
 .db-sql-editor-slot {
   position: relative;
-  overflow: hidden;
 }
 .db-sql-editor-slot,
 .db-sql-monaco {
   width: 100%;
   height: 100%;
+}
+/* Keep Monaco .context-view (find-widget hovers/menus) unclipped and non-interactive tooltips click-through */
+.monaco-editor > .context-view {
+  z-index: 40;
+  width: max-content;
+  max-width: min(500px, calc(100vw - 16px));
+}
+.workbench-hover-container:not(.locked):not(:has(a, button, .monaco-action-bar, .hover-row.status-bar)) {
+  pointer-events: none;
 }
 .db-sql-editor-slot .db-sql-input {
   height: 100%;
@@ -9393,7 +9602,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .db-mongo-db-row {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   height: 26px;
   padding: 0 10px 0 0 !important;
   font-size: 12.5px;
@@ -9419,7 +9628,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .db-mongo-db-actions {
   display: none;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex-shrink: 0;
 }
 .db-mongo-db-row:hover .db-mongo-db-actions,
