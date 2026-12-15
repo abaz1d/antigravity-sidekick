@@ -150,7 +150,11 @@ test('code_editor reuses Monaco slot, skips 0x0 layout/saveViewState while hidde
 
 test('db query Monaco host stays bounded inside .db-sql-editor-slot and attaches before create', () => {
   const styles = readFileSync(join(ROOT, 'src/ui/styles.css'), 'utf-8');
-  assert.match(styles, /\.db-sql-editor-slot\s*\{[^}]*position:\s*relative;/);
+  const slotMatch = styles.match(/\.db-sql-editor-slot\s*\{([^}]*)\}/);
+  assert.ok(slotMatch && /position:\s*relative;/.test(slotMatch[1]));
+  assert.doesNotMatch(slotMatch[1], /overflow:\s*hidden/, '.db-sql-editor-slot must not clip Monaco .context-view hovers');
+  assert.match(styles, /\.monaco-editor\s*>\s*\.context-view\s*\{[^}]*width:\s*max-content;/);
+  assert.match(styles, /\.workbench-hover-container:not\(\.locked\)[^}]*\{[^}]*pointer-events:\s*none;/);
   const dbSrc = readFileSync(join(ROOT, 'src/ui/db_view.mjs'), 'utf-8');
   const attachIdx = dbSrc.indexOf('slot.appendChild(host)');
   const createIdx = dbSrc.indexOf('monaco.editor.create(host');

@@ -532,10 +532,20 @@ export function moveEntries(workspaceRoot, items, { targetWorkspace = null, over
     if (lstatSync(src).isDirectory() && isInside(dst, src)) {
       throw new Error(`Cannot move "${basename(src)}" into itself.`);
     }
-    const caseOnlyRename = src.toLowerCase() === dst.toLowerCase();
-    if (existsSync(dst) && !caseOnlyRename) {
-      if (!overwrite) throw new Error(`A file or folder "${dstRel}" already exists in the destination folder.`);
-      rmSync(dst, { recursive: true, force: true });
+    if (existsSync(dst)) {
+      let sameFile = false;
+      if (src.toLowerCase() === dst.toLowerCase()) {
+        const srcSt = lstatSync(src);
+        const dstSt = lstatSync(dst);
+        sameFile =
+          srcSt.ino && dstSt.ino
+            ? srcSt.dev === dstSt.dev && srcSt.ino === dstSt.ino
+            : process.platform === 'win32';
+      }
+      if (!sameFile) {
+        if (!overwrite) throw new Error(`A file or folder "${dstRel}" already exists in the destination folder.`);
+        rmSync(dst, { recursive: true, force: true });
+      }
     }
     mkdirSync(dirname(dst), { recursive: true });
     moveAcrossDevices(src, dst);

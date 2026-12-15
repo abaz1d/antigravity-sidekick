@@ -108,6 +108,7 @@ test('sanitizeUiSession preserves all project tab types, capped drafts, SCM/sear
     expandedGitSections: [WS],
     gitGraphOpen: true,
     gitGraphWs: WS,
+    gitGraphHeight: 360,
     diffViewMode: 'inline',
     search: {
       query: 'sanitizeUiSession',
@@ -127,6 +128,7 @@ test('sanitizeUiSession preserves all project tab types, capped drafts, SCM/sear
       { kind: 'compare', key: 'cmp:1', name: 'a ↔ b', compareSpec: { kind: 'files', left: { workspace: WS, relPath: 'a.js' }, right: { workspace: WS, relPath: 'b.js' } } },
       { kind: 'db-table', connId: 'pg1', table: 'users', offset: 200, orderBy: 'id', orderDir: 'DESC' },
       { kind: 'db-query', key: 'db-query:pg1:3', connId: 'pg1', sql: 'SELECT 1;', limit: 250 },
+      { kind: 'db-query', key: 'db-query:pg1:4', connId: 'pg1', driver: 'postgres', database: 'app', schema: 'public', mode: 'erd', limit: 100 },
       { kind: 'search-editor', key: 'search-editor:1', searchSnapshot: { query: 'foo', flags: { caseSensitive: true }, files: [{ relPath: 'dropped.js' }], totalMatches: 99 } },
       { kind: 'ssh', relPath: 'root@host:22' },
     ],
@@ -141,12 +143,13 @@ test('sanitizeUiSession preserves all project tab types, capped drafts, SCM/sear
   assert.deepEqual(clean.expandedGitSections, [WS]);
   assert.equal(clean.gitGraphOpen, true);
   assert.equal(clean.gitGraphWs, WS);
+  assert.equal(clean.gitGraphHeight, 360);
   assert.equal(clean.diffViewMode, 'inline');
   assert.equal(clean.search.query, 'sanitizeUiSession');
   assert.equal(clean.search.viewMode, 'tree');
   assert.equal(clean.search.useIgnoreFiles, false);
 
-  assert.equal(clean.openTabs.length, 9, 'ssh remains excluded while all 9 project tabs are preserved');
+  assert.equal(clean.openTabs.length, 10, 'ssh remains excluded while all 10 project tabs are preserved');
   assert.equal(clean.openTabs[0].draft, 'edited()');
   assert.equal(clean.openTabs[0].previewMode, true);
   assert.equal(clean.openTabs[0].cursorLine, 12);
@@ -158,7 +161,10 @@ test('sanitizeUiSession preserves all project tab types, capped drafts, SCM/sear
   assert.equal(clean.openTabs[6].offset, 200);
   assert.equal(clean.openTabs[6].orderDir, 'DESC');
   assert.equal(clean.openTabs[7].sql, 'SELECT 1;');
-  assert.equal('files' in clean.openTabs[8].searchSnapshot, false, 'search-editor strips cached match list');
+  assert.equal(clean.openTabs[8].mode, 'erd');
+  assert.equal(clean.openTabs[8].database, 'app');
+  assert.equal(clean.openTabs[8].schema, 'public');
+  assert.equal('files' in clean.openTabs[9].searchSnapshot, false, 'search-editor strips cached match list');
 });
 
 test('TerminalManager.openSession reuses exact live sessionId before projectRoot fallback', async () => {
