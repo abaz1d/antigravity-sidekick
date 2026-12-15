@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   package:
@@ -110,6 +112,15 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Write checksums
+        run: cd artifacts && sha256sum sidekick-* > SHA256SUMS
+
+      # Signed record of which workflow built each archive: gh attestation verify <file> --repo <owner/repo>
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-checksums: artifacts/SHA256SUMS
 
       - name: Publish GitHub Release
         env:
