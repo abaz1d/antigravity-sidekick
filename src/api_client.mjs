@@ -11,6 +11,7 @@ import {
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { resolveInsideWorkspace, resolveWorkspaceRoot } from './workspace.mjs';
 import { parseDotEnv, realPath as realpathSync, writeJsonAtomic } from './shared.mjs';
+import { mergeBruEnv, mergeOpenCollectionEnv } from './env_store.mjs';
 import {
   parseOpenCollectionEnv,
   parseOpenCollectionMeta,
@@ -1385,6 +1386,25 @@ export function getWorkspaceEnvironment(workspaceRoot, envId, { linkedCollection
   };
 }
 
+// Edit an existing env file in place, and refuse to write if the result would not read back as requested
+function mergeEnvFile(absPath, { name, vars, secretKeys }) {
+  const raw = readFileSync(absPath, 'utf-8');
+  const isYml = /\.ya?ml$/i.test(absPath);
+  const before = isYml ? parseOpenCollectionEnv(raw, name) : parseBruEnv(raw);
+  const merged = isYml
+    ? mergeOpenCollectionEnv(raw, { name, vars, secretKeys })
+    : mergeBruEnv(raw, { vars, secretKeys }, Object.keys(before.vars));
+  const after = isYml ? parseOpenCollectionEnv(merged, name) : parseBruEnv(merged);
+  const same =
+    Object.keys(after.vars).length === Object.keys(vars).length &&
+    Object.entries(vars).every(([k, v]) => after.vars[k] === String(v ?? '').trim() || after.vars[k] === String(v ?? '')) &&
+    secretKeys.every((k) => after.secretKeys.includes(k));
+  if (!same) {
+    throw new Error(`Could not update ${basename(absPath)} safely; edit the file directly instead.`);
+  }
+  return merged;
+}
+
 export function saveWorkspaceEnvironment(
   workspaceRoot,
   { id = '', name = '', vars = {}, secretKeys = [] } = {},
@@ -1412,9 +1432,11 @@ export function saveWorkspaceEnvironment(
   mkdirSync(dirname(absPath), { recursive: true });
   const isYml = /\.ya?ml$/i.test(absPath);
   const envName = name || basename(absPath, extname(absPath));
-  const content = isYml
-    ? serializeOpenCollectionEnv({ name: envName, vars, secretKeys })
-    : serializeBruEnv({ vars, secretKeys });
+  const content = existsSync(absPath)
+    ? mergeEnvFile(absPath, { name: envName, vars, secretKeys })
+    : isYml
+      ? serializeOpenCollectionEnv({ name: envName, vars, secretKeys })
+      : serializeBruEnv({ vars, secretKeys });
   writeFileSync(absPath, content, 'utf-8');
   const rel = relative(baseRoot, absPath).split(sep).join('/');
   return {
@@ -1645,6 +1667,7 @@ function resolveRequestConnection(
     allowWs = false,
     restrictSecretsToKnownHosts = false,
     linkedCollections = [],
+    globalEnv = null,
   } = {},
 ) {
   const req = normalizeRequest(rawReq);
@@ -1661,21 +1684,41 @@ function resolveRequestConnection(
     }
   }
 
-  let vars = {};
-  let trustedVars = {};
-  let secretKeys = [];
+  // Global variables are the lowest layer; the project environment overrides them
+  const globalVars = globalEnv?.vars || {};
+  const globalSecrets = globalEnv?.secretKeys || [];
+  let vars = { ...globalVars };
+  let trustedVars = { ...globalVars };
+  let secretKeys = [...globalSecrets];
+  let projectVars = {};
   if (workspace) {
     try {
       const envs = loadWorkspaceEnvironments(workspace, { linkedCollections });
       const selected = envId ? envs.find((e) => e.id === envId) : envs.find((e) => e.id === 'dotenv');
       if (selected) {
-        vars = selected.vars;
-        trustedVars = selected.trustedVars || selected.vars;
-        secretKeys = selected.secretKeys || [];
+        projectVars = selected.vars;
+        vars = { ...globalVars, ...selected.vars };
+        trustedVars = { ...globalVars, ...(selected.trustedVars || selected.vars) };
+        secretKeys = [...new Set([...globalSecrets, ...(selected.secretKeys || [])])];
       }
     } catch {
       // Continue without env vars if workspace invalid
     }
+  }
+
+  // Global secrets span every project, so agent requests never get them: a repo's own files could
+  // otherwise name any host as trusted. Removing them also keeps them out of later WebSocket payloads.
+  if (restrictSecretsToKnownHosts) {
+    const globalOnly = globalSecrets.filter((k) => !Object.prototype.hasOwnProperty.call(projectVars, k));
+    const used = referencedVarKeys(requestTemplateText(req));
+    const blocked = globalOnly.filter((k) => used.has(k));
+    if (blocked.length > 0) {
+      throw new Error(
+        `Refusing to use global secret variable(s) ${blocked.map((k) => `{{${k}}}`).join(', ')} in an agent request. ` +
+          'Open the request in the Sidekick API Client to send it yourself.',
+      );
+    }
+    for (const k of globalOnly) delete vars[k];
   }
 
   const usedSecrets = [...referencedVarKeys(requestTemplateText(req))].filter(
@@ -1755,6 +1798,7 @@ export async function executeApiRequest(
     timeoutMs = 30000,
     restrictSecretsToKnownHosts = false,
     linkedCollections = [],
+    globalEnv = null,
   } = {},
 ) {
   if (String(rawReq?.method || '').toUpperCase() === 'WS') {
@@ -1766,6 +1810,7 @@ export async function executeApiRequest(
     allowWs: false,
     restrictSecretsToKnownHosts,
     linkedCollections,
+    globalEnv,
   });
 
   let body;
@@ -2001,6 +2046,7 @@ export class WsClientManager {
       rejectUnauthorized = true,
       restrictSecretsToKnownHosts = false,
       linkedCollections = [],
+      globalEnv = null,
     } = {},
   ) {
     this._evictIfFull();
@@ -2010,6 +2056,7 @@ export class WsClientManager {
       allowWs: true,
       restrictSecretsToKnownHosts,
       linkedCollections,
+      globalEnv,
     });
     const { default: WebSocket } = await loadWsClient();
     const headerObj = Object.fromEntries(headers.entries());
