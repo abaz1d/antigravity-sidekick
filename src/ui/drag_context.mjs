@@ -187,6 +187,7 @@ export function createDragContextController({
   // Ordered map of key -> { key, desc, label, text, truncated }
   const basket = new Map();
   let activeDragDesc = null;
+  let dragFromTab = false; // moving an editor tab: arranging tabs is the point, attaching only by dragging out to chat
   let droppedInsideZone = false;
   let cancelledByEscape = false;
   let leftViewportDuringDrag = false;
@@ -773,6 +774,7 @@ export function createDragContextController({
       }
 
       activeDragDesc = desc;
+      dragFromTab = Boolean(e.target.closest?.('.tab-item[data-tab-key]'));
       droppedInsideZone = false;
       cancelledByEscape = false;
       leftViewportDuringDrag = false;
@@ -800,7 +802,8 @@ export function createDragContextController({
         } catch {}
       }
 
-      requestAnimationFrame(() => showDropZone(desc));
+      // The bar shifts the layout under the pointer, so tabs skip it
+      if (!dragFromTab) requestAnimationFrame(() => showDropZone(desc));
     });
 
     document.addEventListener('dragover', (e) => {
@@ -812,15 +815,15 @@ export function createDragContextController({
 
     document.addEventListener('dragleave', (e) => {
       if (!activeDragDesc) return;
-      if (
-        !e.relatedTarget ||
+      const atEdge =
         e.clientX <= 0 ||
         e.clientY <= 0 ||
-        e.clientX >= window.innerWidth ||
-        e.clientY >= window.innerHeight
-      ) {
-        leftViewportDuringDrag = true;
-      }
+        e.clientX >= window.innerWidth - 1 ||
+        e.clientY >= window.innerHeight - 1;
+      // Letting go where nothing accepts the drop also fires a `dragleave` without a target, from
+      // inside the pane (or at 0,0). For tabs only really crossing the pane edge counts.
+      const crossed = dragFromTab ? atEdge && !(e.clientX === 0 && e.clientY === 0) : !e.relatedTarget || atEdge;
+      if (crossed) leftViewportDuringDrag = true;
     });
 
     window.addEventListener(
@@ -834,6 +837,21 @@ export function createDragContextController({
       { capture: true, ...(typeof window !== 'undefined' && window.__skWindowSignal ? { signal: window.__skWindowSignal } : {}) },
     );
 
+    // A drop handled inside the pane (e.g. a tab moved to another group) is not "dragged out to chat".
+    // Its source may be re-rendered before `dragend` fires, so clean up here too.
+    document.addEventListener(
+      'drop',
+      () => {
+        if (!activeDragDesc) return;
+        droppedInsideZone = true;
+        setTimeout(() => {
+          activeDragDesc = null;
+          hideDropZone();
+        }, 0);
+      },
+      true,
+    );
+
     document.addEventListener('dragend', async (e) => {
       const desc = activeDragDesc;
       activeDragDesc = null;
@@ -842,8 +860,11 @@ export function createDragContextController({
 
       // If user dragged the item out of the Sidekick pane and dropped it on the Antigravity Desktop chat area,
       // automatically attach it to the pending model context!
-      const outOfBounds =
-        leftViewportDuringDrag ||
+      // A tab only counts when the pointer really left the pane; some browsers report 0,0 for a
+      // dragend nobody handled, which must not look like "dropped on the chat".
+      const outOfBounds = dragFromTab
+        ? leftViewportDuringDrag
+        : leftViewportDuringDrag ||
         e.clientX <= 4 ||
         e.clientY <= 4 ||
         e.clientX >= window.innerWidth - 4 ||
