@@ -99,6 +99,7 @@ export function createApiController({
   ICONS,
   getWorkspace,
   showToast,
+  openContextMenu,
   openApiTabInWorkbench,
   closeApiTabByKey,
   rerenderSidebar,
@@ -161,7 +162,8 @@ export function createApiController({
       `<option value="" ${!apiState.activeEnvId ? 'selected' : ''}>No Environment</option>`,
       ...apiState.environments.map((e) => {
         const prefix = e.collection ? `${e.collection} — ` : '';
-        return `<option value="${esc(e.id)}" ${e.id === apiState.activeEnvId ? 'selected' : ''}>${esc(prefix + e.name)} (${e.varCount})</option>`;
+        const countTxt = typeof e.varCount === 'number' ? ` (${e.varCount})` : '';
+        return `<option value="${esc(e.id)}" ${e.id === apiState.activeEnvId ? 'selected' : ''}>${esc(prefix + e.name)}${countTxt}</option>`;
       }),
     ].join('');
   }
@@ -399,27 +401,55 @@ export function createApiController({
   function getSidebarHeaderActionsHtml() {
     return `
       <button type="button" class="icon-btn" id="actApiNew" title="New HTTP Request" aria-label="New HTTP Request">${ICONS.plus}</button>
-      <button type="button" class="icon-btn" id="actApiNewWs" title="New WebSocket Request" aria-label="New WebSocket Request">${API_ICONS.wsIcon}</button>
-      <button type="button" class="icon-btn" id="actApiImport" title="Open Collection Folder or Import Postman / Bruno / OpenCollection / cURL" aria-label="Import or Open Collection">${API_ICONS.importIcon}</button>
       <button type="button" class="icon-btn" id="actApiRefresh" title="Refresh API Collections" aria-label="Refresh API Collections">${ICONS.refresh}</button>
+      <button type="button" class="icon-btn" id="actApiMore" title="WebSocket, Import &amp; Collection Actions..." aria-label="API Client More Actions">${ICONS.ellipsis}</button>
     `;
   }
 
   function bindSidebarHeaderActions() {
     const btnNew = document.getElementById('actApiNew');
     if (btnNew) btnNew.onclick = () => openNewRequestTab();
-    const btnNewWs = document.getElementById('actApiNewWs');
-    if (btnNewWs) btnNewWs.onclick = () => openNewWsTab();
-    const btnImp = document.getElementById('actApiImport');
-    if (btnImp) {
-      btnImp.onclick = () => {
-        apiState.importOpen = !apiState.importOpen;
-        apiState.importError = null;
-        rerenderSidebar();
-      };
-    }
     const btnRef = document.getElementById('actApiRefresh');
     if (btnRef) btnRef.onclick = () => loadCollections({ force: true });
+    const btnMore = document.getElementById('actApiMore');
+    if (btnMore) {
+      btnMore.onclick = (e) => {
+        e.stopPropagation();
+        if (!openContextMenu) {
+          apiState.importOpen = !apiState.importOpen;
+          apiState.importError = null;
+          rerenderSidebar();
+          return;
+        }
+        const items = [
+          { label: 'New WebSocket Request', onClick: () => openNewWsTab() },
+          {
+            label: apiState.importOpen ? 'Hide Import Panel' : 'Open / Import Collection…',
+            onClick: () => {
+              apiState.importOpen = !apiState.importOpen;
+              apiState.importError = null;
+              rerenderSidebar();
+            },
+          },
+        ];
+        if (apiState.history.length > 0) {
+          items.push({ sep: true });
+          items.push({
+            label: 'Clear Request History',
+            onClick: async () => {
+              try {
+                await callTool('sidekick_api', { action: 'clear_history', workspace: getWorkspace() });
+                apiState.history = [];
+                rerenderSidebar();
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+          });
+        }
+        openContextMenu(btnMore, items);
+      };
+    }
   }
 
   function renderImportPanelHtml() {
@@ -586,6 +616,15 @@ export function createApiController({
 
       let renderedReqs = 0;
       const MAX_FILTER_ROWS = 200;
+      // Indent guides like the SSH host tree: one line per ancestor level, under that folder's chevron
+      // (folder rows indent 12px per level and start 8px in; the chevron is ~16px wide)
+      const apiGuidesHtml = (count) => {
+        let html = '';
+        for (let i = 0; i < count; i++) {
+          html += `<span class="tree-guide" style="left:${16 + i * 12}px" aria-hidden="true"></span>`;
+        }
+        return html;
+      };
       const renderTreeNode = (node, depth) => {
         for (const child of node.children.values()) {
           const isOpen = q ? true : apiState.expandedPaths.has(child.path);
@@ -593,6 +632,7 @@ export function createApiController({
           const linkedId = depth === 0 ? linkedByRootName.get(child.name) || '' : '';
           parts.push(`
             <div class="api-folder-row${depth === 0 ? ' is-root' : ''}" role="button" tabindex="0" data-api-group="${esc(child.path)}" style="padding-left:${pad}px" title="${esc(child.path)}">
+              ${apiGuidesHtml(depth)}
               <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
               <span class="api-folder-icon">${isOpen ? API_ICONS.folderOpen : API_ICONS.folder}</span>
               <span class="tree-name">${esc(child.name)}</span>
@@ -611,6 +651,7 @@ export function createApiController({
               renderedReqs++;
               parts.push(`
                 <div class="api-req-row" role="button" tabindex="0" data-api-open="${esc(item.relPath)}" style="padding-left:${pad + 14}px" title="${esc(item.method)} ${esc(item.url)} (${esc(item.relPath)})">
+                  ${apiGuidesHtml(depth + 1)}
                   <span class="api-method-tag ${methodClass(item.method)}">${esc(shortMethod(item.method))}</span>
                   <span class="tree-name">${esc(item.name)}</span>
                   <span class="row-actions">
@@ -748,18 +789,31 @@ export function createApiController({
         rerenderSidebar();
       };
     }
-    const newEnvBtn = document.getElementById('btnApiNewEnv');
-    if (newEnvBtn) {
-      newEnvBtn.onclick = () => {
-        apiState.envEditor = { scope: 'project', id: '', name: '', rows: [{ key: 'BASE_URL', value: '', secret: false }], error: null, busy: false };
-        apiState.importOpen = false;
-        rerenderSidebar();
+    const envMoreBtn = document.getElementById('btnApiEnvMore');
+    if (envMoreBtn) {
+      envMoreBtn.onclick = (e) => {
+        e.stopPropagation();
+        const openNew = () => {
+          apiState.envEditor = { scope: 'project', id: '', name: '', rows: [{ key: 'BASE_URL', value: '', secret: false }], error: null, busy: false };
+          apiState.importOpen = false;
+          rerenderSidebar();
+        };
+        if (!openContextMenu) {
+          openNew();
+          return;
+        }
+        const items = [];
+        if (activeEnv?.source === 'bru' || activeEnv?.source === 'opencollection') {
+          items.push({ label: `Edit Env: ${activeEnv.name}…`, onClick: () => openEnvEditor('project') });
+        }
+        items.push({ label: 'New .bru Environment…', onClick: openNew });
+        items.push({
+          label: `Global Env (${apiState.globalEnv?.varCount || 0})…`,
+          onClick: () => openEnvEditor('global'),
+        });
+        openContextMenu(envMoreBtn, items);
       };
     }
-    const editEnvBtn = document.getElementById('btnApiEditEnv');
-    if (editEnvBtn) editEnvBtn.onclick = () => openEnvEditor('project');
-    const globalEnvBtn = document.getElementById('btnApiGlobalEnv');
-    if (globalEnvBtn) globalEnvBtn.onclick = () => openEnvEditor('global');
 
     const envForm = document.getElementById('apiEnvForm');
     if (envForm && apiState.envEditor) {

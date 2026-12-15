@@ -604,30 +604,35 @@ export function createHostsAndSftpController({
   function getSidebarHeaderActionsHtml() {
     return `
       <button type="button" class="icon-btn" id="actHostAdd" title="New SSH Host" aria-label="New SSH Host">${ICONS.plus}</button>
-      <button type="button" class="icon-btn" id="actSnippetAdd" title="New Command Snippet" aria-label="New Command Snippet">${HOST_ICONS.snippet}</button>
-      <button type="button" class="icon-btn" id="actKnownHosts" title="Known Hosts" aria-label="Known Hosts">${HOST_ICONS.known}</button>
-      <button type="button" class="icon-btn" id="actSshKeys" title="SSH Keys" aria-label="SSH Keys">${HOST_ICONS.keys}</button>
-      <button type="button" class="icon-btn" id="actHostImport" title="Import Hosts (SSH Config, JSON, CSV, PuTTY, MobaXterm)" aria-label="Import Hosts">${HOST_ICONS.importIcon}</button>
-      <button type="button" class="icon-btn" id="actHostExport" title="Export Hosts" aria-label="Export Hosts">${HOST_ICONS.exportIcon}</button>
       <button type="button" class="icon-btn" id="actHostRefresh" title="Refresh Hosts and Snippets" aria-label="Refresh Hosts and Snippets">${ICONS.refresh}</button>
+      <button type="button" class="icon-btn" id="actHostMore" title="Snippets, Keys &amp; Import Options..." aria-label="SSH Hosts More Actions">${ICONS.ellipsis}</button>
     `;
   }
 
   function bindSidebarHeaderActions() {
     const btnAdd = document.getElementById('actHostAdd');
     if (btnAdd) btnAdd.onclick = () => openAddHostForm(null);
-    const btnSnip = document.getElementById('actSnippetAdd');
-    if (btnSnip) btnSnip.onclick = () => openSnippetForm(null);
-    const btnImp = document.getElementById('actHostImport');
-    if (btnImp) btnImp.onclick = () => openImportPanel();
-    const btnExport = document.getElementById('actHostExport');
-    if (btnExport) btnExport.onclick = () => openExportPanel();
-    const btnKnown = document.getElementById('actKnownHosts');
-    if (btnKnown) btnKnown.onclick = () => openAdminPanel('known');
-    const btnKeys = document.getElementById('actSshKeys');
-    if (btnKeys) btnKeys.onclick = () => openAdminPanel('keys');
     const btnRef = document.getElementById('actHostRefresh');
     if (btnRef) btnRef.onclick = () => loadHosts({ force: true });
+    const btnMore = document.getElementById('actHostMore');
+    if (btnMore) {
+      btnMore.onclick = (e) => {
+        e.stopPropagation();
+        if (!openContextMenu) {
+          openSnippetForm(null);
+          return;
+        }
+        openContextMenu(btnMore, [
+          { label: 'New Command Snippet…', onClick: () => openSnippetForm(null) },
+          { sep: true },
+          { label: 'Import Hosts…', onClick: () => openImportPanel() },
+          { label: 'Export Hosts…', onClick: () => openExportPanel() },
+          { sep: true },
+          { label: 'SSH Keys…', onClick: () => openAdminPanel('keys') },
+          { label: 'Known Hosts…', onClick: () => openAdminPanel('known') },
+        ]);
+      };
+    }
   }
 
   function renderSnippetFormHtml() {
