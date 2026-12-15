@@ -285,13 +285,12 @@ test('MCP stdio exposes sidekick_terminal with open/run/list/send_input/logs/clo
     });
     assert.equal(traversalRes.result?.isError, true);
 
-    // Security guardrail: reject destructive command unless confirmed: true
-    const riskyRes = await rpc('tools/call', {
-      name: 'sidekick_terminal',
-      arguments: { action: 'run', workspace_path: wsDir, cwd: wsDir, command: 'git reset --hard HEAD' },
+    // Approval flow is covered in agent_policy.test.mjs; the rest of this test exercises the terminal itself
+    const freeRes = await rpc('tools/call', {
+      name: 'sidekick_settings',
+      arguments: { action: 'save', settings: { agentTerminalMode: 'free' } },
     });
-    assert.equal(riskyRes.result?.isError, true);
-    assert.match(riskyRes.result?.structuredContent?.error || '', /confirmation required/i);
+    assert.ok(!freeRes.result?.isError);
 
     // Task execution from package.json
     const taskRes = await rpc('tools/call', {
@@ -310,13 +309,6 @@ test('MCP stdio exposes sidekick_terminal with open/run/list/send_input/logs/clo
       }, 6000),
       'Expected package.json task output in terminal logs',
     );
-
-    // send_input blocks risky submitted input without confirmed: true
-    const riskyInputRes = await rpc('tools/call', {
-      name: 'sidekick_terminal',
-      arguments: { action: 'send_input', sessionId: taskSid, input: 'rm -rf ./tmp', submit: true },
-    });
-    assert.equal(riskyInputRes.result?.isError, true);
 
     // Safe send_input works
     const sendRes = await rpc('tools/call', {
