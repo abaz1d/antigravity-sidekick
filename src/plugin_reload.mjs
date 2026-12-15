@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { applyReleaseUpdate, releaseAssetName } from './release_update.mjs';
 
 const execFileAsync = promisify(execFile);
 const VALID_SERVER_NAME_RE = /^[a-zA-Z0-9_.-]+$/;
@@ -215,7 +216,7 @@ export async function checkPluginUpdate(
           behindCount: newer ? 1 : 0,
           latestSummary: newer ? `v${remoteVersion}` : '',
           updateAvailable: newer,
-          canSelfUpdate: false,
+          canSelfUpdate: newer && Boolean(releaseAssetName()),
         };
       } catch (err) {
         result = {
@@ -235,17 +236,28 @@ export async function checkPluginUpdate(
 }
 
 /**
- * Pull fast-forward updates from the configured git remote and refresh production dependencies if needed.
+ * Update a git checkout with a fast-forward pull (refreshing production dependencies if needed), or a
+ * release-bundle install with the latest verified release.
  */
 export async function applyPluginUpdate(
   pluginRoot,
-  { execFileFn = execFileAsync, npmBin } = {},
+  { execFileFn = execFileAsync, npmBin, fetchFn = fetch, platform, arch } = {},
 ) {
   const isGit = await runGit(pluginRoot, ['rev-parse', '--is-inside-work-tree'], { execFileFn })
     .then((out) => out === 'true')
     .catch(() => false);
   if (!isGit) {
-    throw new Error('Self-update requires a git-linked Sidekick install. Re-run the installer to update.');
+    const { version, repoUrl } = readPackageMeta(pluginRoot);
+    const res = await applyReleaseUpdate(pluginRoot, {
+      repoSlug: parseGitHubRepoSlug(repoUrl),
+      currentVersion: version,
+      isNewer: (next, prev) => compareSemver(next, prev) > 0,
+      fetchFn,
+      platform,
+      arch,
+    });
+    clearUpdateCheckCache(pluginRoot);
+    return res;
   }
 
   const statusOut = await runGit(pluginRoot, ['status', '--porcelain'], { execFileFn });

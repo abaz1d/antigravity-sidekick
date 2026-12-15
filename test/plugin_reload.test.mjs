@@ -350,7 +350,7 @@ test('checkPluginUpdate and applyPluginUpdate detect remote commits, guard dirty
     });
     assert.equal(copyCheck.mode, 'copy');
     assert.equal(copyCheck.updateAvailable, true);
-    assert.equal(copyCheck.canSelfUpdate, false);
+    assert.equal(copyCheck.canSelfUpdate, process.platform !== 'win32');
     assert.equal(copyCheck.remoteVersion, '0.3.0');
   } finally {
     clearUpdateCheckCache();
