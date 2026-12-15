@@ -80,11 +80,16 @@ export function buildCommandPaletteItems(ctx) {
     { id: 'tab.closeAll', category: 'View', label: 'Close All Tabs', shortcut: k('⌃⇧W', 'Ctrl+Shift+W'), when: hasTabs, run: () => actions.closeAllTabs?.() },
 
     // Editor & Preview
+    { id: 'view.splitRight', category: 'View', label: 'Split Editor Right', shortcut: k('⌘\\', 'Ctrl+\\'), when: hasTabs, run: () => actions.splitRight?.() },
+    { id: 'view.splitDown', category: 'View', label: 'Split Editor Down', shortcut: k('⌥⌘\\', 'Ctrl+Alt+\\'), when: hasTabs, run: () => actions.splitDown?.() },
+    { id: 'view.joinGroups', category: 'View', label: 'Join Editor Groups', when: isSplit, run: () => actions.joinGroups?.() },
+    { id: 'tab.reopen', category: 'View', label: 'Reopen Closed Editor', shortcut: k('⇧⌘T', 'Ctrl+Shift+T'), run: () => actions.reopenClosedTab?.() },
+    { id: 'editor.gotoSymbol', category: 'Go', label: 'Go to Symbol in Editor…', shortcut: k('⇧⌘O', 'Ctrl+Shift+O'), when: isTextEditorTab, run: () => actions.goToSymbol?.() },
     { id: 'editor.wordWrap', category: 'View', label: 'Toggle Word Wrap', shortcut: k('⌥Z', 'Alt+Z'), when: isTextEditorTab, run: () => actions.toggleWordWrap?.() },
     { id: 'editor.find', category: 'Find', label: 'Find in Active File', shortcut: k('⌘F', 'Ctrl+F'), when: isTextEditorTab, run: () => actions.findInFile?.() },
     { id: 'editor.replace', category: 'Find', label: 'Find and Replace in Active File', shortcut: k('⌥⌘F', 'Alt+Ctrl+F'), when: isTextEditorTab, run: () => actions.replaceInFile?.() },
     { id: 'editor.gotoLine', category: 'Go', label: 'Go to Line/Column…', shortcut: k('⌃G', 'Ctrl+G'), when: isTextEditorTab, run: () => actions.goToLine?.() },
-    { id: 'editor.format', category: 'Editor', label: 'Format Document', when: isTextEditorTab, run: () => actions.formatDocument?.() },
+    { id: 'editor.format', category: 'Editor', label: 'Format Document', shortcut: k('⇧⌥F', 'Shift+Alt+F'), when: isTextEditorTab, run: () => actions.formatDocument?.() },
     { id: 'editor.preview', category: 'Preview', label: 'Toggle Rich Preview', shortcut: k('⇧⌘V', 'Ctrl+Shift+V'), when: canTogglePreview, run: () => actions.togglePreview?.() },
     { id: 'editor.splitPreview', category: 'Preview', label: 'Open Preview to the Side (Split)', when: canTogglePreview, run: () => actions.toggleSplitPreview?.() },
     { id: 'chat.attach', category: 'Chat', label: 'Attach Active Tab to Chat', shortcut: k('⇧⌘A', 'Ctrl+Shift+A'), when: Boolean(activeTab), run: () => actions.attachToChat?.() },

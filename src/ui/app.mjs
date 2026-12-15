@@ -11,7 +11,7 @@ import { createHostsAndSftpController } from './hosts_sftp.mjs';
 import { createVpnController } from './vpn_view.mjs';
 import { createApiController } from './api_view.mjs';
 import { createDbController } from './db_view.mjs';
-import { createSshTabController } from './ssh_tab.mjs';
+import { createSshTabController, getSshTabIndicator } from './ssh_tab.mjs';
 import { createServicesController } from './services_view.mjs';
 import { createSystemMonitor } from './system_monitor.mjs';
 import {
@@ -30,12 +30,13 @@ import { setExplorerDensity } from './explorer_model.mjs';
 import { buildPathMenuItems, revealLabel } from './path_menu.mjs';
 import { createSearchController } from './search_view.mjs';
 import { createGitUi } from './git_ui.mjs';
-import { bindPlan, buildCommitPayload, createPlanState, groupContents, renderPlanHtml } from './split_plan.mjs';
+import { bindPlan, buildCommitPayload, createPlanState, groupContents, groupPatch, renderPlanHtml } from './split_plan.mjs';
 import { createDiffView } from './diff_view.mjs';
 import { createEditorGit } from './editor_git.mjs';
 import {
   mergeSessionTabsOnConflict,
   selectTabKeysToClose,
+  syncSidebarForActiveTab,
   toggleTabPinned,
 } from './tab_actions.mjs';
 import {
@@ -54,8 +55,11 @@ import {
   isCommandPaletteShortcut,
 } from './command_palette.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
+import { createAgentApprovalDialog } from './agent_approval.mjs';
 import { buildIssueUrl } from './error_report.mjs';
 import { createErrorCenter, createServerWatch, describeCalls, describeError, isConnectionError } from './error_center.mjs';
+import { createRefreshGuard } from './refresh_guard.mjs';
+import { installScrollMemory } from './scroll_memory.mjs';
 
 const $ = (id) => document.getElementById(id);
 const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || '');
@@ -70,6 +74,7 @@ if (typeof window !== 'undefined') {
   window.__skWindowSignal = windowAbort.signal;
   window.__skCleanup = () => windowAbort.abort();
 }
+if (typeof document !== 'undefined' && document.documentElement) installScrollMemory(document, { signal: windowAbort.signal });
 
 const ICONS = {
   chevronRight: ci('chevron-right'),
@@ -107,6 +112,25 @@ function fileIconSvg(name, ext) {
 const treeKey = (ws, rel = '') => `${ws}::${rel}`;
 
 // ---- Application State ----
+import {
+  createGroups,
+  findReplaceablePreview,
+  focusGroup,
+  groupOf,
+  joinGroups,
+  moveTab,
+  mruKeys,
+  neighbourAfterClose,
+  normalizeGroups,
+  popClosed,
+  rememberClosed,
+  restoreGroups,
+  serializeGroups,
+  splitGroups,
+  tabsInGroup,
+} from './editor_groups.mjs';
+import { createGroupView } from './group_view.mjs';
+
 const state = {
   hydrated: false,
   isGlobalView: false,
@@ -138,6 +162,7 @@ const state = {
   expandedGitSections: new Set(), // repos the user opened even though they are clean
   gitGraphWs: null,
   gitGraphOpen: false,
+  gitGraphHeight: 220,
   gitReposScrollTop: 0,
   gitGraphScrollTop: 0,
   commitMessages: new Map(), // workspace -> string
@@ -168,6 +193,7 @@ const state = {
   // Open Tabs: { key, kind: 'file'|'diff'|'commit', workspace, workspaceName, relPath, name, data, highlightLine, selStart, selEnd, loading, error, stale }
   tabs: [],
   activeTabKey: null,
+  groups: createGroups(), // editor groups, MRU and recently closed (see editor_groups.mjs)
 
   // Workspaces & Palette
   recentWorkspaces: [],
@@ -185,6 +211,8 @@ const state = {
   canToggleAuxPane: true,
 };
 
+const sidebarTabSync = { lastTabKey: null, returnView: null };
+
 // ---- MCP App Bridge with 3-slot concurrency queue (Antigravity cap is 4) ----
 const app = new App({ name: 'Sidekick', version: '0.1.0' }, {});
 let inFlight = 0;
@@ -200,6 +228,7 @@ const inFlightCalls = new Set();
 // Set up right after the toast manager; callTool uses it to check on a server that looks stuck.
 let serverWatch = null;
 const SLOW_CALL_MS = 20000;
+const HOST_MAX_CALLS = 4;
 
 /**
  * Call a Sidekick tool through the host. opts.timeoutMs bounds the request; opts.priority skips the
@@ -283,7 +312,10 @@ function callTool(name, args = {}, opts = {}) {
         if (next) next();
       }
     };
-    if (priority || inFlight < 3) run();
+    // Background calls keep one slot free; priority calls may take it but never exceed the host cap,
+    // or Antigravity stalls the whole bridge (refresh used to fire 4 priority list_dir calls at once).
+    if (inFlight < 3 || (priority && inFlight < HOST_MAX_CALLS)) run();
+    else if (priority) callQueue.unshift(run);
     else callQueue.push(run);
   });
 }
@@ -527,8 +559,13 @@ const settingsCtrl = createSettingsController({
 });
 
 let lastLiveTermCount = 0;
+const agentApprovals = createAgentApprovalDialog({
+  decide: (id, decision) => callTool('sidekick_term_approval', { action: 'decide', id, decision }),
+});
+
 const terminalCtrl = createTerminalController({
   callTool,
+  onApprovals: (list) => agentApprovals.update(list),
   getWorkspace: () => state.workspace,
   getWorkspaces: () => (state.workspaces.length ? state.workspaces : state.workspace ? [state.workspace] : []),
   getDefaultTerminalCwd: () => state.terminalDefaultCwd || state.workspace,
@@ -649,6 +686,16 @@ function openSshTabInWorkbench(host, sshStateObj) {
   return tab;
 }
 
+function isSshTabVisible(tab) {
+  return Boolean(tab && (tab.key === state.activeTabKey || (state.groups.open && tab.key === state.groups.otherKey)));
+}
+
+function sshTabBadgeHtml(t) {
+  if (isSshTabVisible(t)) sshTabCtrl.clearTabUnread(t);
+  const sshInd = getSshTabIndicator(t);
+  return `<span class="tab-badge">SSH</span>${sshInd ? `<span class="tab-activity-dot is-${esc(sshInd.state)}" title="${esc(sshInd.title)}" aria-label="${esc(sshInd.title)}"></span>` : ''}`;
+}
+
 const sshTabCtrl = createSshTabController({
   callTool,
   showToast,
@@ -666,8 +713,12 @@ const sshTabCtrl = createSshTabController({
   closeWorkbenchTab: (key) => closeTabDirect(key),
   getAllSshTabs: () => state.tabs.filter((t) => t.kind === 'ssh'),
   getActiveTab: () => state.tabs.find((t) => t.key === state.activeTabKey) || null,
+  isTabVisible: isSshTabVisible,
   rerenderChrome: () => {
     renderTabs();
+    if (state.groups.open && tabsInGroup(state, 1 - state.groups.focus).some((t) => t.kind === 'ssh')) {
+      groupView.render();
+    }
     renderStatusBar();
     if (state.activeView === 'hosts' && !hostsCtrl.hasInlinePanel()) renderSidebar();
   },
@@ -787,6 +838,8 @@ function closeApiTabByKey(key) {
 
 const apiCtrl = createApiController({
   callTool,
+  pickFolder: (opts) => pickNativeFolder(opts),
+  revealSidebar: () => activateSidebarView('api'),
   ICONS,
   getWorkspace: () => state.workspace,
   showToast,
@@ -978,6 +1031,26 @@ const servicesCtrl = createServicesController({
     if (!session) return;
     await terminalCtrl.sendToActive(command, { run: true, sessionId: session.id });
   },
+  // Each task has its own terminal (slotKey), reused on every run and shared by all views of the project
+  runTaskInTerminal: async ({ cwd, title, command, slotKey, focus = true }) => {
+    const session = await terminalCtrl.openTerminal({
+      kind: 'local',
+      cwd: cwd || state.workspace || undefined,
+      title: title || 'task',
+      customTitle: true,
+      slotKey,
+      forceNew: true,
+      open: focus,
+    });
+    if (!session) throw new Error('Could not open a terminal.');
+    await terminalCtrl.sendToActive(command, { run: true, sessionId: session.id });
+    return session.id;
+  },
+  showTerminal: async (sessionId) => {
+    if (terminalCtrl.hasSession(sessionId)) terminalCtrl.selectSession(sessionId);
+    else await terminalCtrl.openTerminal({ kind: 'local', existingSessionId: sessionId, attachOnly: true });
+  },
+  isVisible: () => state.activeView === 'services' && !state.sidebarCollapsed && !document.hidden,
   openExternalUrl,
   showToast,
   openTerminalMonitor: () => termMonitorCtrl.openTerminalMonitorTab(),
@@ -985,11 +1058,13 @@ const servicesCtrl = createServicesController({
   rerenderSidebar: () => {
     if (state.activeView === 'services') renderSidebar();
   },
-  onBadgeChange: ({ runningContainers }) => {
+  onBadgeChange: ({ runningContainers = 0, runningTasks = 0 }) => {
     const badge = $('servicesBadge');
     if (!badge) return;
-    badge.hidden = !runningContainers;
-    badge.textContent = runningContainers > 99 ? '99+' : String(runningContainers);
+    const n = runningContainers + runningTasks;
+    badge.hidden = !n;
+    badge.textContent = n > 99 ? '99+' : String(n);
+    badge.title = `${runningTasks} task(s) and ${runningContainers} container(s) running`;
   },
 });
 
@@ -1061,7 +1136,7 @@ function consumeReloadHint() {
   }
 }
 
-function applyWorkspaceSnapshot(snap, { preserveTabs = false } = {}) {
+function applyWorkspaceSnapshot(snap, { preserveTabs = false, skipRender = false } = {}) {
   if (!snap || (!snap.workspace && !snap.empty)) return;
   state.hydrated = true;
   if (snap.settings) settingsCtrl.hydrateSettings(snap.settings);
@@ -1144,6 +1219,7 @@ function applyWorkspaceSnapshot(snap, { preserveTabs = false } = {}) {
     state.expandedGitSections.clear();
     state.gitGraphOpen = false;
     state.gitGraphWs = null;
+    state.gitGraphHeight = 220;
     state.gitReposScrollTop = 0;
     state.gitGraphScrollTop = 0;
     state.searchQuery = '';
@@ -1237,10 +1313,11 @@ function applyWorkspaceSnapshot(snap, { preserveTabs = false } = {}) {
           savedKey && state.tabs.some((t) => t.key === savedKey)
             ? savedKey
             : state.tabs[0].key;
+        restoreGroups(state, uiSess.editorGroups);
       }
     }
 
-    renderAll();
+    if (!skipRender) renderAll();
 
     if (Array.isArray(snap.missingDeps) && snap.missingDeps.length > 0 && !state.warnedMissingDeps) {
       state.warnedMissingDeps = true;
@@ -1362,7 +1439,17 @@ function applyWorkspaceSnapshot(snap, { preserveTabs = false } = {}) {
   }
 }
 
-function buildRestoredTab(entry, nextWorkspaces) {
+function buildRestoredTab(entry, validWorkspaces) {
+  const tab = buildRestoredEntry(entry, validWorkspaces);
+  if (tab) {
+    if (entry.group === 1) tab.group = 1;
+    else if (tab.group !== undefined) tab.group = 0;
+    if (entry.preview) tab.preview = true;
+  }
+  return tab;
+}
+
+function buildRestoredEntry(entry, nextWorkspaces) {
   if (!entry || typeof entry !== 'object') return null;
   const pinned = Boolean(entry.pinned);
   if (entry.kind === 'system') {
@@ -1462,20 +1549,21 @@ function buildRestoredTab(entry, nextWorkspaces) {
     const m = /:(\d+)$/.exec(entry.key);
     if (m) dbQuerySeq = Math.max(dbQuerySeq, Number(m[1]) + 1);
     const label = entry.connLabel || entry.connId;
-    const restoredMode = entry.mode === 'info' ? 'info' : 'query';
+    const restoredMode = entry.mode === 'info' ? 'info' : entry.mode === 'erd' ? 'erd' : 'query';
     const title = dbQueryTabTitle({ label }, restoredMode, entry.driver || '');
     return {
       key: entry.key,
       kind: 'db-query',
       workspace: entry.workspace || null,
       workspaceName: label,
-      relPath: title.relPath,
-      name: title.name,
+      relPath: restoredMode === 'erd' && entry.database ? `${title.relPath} (${entry.database})` : title.relPath,
+      name: restoredMode === 'erd' && entry.database ? `${title.name} (${entry.database})` : title.name,
       dbQuery: {
         connId: entry.connId,
         connLabel: label,
         driver: entry.driver || '',
         ...(entry.database ? { database: entry.database } : {}),
+        ...(entry.schema ? { schema: entry.schema } : {}),
         mode: restoredMode,
         ...(entry.mongoDb ? { mongoDb: entry.mongoDb } : {}),
         ...(entry.editorHeight ? { editorHeight: entry.editorHeight } : {}),
@@ -1637,6 +1725,12 @@ let pullingUiSession = false;
 const MAX_SHARED_DRAFT_CHARS = 256 * 1024;
 
 function serializeTabForSession(t) {
+  const entry = serializeTabEntry(t);
+  if (!entry) return null;
+  return { ...entry, ...(t.group === 1 ? { group: 1 } : {}), ...(t.preview ? { preview: true } : {}) };
+}
+
+function serializeTabEntry(t) {
   if (!t) return null;
   const pinned = Boolean(t.pinned);
   const cursorLine = t.cursorLine > 1 ? t.cursorLine : undefined;
@@ -1750,7 +1844,8 @@ function serializeTabForSession(t) {
       ...(t.dbQuery.database ? { database: t.dbQuery.database } : {}),
       ...(t.workspace ? { workspace: t.workspace } : {}),
       ...(t.dbQuery.sql ? { sql: t.dbQuery.sql } : {}),
-      ...(t.dbQuery.mode === 'info' ? { mode: 'info' } : {}),
+      ...(t.dbQuery.mode === 'info' || t.dbQuery.mode === 'erd' ? { mode: t.dbQuery.mode } : {}),
+      ...(t.dbQuery.schema ? { schema: t.dbQuery.schema } : {}),
       ...(t.dbQuery.mongoDb ? { mongoDb: t.dbQuery.mongoDb } : {}),
       ...(t.dbQuery.editorHeight ? { editorHeight: t.dbQuery.editorHeight } : {}),
       limit: t.dbQuery.limit,
@@ -1827,6 +1922,7 @@ function serializeUiSession() {
     sidebarCollapsed: Boolean(state.sidebarCollapsed),
     sidebarWidth: state.sidebarWidth,
     activeTabKey: state.activeTabKey,
+    ...(serializeGroups(state) ? { editorGroups: serializeGroups(state) } : {}),
     terminalOpen: terminalCtrl.isOpen(),
     terminalHeight: terminalCtrl.getHeight?.(),
     ...(typeof termLayout?.sidebarVisible === 'boolean' ? { terminalSidebarVisible: termLayout.sidebarVisible } : {}),
@@ -1847,6 +1943,7 @@ function serializeUiSession() {
     ...(state.expandedGitSections.size > 0 ? { expandedGitSections: [...state.expandedGitSections] } : {}),
     ...(state.gitGraphOpen ? { gitGraphOpen: true } : {}),
     ...(state.gitGraphWs ? { gitGraphWs: state.gitGraphWs } : {}),
+    ...(state.gitGraphHeight !== 220 ? { gitGraphHeight: state.gitGraphHeight } : {}),
     diffViewMode: diffView.getViewMode(),
     ...(search ? { search } : {}),
     openTabs,
@@ -1869,6 +1966,10 @@ function applySharedSidebarState(sess, validWorkspaces) {
   state.expandedGitSections = new Set(Array.isArray(sess.expandedGitSections) ? sess.expandedGitSections : []);
   state.gitGraphOpen = Boolean(sess.gitGraphOpen);
   state.gitGraphWs = typeof sess.gitGraphWs === 'string' && validWorkspaces.includes(sess.gitGraphWs) ? sess.gitGraphWs : null;
+  state.gitGraphHeight =
+    typeof sess.gitGraphHeight === 'number' && Number.isFinite(sess.gitGraphHeight)
+      ? Math.max(110, Math.min(800, Math.round(sess.gitGraphHeight)))
+      : 220;
 
   const prevSearchSig = JSON.stringify(serializeSearchSession() || null);
   const s = sess.search || {};
@@ -2155,6 +2256,8 @@ async function applyRemoteUiSession(sess, { shouldAbort } = {}) {
     if (!built || next.some((t) => t.key === built.key)) continue;
     const existing = byKey.get(built.key);
     if (existing) {
+      existing.group = built.group;
+      existing.preview = built.preview;
       if (typeof entry.pinned === 'boolean') existing.pinned = entry.pinned || undefined;
       if (existing.kind === 'file') {
         const hadRemoteDraft = Boolean(existing._remoteDraft);
@@ -2217,6 +2320,7 @@ async function applyRemoteUiSession(sess, { shouldAbort } = {}) {
   } else if (!state.tabs.some((t) => t.key === state.activeTabKey)) {
     state.activeTabKey = state.tabs[0]?.key || null;
   }
+  restoreGroups(state, sess.editorGroups);
 
   const termChanged =
     'terminalOpen' in sess ||
@@ -2414,29 +2518,41 @@ async function syncActiveConversation({ force = false, allowFallback = false } =
 // ---- Actions ----
 async function applyRefreshedSnapshot(snap) {
   if (!snap || (!snap.workspace && !snap.empty)) return;
-  applyWorkspaceSnapshot(snap, { preserveTabs: true });
+  applyWorkspaceSnapshot(snap, { preserveTabs: true, skipRender: true });
   state.quickFilesCache = null;
 
-  // Refresh currently expanded subdirectories across all roots
+  // Refresh currently expanded subdirectories in bounded batches with timeout
+  const validDirs = [];
   for (const dirKey of [...state.expandedDirs]) {
     const [ws, dirRel] = dirKey.split('::');
     if (!state.workspaces.includes(ws)) {
       state.expandedDirs.delete(dirKey);
       continue;
     }
-    try {
-      const res = await callTool('sidekick_list_dir', { workspace: ws, relPath: dirRel });
-      state.treeChildren.set(dirKey, res.entries || []);
-    } catch {
-      state.expandedDirs.delete(dirKey);
-      state.treeChildren.delete(dirKey);
-    }
+    validDirs.push({ dirKey, ws, dirRel });
+  }
+  // Background queue (not priority): expanded folders must not flood the host's 4-call limit
+  const DIR_BATCH = 2;
+  for (let i = 0; i < validDirs.length; i += DIR_BATCH) {
+    const batch = validDirs.slice(i, i + DIR_BATCH);
+    await Promise.all(
+      batch.map(({ dirKey, ws, dirRel }) =>
+        callTool('sidekick_list_dir', { workspace: ws, relPath: dirRel }, { timeoutMs: 10000 })
+          .then((res) => {
+            state.treeChildren.set(dirKey, res.entries || []);
+          })
+          .catch(() => {
+            state.expandedDirs.delete(dirKey);
+            state.treeChildren.delete(dirKey);
+          }),
+      ),
+    );
   }
 
   explorerCtrl.onWorkspaceRefreshed();
 
   // Mark all open tabs stale and immediately reload the active tab so disk edits appear
-  for (const t of state.tabs) t.stale = true;
+  for (const t of state.tabs) if (isReloadableTab(t)) t.stale = true;
   const activeTab = state.tabs.find((t) => t.key === state.activeTabKey);
   if (activeTab) {
     await reloadTabData(activeTab);
@@ -2445,20 +2561,42 @@ async function applyRefreshedSnapshot(snap) {
   renderAll();
 }
 
-async function refreshWorkspace() {
-  if (!state.workspaces.length) return;
-  try {
-    const snap = await callTool('sidekick_set_workspace', {
-      paths: state.workspaces,
-      conversationId: state.conversationId || undefined,
-      pinned: state.userPinned,
-    });
-    if (!snap || (!snap.workspace && !snap.empty)) return;
+const runGuardedRefresh = createRefreshGuard({
+  cooldownMs: 1500,
+  timeoutMs: 20000,
+  run: async () => {
+    const snap = await tabCallTool(
+      'sidekick_set_workspace',
+      {
+        paths: state.workspaces,
+        conversationId: state.conversationId || undefined,
+        pinned: state.userPinned,
+      },
+      { timeoutMs: 15000 },
+    );
+    if (!snap || (!snap.workspace && !snap.empty)) {
+      throw new Error('Workspace refresh returned an empty snapshot');
+    }
     await applyRefreshedSnapshot(snap);
+    errorCenter.resolve('workspace-refresh');
     showToast('Refreshed', 'success');
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
+  },
+  onError: (err) => {
+    const msg = err?.message || String(err || 'Workspace refresh failed');
+    errorCenter.note(`Workspace refresh failed: ${msg}`);
+    showToast(msg, 'error');
+    if (isConnectionError(err)) {
+      serverWatch?.suspect(msg);
+    }
+  },
+});
+
+async function refreshWorkspace({ force = true, clearGitLog = false } = {}) {
+  if (!state.workspaces.length) return false;
+  return runGuardedRefresh({
+    force,
+    clearGitLog: clearGitLog ? () => state.gitLogByWs.clear() : undefined,
+  });
 }
 
 let reloadingPlugin = false;
@@ -2617,7 +2755,7 @@ async function updatePlugin() {
     showToast('Local edits in Sidekick folder block auto-update; commit or stash them first.', 'warning');
     return;
   }
-  if (updateState.mode === 'copy') {
+  if (updateState.mode === 'copy' && !updateState.canSelfUpdate) {
     showToast(
       `Version v${updateState.remoteVersion || 'latest'} is available — re-run install.sh or install.ps1 to update.`,
       'info',
@@ -2635,6 +2773,8 @@ async function updatePlugin() {
       {
         currentWorkspace: state.workspace || undefined,
         currentWorkspaces: state.workspaces.length ? state.workspaces : undefined,
+        instanceId: UI_INSTANCE_ID,
+        knownRev: uiSessionRevWs === state.workspace ? uiSessionRev : 0,
         uiSession: serializeUiSession(),
       },
       { priority: true, timeoutMs: 120000 },
@@ -2704,10 +2844,15 @@ function hotSwapDocument(html, reloadHint = null) {
   } catch {}
   for (const tab of state.tabs) {
     try {
+      if (tab.kind === 'sftp') hostsCtrl.disconnectSftpTab(tab);
       if (tab.kind === 'api') apiCtrl.disposeApiTab(tab);
       if (tab.kind === 'ssh') sshTabCtrl.disposeSshTab(tab);
+      if (tab.kind === 'db-query') dbCtrl.disposeDbQueryTab?.(tab);
     } catch {}
   }
+  try {
+    terminalCtrl.disposeAll?.();
+  } catch {}
   // Stop every timer of the old bundle: its realm stays alive after document.open().
   const maxId = setTimeout(() => {}, 0);
   for (let i = 0; i <= maxId; i++) {
@@ -2749,6 +2894,8 @@ async function reloadPlugin({ rebuild = true, restartServer = true } = {}) {
       {
         currentWorkspace: state.workspace || undefined,
         currentWorkspaces: state.workspaces.length ? state.workspaces : undefined,
+        instanceId: UI_INSTANCE_ID,
+        knownRev: uiSessionRevWs === state.workspace ? uiSessionRev : 0,
         uiSession: serializeUiSession(),
         rebuild,
         restartServer,
@@ -2771,14 +2918,18 @@ async function reloadPlugin({ rebuild = true, restartServer = true } = {}) {
 }
 
 let activeMenuEl = null;
+let activeMenuOnClose = null;
 function closeContextMenu() {
   if (activeMenuEl) {
     activeMenuEl.remove();
     activeMenuEl = null;
   }
+  const onClose = activeMenuOnClose;
+  activeMenuOnClose = null;
+  onClose?.();
 }
 
-function openContextMenu(anchorEl, items) {
+function openContextMenu(anchorEl, items, opts = {}) {
   closeContextMenu();
   const menu = document.createElement('div');
   menu.className = 'sk-menu';
@@ -2825,7 +2976,7 @@ function openContextMenu(anchorEl, items) {
         actBtn.innerHTML = act.icon || '';
         actBtn.onclick = (e) => {
           e.stopPropagation();
-          closeContextMenu();
+          if (!act.keepOpen) closeContextMenu();
           act.onClick?.();
         };
         actionsEl.appendChild(actBtn);
@@ -2852,6 +3003,10 @@ function openContextMenu(anchorEl, items) {
   menu.style.left = `${Math.max(6, left)}px`;
   menu.style.top = `${Math.max(6, top)}px`;
   activeMenuEl = menu;
+  activeMenuOnClose = typeof opts?.onClose === 'function' ? opts.onClose : null;
+  return () => {
+    if (activeMenuEl === menu) closeContextMenu();
+  };
 }
 
 /**
@@ -2896,10 +3051,7 @@ async function openWithSystemApp(absPath) {
 function buildPathContextMenuItems(target) {
   return buildPathMenuItems(target, {
     newEntry: (kind, opts) => explorerCtrl.startNewEntry(kind, opts),
-    openToSide: async (ws, relPath, absPath) => {
-      await openFileTab(relPath, null, ws);
-      if (state.canToggleAuxPane) openInNativeTab(toFileUri(absPath));
-    },
+    openToSide: (ws, relPath) => openToTheSide(ws, relPath),
     openWith: (absPath) => openWithSystemApp(absPath),
     reveal: (absPath) => revealInFinder(absPath),
     // Like VS Code: always a new terminal whose cwd is the folder (a file's parent). Without forceNew the
@@ -2958,6 +3110,7 @@ function evictInactiveTabs({ maxWarm = MAX_WARM_TABS } = {}) {
   const evictable = state.tabs.filter(
     (t) =>
       t.key !== activeKey &&
+      t.key !== state.groups.otherKey &&
       !t.untitled &&
       !t.remote &&
       !['ssh', 'sftp', 'vpn', 'settings', 'system', 'api', 'db-query'].includes(t.kind) &&
@@ -3028,8 +3181,19 @@ async function loadCompareSpec(spec) {
   return null;
 }
 
+const NON_RELOADABLE_TAB_KINDS = new Set(['settings', 'system', 'terminals', 'sftp', 'ssh', 'vpn', 'db-query']);
+
+function isReloadableTab(tab) {
+  return Boolean(tab) && !tab.untitled && !NON_RELOADABLE_TAB_KINDS.has(tab.kind);
+}
+
 function reloadTabData(tab) {
-  if (!tab || tab.untitled || tab.kind === 'settings' || tab.kind === 'system' || tab.kind === 'terminals' || tab.kind === 'sftp' || tab.kind === 'ssh' || tab.kind === 'vpn' || tab.kind === 'db-query') return Promise.resolve();
+  if (!isReloadableTab(tab)) {
+    // Nothing to reload: clear the flag, or renderViewer -> reloadTabData().then(renderViewer) spins forever
+    // in microtasks and freezes the webview (refresh with the Settings tab open).
+    if (tab) tab.stale = false;
+    return Promise.resolve();
+  }
   if (tab._reloadPromise) return tab._reloadPromise;
   const run = (async () => {
     touchTab(tab);
@@ -3186,7 +3350,7 @@ async function openFileTab(
   relPath,
   highlightLineNum = null,
   targetWorkspace = null,
-  { forceReload = false, select = null, preserveFocus = false } = {},
+  { forceReload = false, select = null, preserveFocus = false, preview = false } = {},
 ) {
   const ws = targetWorkspace || state.workspace;
   if (!ws || !relPath) return;
@@ -3197,6 +3361,9 @@ async function openFileTab(
 
   let tab = state.tabs.find((t) => t.key === key);
   const isDirty = tab && codeEditorCtrl.isTabDirty(tab);
+  const asPreview = preview && settingsCtrl.getSettings().previewTabs !== false;
+  // Opening the same file "for real" (Quick Open, Enter, …) keeps a preview tab
+  if (tab?.preview && !preview && !forceReload) delete tab.preview;
   const shouldReload =
     forceReload || (!isDirty && (!tab || !tab.data || tab.error || tab.stale));
 
@@ -3215,8 +3382,12 @@ async function openFileTab(
       loading: true,
       error: null,
       stale: false,
+      ...(asPreview ? { preview: true } : {}),
+      ...(state.groups.open ? { group: state.groups.focus } : {}),
     };
-    state.tabs.push(tab);
+    const replaced = asPreview ? findReplaceablePreview(state, (t) => codeEditorCtrl.isTabDirty(t)) : null;
+    if (replaced) state.tabs.splice(state.tabs.indexOf(replaced), 1, tab);
+    else state.tabs.push(tab);
   } else if (highlightLineNum !== null) {
     tab.highlightLine = highlightLineNum;
   }
@@ -3356,7 +3527,10 @@ async function openCommitDiffTab(commit, targetWorkspace = null) {
 function closeTabDirect(key) {
   const idx = state.tabs.findIndex((t) => t.key === key);
   if (idx === -1) return;
+  normalizeGroups(state);
+  const next = neighbourAfterClose(state, key);
   const [closed] = state.tabs.splice(idx, 1);
+  rememberClosed(state, serializeTabForSession(closed));
   if (closed?.kind === 'sftp') {
     hostsCtrl.disconnectSftpTab(closed);
   }
@@ -3370,8 +3544,8 @@ function closeTabDirect(key) {
     dbCtrl.disposeDbQueryTab?.(closed);
   }
   if (state.activeTabKey === key) {
-    const next = state.tabs[idx] || state.tabs[idx - 1] || null;
-    state.activeTabKey = next ? next.key : null;
+    // Closing the last tab of a group hands the focus back to the other one
+    state.activeTabKey = next ? next.key : state.groups.open ? state.groups.otherKey : null;
     state.selectedTreeKey = next && next.kind === 'file' ? treeKey(next.workspace, next.relPath) : null;
   }
   if (!state.activeTabKey) {
@@ -3437,10 +3611,12 @@ async function revealFileInExplorer(ws, relPath) {
 
 function buildTabContextMenuItems(tab) {
   const isDirtyFn = (t) => codeEditorCtrl.isTabDirty(t);
-  const othersKeys = selectTabKeysToClose(state.tabs, 'others', tab.key, isDirtyFn);
-  const rightKeys = selectTabKeysToClose(state.tabs, 'right', tab.key, isDirtyFn);
-  const savedKeys = selectTabKeysToClose(state.tabs, 'saved', tab.key, isDirtyFn);
-  const allKeys = selectTabKeysToClose(state.tabs, 'all', tab.key, isDirtyFn);
+  normalizeGroups(state);
+  const groupTabs = state.groups.open ? tabsInGroup(state, groupOf(tab)) : state.tabs;
+  const othersKeys = selectTabKeysToClose(groupTabs, 'others', tab.key, isDirtyFn);
+  const rightKeys = selectTabKeysToClose(groupTabs, 'right', tab.key, isDirtyFn);
+  const savedKeys = selectTabKeysToClose(groupTabs, 'saved', tab.key, isDirtyFn);
+  const allKeys = selectTabKeysToClose(groupTabs, 'all', tab.key, isDirtyFn);
 
   const items = [
     { label: 'Close', hint: '⌃W', onClick: () => closeTab(tab.key) },
@@ -3471,10 +3647,36 @@ function buildTabContextMenuItems(tab) {
       label: tab.pinned ? 'Unpin' : 'Pin',
       onClick: () => {
         toggleTabPinned(state.tabs, tab.key);
+        delete tab.preview;
         renderTabs();
         scheduleUiSessionSave();
       },
     },
+    ...(tab.preview
+      ? [
+          {
+            label: 'Keep Open',
+            onClick: () => {
+              delete tab.preview;
+              renderTabs();
+              scheduleUiSessionSave();
+            },
+          },
+        ]
+      : []),
+    { sep: true },
+    ...(state.groups.open
+      ? [
+          {
+            label: 'Move to Other Group',
+            onClick: () => moveTabAndRender(tab.key, 1 - groupOf(tab)),
+          },
+          { label: 'Join Editor Groups', onClick: () => runGroupCommand('join') },
+        ]
+      : [
+          { label: 'Split Right', hint: IS_MAC ? '⌘\\' : 'Ctrl+\\', onClick: () => splitFromTab(tab.key, 'row') },
+          { label: 'Split Down', hint: IS_MAC ? '⌥⌘\\' : 'Ctrl+Alt+\\', onClick: () => splitFromTab(tab.key, 'column') },
+        ]),
   ];
 
   if (tab.kind === 'ssh') {
@@ -3944,12 +4146,149 @@ const codeEditorCtrl = createCodeEditorController({
   onWordWrapChange: (wrap) => settingsCtrl.updateSetting('wordWrap', wrap),
   openWithSystemApp,
   getSelectedExplorerTargetDir: () => explorerCtrl.getTargetDir(),
-  onDraftChange: () => {
+  onDraftChange: (tab) => {
+    if (tab?.preview && codeEditorCtrl.isTabDirty(tab)) {
+      delete tab.preview;
+      renderTabs();
+    }
+    scheduleAutoSave(tab);
     scheduleUiSessionSave();
     scheduleSplitPreviewRefresh();
   },
   onOpenCommandPalette: () => openCommandPalette(),
   onEditorScroll: (tab) => syncSplitPreviewFromEditor(tab),
+});
+
+const groupView = createGroupView({
+  state,
+  codeEditorCtrl,
+  renderAll: () => renderAll(),
+  reloadTab: (tab) => reloadTabData(tab),
+  closeTab: (key) => closeTab(key),
+  previewOpts: (tab) => previewRenderOpts(tab),
+  tabIcon: (t) =>
+    t.kind === 'file' || t.kind === 'diff'
+      ? fileIconSvg(t.relPath || t.name, t.relPath?.includes('.') ? `.${t.relPath.split('.').pop().toLowerCase()}` : '')
+      : ci(t.kind === 'ssh' || t.kind === 'terminals' ? 'terminal' : t.kind?.startsWith('db') ? 'database' : 'file'),
+  tabBadge: (t) => (t.kind === 'ssh' ? sshTabBadgeHtml(t) : ''),
+  openTabMenu: (e, key) => {
+    const tab = state.tabs.find((t) => t.key === key);
+    if (tab) openContextMenu(e, buildTabContextMenuItems(tab));
+  },
+  onLayoutChange: () => scheduleUiSessionSave(),
+});
+
+// ---- Editor group commands ----
+function moveTabAndRender(key, group) {
+  codeEditorCtrl.saveViewState();
+  codeEditorCtrl.releaseMirror();
+  if (moveTab(state, key, group)) {
+    renderAll();
+    scheduleUiSessionSave();
+  }
+}
+
+/** Split with `key` as the file that moves to the new group. */
+function splitFromTab(key, dir) {
+  state.activeTabKey = key;
+  normalizeGroups(state);
+  runGroupCommand(dir === 'column' ? 'splitDown' : 'splitRight');
+}
+
+function runGroupCommand(command) {
+  normalizeGroups(state);
+  const g = state.groups;
+  codeEditorCtrl.saveViewState();
+  codeEditorCtrl.releaseMirror();
+  if (command === 'join') {
+    joinGroups(state);
+  } else if (command === 'splitRight' || command === 'splitDown') {
+    const dir = command === 'splitDown' ? 'column' : 'row';
+    if (g.open) g.dir = dir;
+    else if (!splitGroups(state, dir)) return;
+  } else if (command === 'focusFirst' || command === 'focusSecond') {
+    const n = command === 'focusSecond' ? 1 : 0;
+    if (!g.open) {
+      if (n === 1 && !splitGroups(state, 'row')) return;
+    } else {
+      focusGroup(state, n);
+    }
+  }
+  renderAll();
+  scheduleUiSessionSave();
+}
+
+/** "Open to the Side": the file opens in the group that does not have the focus. */
+async function openToTheSide(ws, relPath) {
+  normalizeGroups(state);
+  const target = state.groups.open ? 1 - state.groups.focus : 1;
+  await openFileTab(relPath, null, ws);
+  const tab = state.tabs.find((t) => t.key === `file:${ws}::${relPath}`);
+  normalizeGroups(state);
+  if (tab && (!state.groups.open || groupOf(tab) !== target)) moveTabAndRender(tab.key, target);
+}
+
+async function reopenClosedTab() {
+  for (let entry = popClosed(state); entry; entry = popClosed(state)) {
+    const tab = buildRestoredTab(entry, state.workspaces);
+    if (!tab || state.tabs.some((t) => t.key === tab.key)) continue;
+    delete tab.group;
+    delete tab.preview;
+    state.tabs.push(tab);
+    await activateTabByKey(tab.key);
+    return;
+  }
+  showToast('No recently closed editor');
+}
+
+// Ctrl+Tab walks the most-recently-used order until Ctrl is released
+let tabCycle = null;
+function cycleTabs(step) {
+  normalizeGroups(state);
+  if (!tabCycle) tabCycle = { keys: mruKeys(state), index: 0 };
+  const { keys } = tabCycle;
+  if (keys.length < 2) return;
+  tabCycle.index = (tabCycle.index + step + keys.length) % keys.length;
+  activateTabByKey(keys[tabCycle.index]);
+}
+
+// ---- Auto Save ----
+const autoSaveTimers = new Map();
+let autoSaveLastKey = null;
+
+function autoSaveTab(tab) {
+  if (!tab || tab.kind !== 'file' || tab.untitled || tab.remote || tab.conflict || tab.confirmClose) return;
+  if (!state.tabs.includes(tab) || !codeEditorCtrl.isTabDirty(tab)) return;
+  codeEditorCtrl.saveTab(tab, { quiet: true });
+}
+
+function scheduleAutoSave(tab) {
+  if (!tab || settingsCtrl.getSettings().autoSave !== 'afterDelay') return;
+  clearTimeout(autoSaveTimers.get(tab.key));
+  autoSaveTimers.set(
+    tab.key,
+    setTimeout(() => {
+      autoSaveTimers.delete(tab.key);
+      autoSaveTab(tab);
+    }, 1000),
+  );
+}
+
+function autoSaveOnSwitch() {
+  const previous = autoSaveLastKey;
+  autoSaveLastKey = state.activeTabKey;
+  if (!previous || previous === state.activeTabKey || settingsCtrl.getSettings().autoSave !== 'onFocusChange') return;
+  autoSaveTab(state.tabs.find((t) => t.key === previous));
+}
+
+window.addEventListener('keyup', (e) => {
+  if (e.key === 'Control') tabCycle = null;
+});
+window.addEventListener('blur', () => {
+  tabCycle = null;
+  if (settingsCtrl.getSettings().autoSave === 'onFocusChange') {
+    autoSaveTab(state.tabs.find((t) => t.key === state.activeTabKey));
+  }
 });
 
 async function openVirtualDiffTab({ key, name, workspace = null, relPath = '', badge = 'COMPARE', tooltip = '', compareSpec = null, load = null }) {
@@ -4329,6 +4668,7 @@ function updateResponsiveClass() {
 
 function renderAll() {
   updateResponsiveClass();
+  syncSidebarForActiveTab(state, sidebarTabSync);
   renderActivityBar();
   renderSidebar();
   renderViewer();
@@ -4383,6 +4723,7 @@ function renderSidebar() {
   const actionsEl = $('sidebarActions');
   const bodyEl = $('sidebarBody');
   bodyEl.onclick = null;
+  bodyEl.dataset.scrollScope = `side:${state.activeView}`;
 
   if (state.activeView === 'explorer') {
     titleEl.textContent = 'Explorer';
@@ -4415,7 +4756,7 @@ function renderSidebar() {
         renderSidebar();
         scheduleUiSessionSave();
       };
-      $('actRefresh').onclick = () => refreshWorkspace();
+      $('actRefresh').onclick = () => refreshWorkspace({ force: false });
       renderExplorerBody(bodyEl);
     }
   } else if (state.activeView === 'search') {
@@ -4435,8 +4776,7 @@ function renderSidebar() {
       btnQuickCommit.onclick = () => submitCommitForRepo(primaryRepo.workspace);
     }
     $('actRefreshGit').onclick = () => {
-      state.gitLogByWs.clear();
-      refreshWorkspace();
+      refreshWorkspace({ force: false, clearGitLog: true });
     };
     const btnMore = $('actMoreGit');
     if (btnMore && primaryRepo) {
@@ -4908,7 +5248,8 @@ function renderGitBody(container) {
   container.innerHTML = `
     <div class="scm-shell" id="gitList">
       <div class="tree-list scroller scm-repos-pane ${multiRepo ? 'is-multi-repo' : ''}">${parts.join('')}</div>
-      <section class="scm-graph-pane ${state.gitGraphOpen ? 'open' : ''}" aria-label="Source Control Graph">
+      ${state.gitGraphOpen ? '<div id="gitGraphSash" class="sash-h" role="separator" aria-orientation="horizontal" aria-label="Resize graph panel"></div>' : ''}
+      <section class="scm-graph-pane ${state.gitGraphOpen ? 'open' : ''}"${state.gitGraphOpen ? ` style="height:${state.gitGraphHeight}px"` : ''} aria-label="Source Control Graph">
         <div class="section-header scm-graph-header" role="button" tabindex="0" data-scm-graph-toggle="1">
           <span class="tree-chevron">${state.gitGraphOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
           <span class="scm-graph-title">Graph</span>
@@ -4921,6 +5262,23 @@ function renderGitBody(container) {
       </section>
     </div>
   `;
+
+  const graphSash = $('gitGraphSash');
+  if (graphSash) {
+    wireSashDrag(graphSash, {
+      move: (e) => {
+        const shell = $('gitList');
+        const pane = shell?.querySelector('.scm-graph-pane');
+        if (!shell || !pane) return;
+        const rect = shell.getBoundingClientRect();
+        const maxH = Math.max(110, Math.floor(rect.height * 0.75));
+        const nextH = Math.max(110, Math.min(maxH, Math.floor(rect.bottom - e.clientY)));
+        state.gitGraphHeight = nextH;
+        pane.style.height = `${nextH}px`;
+      },
+      end: () => scheduleUiSessionSave(),
+    });
+  }
 
   const graphSelect = $('gitGraphRepoSelect');
   if (graphSelect) {
@@ -4998,6 +5356,19 @@ function renderGitBody(container) {
         const g = findGitRoot(plan.ws)?.git;
         const item = g?.unstaged.find((f) => f.relPath === relPath) || g?.staged.find((f) => f.relPath === relPath);
         if (item) openDiffTab(item, !g.unstaged.includes(item), plan.ws);
+      },
+      openGroupDiff: (key) => {
+        const index = plan.groups.findIndex((x) => x.key === key);
+        if (index < 0) return;
+        const name = `Commit ${index + 1}${plan.groups[index].scope ? ` · ${plan.groups[index].scope}` : ''}`;
+        openVirtualDiffTab({
+          key: `plan-diff:${plan.ws}:${plan.batchId}:${key}`,
+          name,
+          workspace: plan.ws,
+          badge: 'PLAN',
+          tooltip: `${name} · changes in this commit of the split plan`,
+          load: async () => ({ diff: groupPatch(plan, key) }),
+        });
       },
     });
   }
@@ -5220,11 +5591,12 @@ function getAttachButtonLabel(activeTab) {
 }
 
 function renderTabs() {
+  normalizeGroups(state);
   const tabsBar = $('tabsBar');
   const backBtn = `<button type="button" class="tab-item narrow-back-btn" id="narrowBackBtn" title="Back to Sidebar">← Files</button>`;
   tabsBar.innerHTML =
     backBtn +
-    state.tabs
+    tabsInGroup(state)
       .map((t) => {
         const ext = t.relPath.includes('.') ? `.${t.relPath.split('.').pop().toLowerCase()}` : '';
         const apiMethod = t.kind === 'api' ? String(t.api?.request?.method || t.restoredMethod || 'GET').toUpperCase() : '';
@@ -5277,7 +5649,7 @@ function renderTabs() {
               : t.kind === 'sftp'
                 ? '<span class="tab-badge">SFTP</span>'
                 : t.kind === 'ssh'
-                  ? '<span class="tab-badge">SSH</span>'
+                  ? sshTabBadgeHtml(t)
                   : t.kind === 'vpn'
                     ? '<span class="tab-badge">VPN</span>'
                     : t.kind === 'api'
@@ -5299,7 +5671,7 @@ function renderTabs() {
             : t.kind === 'terminals'
             ? 'Terminal Sessions Monitor'
             : t.kind === 'ssh'
-            ? `SSH · ${t.name} (${t.relPath}) · Right-click for Duplicate / Split / Rename`
+            ? `SSH · ${t.name} (${t.relPath})${getSshTabIndicator(t) ? ` · ${getSshTabIndicator(t).title}` : ''} · Right-click for Duplicate / Split / Rename`
             : t.kind === 'db-table'
             ? `${t.db?.driver === 'redis' ? 'Redis Key' : t.db?.driver === 'mongodb' ? 'MongoDB Collection' : 'Database'} · ${t.db?.connLabel || ''} · ${t.db?.driver === 'redis' ? `${t.db?.schema || 'db0'} › ${t.db?.table || t.name}` : t.relPath}`
             : t.kind === 'db-query'
@@ -5325,7 +5697,7 @@ function renderTabs() {
           ? `<button type="button" class="tab-close tab-pin" data-unpin-tab="${esc(t.key)}" title="Unpin Tab" aria-label="Unpin ${esc(t.name)}">${ci('pinned')}</button>`
           : `<button type="button" class="tab-close" data-close-tab="${esc(t.key)}" title="${isDirty ? 'Unsaved changes • Click to close' : 'Close (⌃W)'}" aria-label="Close ${esc(t.name)}">${ICONS.dismiss}</button>`;
         return `
-        <div class="tab-item ${t.key === state.activeTabKey ? 'active' : ''} ${isDirty ? 'is-dirty' : ''} ${t.pinned ? 'is-pinned' : ''} ${tabGitCls}" data-tab-key="${esc(t.key)}" role="tab" aria-selected="${t.key === state.activeTabKey}" title="${esc(tabTip + (t.pinned ? ' • Pinned' : '') + (isDirty ? ' • Modified' : ''))}">
+        <div class="tab-item ${t.key === state.activeTabKey ? 'active' : ''} ${isDirty ? 'is-dirty' : ''} ${t.pinned ? 'is-pinned' : ''} ${t.preview ? 'is-preview' : ''} ${tabGitCls}" draggable="true" data-tab-key="${esc(t.key)}" role="tab" aria-selected="${t.key === state.activeTabKey}" title="${esc(tabTip + (t.pinned ? ' • Pinned' : '') + (isDirty ? ' • Modified' : ''))}">
           <span class="tree-icon">${iconHtml}</span>
           <span class="tab-label">${esc(t.name)}</span>
           ${badgeHtml}
@@ -5370,6 +5742,15 @@ function renderTabs() {
       }
       renderViewer();
       renderStatusBar();
+      scheduleUiSessionSave();
+    }
+  };
+  tabsBar.ondblclick = (e) => {
+    const item = e.target.closest('[data-tab-key]');
+    const tab = item && state.tabs.find((t) => t.key === item.dataset.tabKey);
+    if (tab?.preview) {
+      delete tab.preview;
+      renderTabs();
       scheduleUiSessionSave();
     }
   };
@@ -5418,9 +5799,11 @@ function renderBreadcrumbs(activeTab) {
       : activeTab.kind === 'db-query'
         ? activeTab.dbQuery?.mode === 'monitor'
           ? ['Redis', activeTab.dbQuery?.connLabel || 'Redis', 'Monitor']
-          : activeTab.dbQuery?.driver === 'redis'
-            ? ['Redis', activeTab.dbQuery?.connLabel || 'Redis', 'CLI']
-            : ['Database', activeTab.dbQuery?.connLabel || 'DB', 'SQL Query']
+          : activeTab.dbQuery?.mode === 'erd'
+            ? ['Database', activeTab.dbQuery?.connLabel || 'DB', 'ER Diagram']
+            : activeTab.dbQuery?.driver === 'redis'
+              ? ['Redis', activeTab.dbQuery?.connLabel || 'Redis', 'CLI']
+              : ['Database', activeTab.dbQuery?.connLabel || 'DB', 'SQL Query']
         : activeTab.kind === 'api'
       ? ['API Client', activeTab.api?.request?.relPath || activeTab.name]
       : activeTab.kind === 'vpn'
@@ -5872,7 +6255,24 @@ function renderEmptyNoFolderPanel(container) {
   };
 }
 
+const VIEWER_MODES = ['editor-mode', 'sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'settings-mode'];
+const VIEWER_MODE_BY_KIND = {
+  settings: 'settings-mode',
+  system: 'settings-mode',
+  terminals: 'settings-mode',
+  sftp: 'sftp-mode',
+  ssh: 'ssh-mode',
+  vpn: 'vpn-mode',
+  api: 'api-mode',
+  'db-table': 'db-mode',
+  'db-query': 'db-mode',
+};
+
 function renderViewer() {
+  if (syncSidebarForActiveTab(state, sidebarTabSync)) {
+    renderActivityBar();
+    renderSidebar();
+  }
   const tabsBar = $('tabsBar');
   const crumbBar = $('breadcrumbBar');
   const notice = $('viewerNotice');
@@ -5900,6 +6300,9 @@ function renderViewer() {
   // Save live editor scroll/cursor state while hostEl is still attached and visible
   codeEditorCtrl.saveViewState();
   diffView.saveViewState();
+  normalizeGroups(state);
+  autoSaveOnSwitch();
+  groupView.render();
   const activeTab = state.tabs.find((t) => t.key === state.activeTabKey) || null;
   if (activeTab) {
     touchTab(activeTab);
@@ -5907,8 +6310,9 @@ function renderViewer() {
   }
   body.onclick = null;
   body.ondragstart = null;
-  body.classList.remove('editor-mode', 'sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'settings-mode');
   if (!activeTab) {
+    body.classList.remove(...VIEWER_MODES);
+    delete body.dataset.scrollScope;
     tabsBar.hidden = true;
     tabsBar.innerHTML = '';
     crumbBar.hidden = true;
@@ -5946,7 +6350,11 @@ function renderViewer() {
   renderBreadcrumbs(activeTab);
 
   notice.hidden = true;
-  body.classList.remove('editor-mode', 'sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'settings-mode');
+  const keepMode = VIEWER_MODE_BY_KIND[activeTab.kind];
+  body.classList.remove(...VIEWER_MODES.filter((mode) => mode !== keepMode));
+  if (keepMode) body.classList.add(keepMode);
+  body.dataset.scrollScope = activeTab.key;
+  delete body.dataset.scrollPage;
   if (activeTab.kind === 'settings') {
     settingsCtrl.renderSettingsTabBody(activeTab, body);
     return;
@@ -6132,6 +6540,13 @@ function renderStatusBar() {
     if (tab.dbQuery?.mode === 'monitor') {
       const m = tab.dbQuery.monitor;
       $('statusFileInfo').textContent = `Redis · MONITOR · ${m?.status || 'idle'} · ${m?.events?.length ?? 0} cmd(s)`;
+    } else if (tab.dbQuery?.mode === 'erd') {
+      const drvMap = { sqlite: 'SQLite', mysql: 'MySQL', postgres: 'PostgreSQL' };
+      const drv = drvMap[tab.dbQuery?.driver] || 'SQL';
+      const erd = tab.dbQuery?.erd;
+      $('statusFileInfo').textContent = erd
+        ? `${drv} · ER Diagram · ${erd.tableCount ?? 0} tables · ${erd.relationCount ?? 0} relations`
+        : `${drv} · ER Diagram`;
     } else {
       const r = tab.dbQuery?.result;
       const drvMap = { sqlite: 'SQLite', mysql: 'MySQL', redis: 'Redis', postgres: 'PostgreSQL' };
@@ -6281,6 +6696,7 @@ function openCommandPalette(initialQuery = '') {
     isMac: IS_MAC,
     hasWorkspaces: state.workspaces.length > 0,
     hasTabs: state.tabs.length > 0,
+    isSplit: state.groups.open,
     tabCount: state.tabs.length,
     activeTab,
     canToggleSidebar: !state.isNarrow || state.tabs.length > 0,
@@ -6323,7 +6739,7 @@ function openCommandPalette(initialQuery = '') {
       closeActiveTab: () => activeTab && closeTab(activeTab.key),
       closeOtherTabs: () => {
         if (!activeTab) return;
-        closeTabsBatch(selectTabKeysToClose(state.tabs, 'others', activeTab.key, (t) => codeEditorCtrl.isTabDirty(t)));
+        closeTabsBatch(selectTabKeysToClose(tabsInGroup(state), 'others', activeTab.key, (t) => codeEditorCtrl.isTabDirty(t)));
       },
       closeAllTabs: () => {
         closeTabsBatch(selectTabKeysToClose(state.tabs, 'all', state.activeTabKey, (t) => codeEditorCtrl.isTabDirty(t)));
@@ -6353,8 +6769,7 @@ function openCommandPalette(initialQuery = '') {
       attachToChat: () => attachActiveTabToChat(),
       searchInFiles: (replace) => searchCtrl.focusSearch({ replace: Boolean(replace) }),
       refreshWorkspace: () => {
-        state.gitLogByWs.clear();
-        refreshWorkspace();
+        refreshWorkspace({ force: false, clearGitLog: true });
       },
       openBranchPicker: () => gitWs && openBranchPicker(gitWs),
       cloneRepo: () => openCloneRepoPalette(),
@@ -6374,6 +6789,23 @@ function openCommandPalette(initialQuery = '') {
         activateSidebarView('services');
         servicesCtrl.refresh({ silent: false });
       },
+      runTask: async () => {
+        const items = await servicesCtrl.getTaskPickItems();
+        if (!items.length) {
+          showToast('No tasks found in this project.');
+          return;
+        }
+        openPickList({ placeholder: 'Select the task to run', items }, (key) => servicesCtrl.runTaskByKey(key));
+      },
+      startPinnedTasks: () => servicesCtrl.startAllPinned(),
+      flutterHotReload: () => servicesCtrl.flutterHotReload(),
+      flutterHotRestart: () => servicesCtrl.flutterHotRestart(),
+      stopRunningTasks: () => servicesCtrl.stopAllRunning(),
+      splitRight: () => runGroupCommand('splitRight'),
+      splitDown: () => runGroupCommand('splitDown'),
+      joinGroups: () => runGroupCommand('join'),
+      reopenClosedTab: () => reopenClosedTab(),
+      goToSymbol: () => codeEditorCtrl.runEditorAction('editor.action.quickOutline'),
       newTerminal: () => terminalCtrl.openTerminal({ kind: 'local', forceNew: true }),
       monitorTerminals: () => termMonitorCtrl.openTerminalMonitorTab(),
       openUsage: () => systemMonitor.openTab(),
@@ -6935,8 +7367,7 @@ function wireEvents() {
     $('statusSys').onclick = () => systemMonitor.openTab();
   }
   $('statusRefresh').onclick = () => {
-    state.gitLogByWs.clear();
-    refreshWorkspace();
+    refreshWorkspace({ force: false, clearGitLog: true });
   };
   $('statusGit').onclick = () => {
     const primaryRepo = getGitRepoRoots()[0] || null;
@@ -7153,6 +7584,33 @@ function wireEvents() {
         return;
       }
     }
+    // Ctrl+Tab / Ctrl+Shift+Tab: recently used editors
+    if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab' && !inTerminal) {
+      e.preventDefault();
+      cycleTabs(e.shiftKey ? -1 : 1);
+      return;
+    }
+    // Split editor (⌘\ right, ⌥⌘\ down); the terminal keeps ⌘\ for its own split
+    if (mod && !e.shiftKey && !inTerminal && (e.code === 'Backslash' || key === '\\')) {
+      e.preventDefault();
+      runGroupCommand(e.altKey ? 'splitDown' : 'splitRight');
+      return;
+    }
+    if (mod && !e.shiftKey && !e.altKey && !inTerminal && (key === '1' || key === '2')) {
+      e.preventDefault();
+      runGroupCommand(key === '2' ? 'focusSecond' : 'focusFirst');
+      return;
+    }
+    if (mod && e.shiftKey && !e.altKey && key === 't') {
+      e.preventDefault();
+      reopenClosedTab();
+      return;
+    }
+    if (mod && e.shiftKey && !e.altKey && key === 'o') {
+      e.preventDefault();
+      codeEditorCtrl.runEditorAction('editor.action.quickOutline');
+      return;
+    }
     // New Untitled File (Option+Cmd+N on macOS, Alt+Ctrl+N on Windows/Linux)
     if (mod && e.altKey && !e.shiftKey && (key === 'n' || e.code === 'KeyN')) {
       e.preventDefault();
@@ -7203,7 +7661,7 @@ function wireEvents() {
       if (state.activeTabKey) {
         e.preventDefault();
         closeTabsBatch(
-          selectTabKeysToClose(state.tabs, 'others', state.activeTabKey, (t) =>
+          selectTabKeysToClose(tabsInGroup(state), 'others', state.activeTabKey, (t) =>
             codeEditorCtrl.isTabDirty(t),
           ),
         );
@@ -7213,7 +7671,7 @@ function wireEvents() {
       reloadPlugin({ rebuild: true, restartServer: true });
     } else if (mod && e.shiftKey && !e.altKey && key === 'r') {
       e.preventDefault();
-      refreshWorkspace();
+      refreshWorkspace({ force: false });
     } else if (mod && e.altKey && (key === 'c' || e.code === 'KeyC')) {
       const activeTab = state.tabs.find((t) => t.key === state.activeTabKey);
       const selParts = state.selectedTreeKey ? state.selectedTreeKey.split('::') : null;

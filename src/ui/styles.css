@@ -2190,8 +2190,12 @@ textarea:focus-visible,
 
 .scm-graph-pane.open {
   height: 220px;
-  max-height: 46%;
+  max-height: 75%;
   min-height: 110px;
+}
+
+.scm-graph-pane.open .scm-graph-header {
+  border-top: none;
 }
 
 .scm-graph-select {
@@ -7025,6 +7029,43 @@ select.db-field-input {
   background: var(--sk-text);
   display: inline-block;
   flex-shrink: 0;
+}
+
+.tab-activity-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+  margin-left: 5px;
+}
+
+.tab-activity-dot.is-streaming {
+  background: var(--sk-git-added, #3fb950);
+  animation: sk-term-running-pulse 1.6s ease-in-out infinite;
+}
+
+.tab-activity-dot.is-unread {
+  background: var(--sk-focus, #38bdf8);
+}
+
+.tab-activity-dot.is-connecting {
+  background: var(--sk-warning-fg, #d29922);
+  animation: sk-term-running-pulse 1.2s ease-in-out infinite;
+}
+
+.tab-activity-dot.is-disconnected {
+  background: var(--sk-text-muted);
+}
+
+.tab-activity-dot.is-failed {
+  background: var(--sk-error-fg, #f85149);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-activity-dot {
+    animation: none;
+  }
 }
 
 .tab-item.is-dirty:not(:hover) .tab-close {

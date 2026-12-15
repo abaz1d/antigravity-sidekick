@@ -315,7 +315,7 @@ export function createCodeEditorController({
     return '';
   }
 
-  async function saveTab(tab, { force = false, closeAfter = false } = {}) {
+  async function saveTab(tab, { force = false, closeAfter = false, quiet = false } = {}) {
     if (!tab || tab.kind !== 'file' || !tab.data || tab.data.binary) return false;
     if (tab.data.truncated) {
       showToast('Large truncated file is read-only to prevent data loss');

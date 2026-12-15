@@ -4,6 +4,7 @@ import {
   mergeSessionTabsOnConflict,
   selectTabKeysToClose,
   sessionTabKey,
+  syncSidebarForActiveTab,
   toggleTabPinned,
 } from '../src/ui/tab_actions.mjs';
 
@@ -77,4 +78,77 @@ test('mergeSessionTabsOnConflict keeps remote and local tab closures closed with
     mergeSessionTabsOnConflict([tabA, tabB], [tabB], [tabA, tabB, tabC]).map(sessionTabKey),
     [`file:${ws}::b.js`, `file:${ws}::c.js`],
   );
+});
+
+test('syncSidebarForActiveTab switches to hosts on ssh/sftp tabs and restores prior view on exit', () => {
+  const tracker = { lastTabKey: null, returnView: null };
+  const state = {
+    activeView: 'explorer',
+    sidebarCollapsed: false,
+    isNarrow: false,
+    activeTabKey: 'file:a',
+    tabs: [
+      { key: 'file:a', kind: 'file' },
+      { key: 'ssh:1', kind: 'ssh' },
+      { key: 'sftp:1', kind: 'sftp' },
+    ],
+  };
+
+  assert.equal(syncSidebarForActiveTab(state, tracker), false);
+  assert.equal(state.activeView, 'explorer');
+
+  state.activeTabKey = 'ssh:1';
+  assert.equal(syncSidebarForActiveTab(state, tracker), true);
+  assert.equal(state.activeView, 'hosts');
+
+  // Switching to sftp while already on hosts stays on hosts without clobbering returnView
+  state.activeTabKey = 'sftp:1';
+  assert.equal(syncSidebarForActiveTab(state, tracker), false);
+  assert.equal(state.activeView, 'hosts');
+
+  // Returning to code tab restores explorer
+  state.activeTabKey = 'file:a';
+  assert.equal(syncSidebarForActiveTab(state, tracker), true);
+  assert.equal(state.activeView, 'explorer');
+
+  // Manual sidebar change while on ssh tab is respected when returning to code tab
+  state.activeTabKey = 'ssh:1';
+  assert.equal(syncSidebarForActiveTab(state, tracker), true);
+  assert.equal(state.activeView, 'hosts');
+  state.activeView = 'db';
+  state.activeTabKey = 'file:a';
+  assert.equal(syncSidebarForActiveTab(state, tracker), false);
+  assert.equal(state.activeView, 'db');
+
+  // Starting already on hosts keeps hosts after leaving ssh tab
+  state.activeView = 'hosts';
+  state.activeTabKey = 'ssh:1';
+  assert.equal(syncSidebarForActiveTab(state, tracker), false);
+  state.activeTabKey = 'file:a';
+  assert.equal(syncSidebarForActiveTab(state, tracker), false);
+  assert.equal(state.activeView, 'hosts');
+
+  // Collapsed or narrow layout never auto-switches
+  state.activeView = 'git';
+  state.sidebarCollapsed = true;
+  state.activeTabKey = 'ssh:1';
+  assert.equal(syncSidebarForActiveTab(state, tracker), false);
+  assert.equal(state.activeView, 'git');
+
+  state.sidebarCollapsed = false;
+  state.isNarrow = true;
+  state.activeTabKey = 'sftp:1';
+  assert.equal(syncSidebarForActiveTab(state, tracker), false);
+  assert.equal(state.activeView, 'git');
+
+  // Closing last ssh tab (activeTabKey -> null) restores prior view
+  state.isNarrow = false;
+  state.activeTabKey = 'file:a';
+  syncSidebarForActiveTab(state, tracker);
+  state.activeTabKey = 'ssh:1';
+  assert.equal(syncSidebarForActiveTab(state, tracker), true);
+  assert.equal(state.activeView, 'hosts');
+  state.activeTabKey = null;
+  assert.equal(syncSidebarForActiveTab(state, tracker), true);
+  assert.equal(state.activeView, 'git');
 });

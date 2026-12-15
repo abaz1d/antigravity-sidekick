@@ -124,3 +124,36 @@ export function mergeSessionTabsOnConflict(baseEntries = [], localEntries = [], 
 
   return out;
 }
+
+const HOST_TAB_KINDS = new Set(['ssh', 'sftp']);
+
+/**
+ * Auto-switches sidebar to `hosts` when focusing an SSH/SFTP tab (when sidebar is visible),
+ * and restores the prior non-hosts view when returning to a non-SSH/SFTP tab.
+ */
+export function syncSidebarForActiveTab(state, tracker) {
+  if (!state || !tracker) return false;
+  const activeKey = state.activeTabKey || null;
+  if (activeKey === tracker.lastTabKey) return false;
+  tracker.lastTabKey = activeKey;
+
+  if (state.sidebarCollapsed || state.isNarrow) return false;
+
+  const activeTab = Array.isArray(state.tabs) ? state.tabs.find((t) => t.key === activeKey) : null;
+  if (activeTab && HOST_TAB_KINDS.has(activeTab.kind)) {
+    if (state.activeView !== 'hosts') {
+      tracker.returnView = state.activeView;
+      state.activeView = 'hosts';
+      return true;
+    }
+    return false;
+  }
+
+  if (tracker.returnView && state.activeView === 'hosts') {
+    state.activeView = tracker.returnView;
+    tracker.returnView = null;
+    return true;
+  }
+  tracker.returnView = null;
+  return false;
+}
