@@ -348,12 +348,37 @@ export const TERMINAL_THEMES = Object.freeze({
       brightWhite: '#fdf6e3',
     },
   },
+  'warm-ivory': {
+    label: 'Warm Ivory',
+    theme: {
+      background: '#eeebe3',
+      foreground: '#292524',
+      cursor: '#0f766e',
+      cursorAccent: '#eeebe3',
+      selectionBackground: 'rgba(15, 118, 110, 0.18)',
+      black: '#1c1917',
+      red: '#dc2626',
+      green: '#15803d',
+      yellow: '#b45309',
+      blue: '#0f766e',
+      magenta: '#9333ea',
+      cyan: '#0e7490',
+      white: '#d6d3cd',
+      brightBlack: '#57534e',
+      brightRed: '#dc2626',
+      brightGreen: '#15803d',
+      brightYellow: '#b45309',
+      brightBlue: '#0f766e',
+      brightMagenta: '#9333ea',
+      brightCyan: '#0e7490',
+      brightWhite: '#faf8f5',
+    },
+  },
 });
 
 export function resolveXtermTheme(themeId, docTheme = 'dark') {
   if (!themeId || themeId === 'auto') {
-    if (docTheme === 'light') return TERMINAL_THEMES.light.theme;
-    if (docTheme === 'black') return TERMINAL_THEMES.black.theme;
+    if (docTheme && TERMINAL_THEMES[docTheme]) return TERMINAL_THEMES[docTheme].theme;
     return TERMINAL_THEMES.dark.theme;
   }
   return TERMINAL_THEMES[themeId]?.theme || TERMINAL_THEMES.dark.theme;
@@ -371,7 +396,22 @@ export function isSensitiveHeaderKey(headerName) {
   return SENSITIVE_HEADER_RE.test(String(headerName || '').trim());
 }
 
-const THEME_OPTIONS = new Set(['auto', 'dark', 'black', 'light']);
+export const UI_THEME_CHOICES = Object.freeze([
+  { value: 'auto', label: 'Auto (Follow Host)' },
+  { value: 'dark', label: 'Dark (Matte Carbon)' },
+  { value: 'black', label: 'Black (OLED)' },
+  { value: 'light', label: 'Light (Cool Alabaster)' },
+  { value: 'tokyo-night', label: 'Tokyo Night' },
+  { value: 'catppuccin-mocha', label: 'Catppuccin Mocha' },
+  { value: 'nord', label: 'Nord' },
+  { value: 'gruvbox-dark', label: 'Gruvbox Dark' },
+  { value: 'dracula', label: 'Dracula' },
+  { value: 'solarized-dark', label: 'Solarized Dark' },
+  { value: 'solarized-light', label: 'Solarized Light' },
+  { value: 'warm-ivory', label: 'Warm Ivory (Paper Studio)' },
+]);
+
+const THEME_OPTIONS = new Set(UI_THEME_CHOICES.map((t) => t.value));
 const TERMINAL_THEME_OPTIONS = new Set(['auto', ...Object.keys(TERMINAL_THEMES)]);
 const EDITOR_FONT_SIZES = new Set([12, 13, 13.5, 14, 15, 16]);
 const TERMINAL_FONT_SIZES = new Set([11, 12, 12.5, 13, 14, 15]);
@@ -510,14 +550,9 @@ const SETTINGS_SCHEMA = [
       {
         key: 'theme',
         label: 'Color Theme',
-        description: 'Follow host theme automatically or force Dark, Black (OLED), or Light mode.',
+        description: 'Follow Antigravity host theme automatically or choose a dark or light workbench palette.',
         type: 'select',
-        options: [
-          { value: 'auto', label: 'Auto (Follow Host)' },
-          { value: 'dark', label: 'Dark' },
-          { value: 'black', label: 'Black (OLED)' },
-          { value: 'light', label: 'Light' },
-        ],
+        options: UI_THEME_CHOICES,
       },
       {
         key: 'privacyMode',

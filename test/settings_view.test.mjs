@@ -11,6 +11,7 @@ import {
   DEFAULT_SETTINGS,
   SETTINGS_STORAGE_KEY,
   TERMINAL_THEMES,
+  UI_THEME_CHOICES,
   WORD_WRAP_STORAGE_KEY,
   computeCodeLineHeight,
   createSettingsController,
@@ -78,9 +79,14 @@ test('loadSettings and saveSettings persist values and sync legacy wordWrap key'
   assert.equal(resolveXtermTheme('auto', 'light').background, TERMINAL_THEMES.light.theme.background);
   assert.equal(resolveXtermTheme('auto', 'dark').background, TERMINAL_THEMES.dark.theme.background);
   assert.equal(resolveXtermTheme('auto', 'black').background, TERMINAL_THEMES.black.theme.background);
+  assert.equal(resolveXtermTheme('auto', 'tokyo-night').background, TERMINAL_THEMES['tokyo-night'].theme.background);
+  assert.equal(resolveXtermTheme('auto', 'warm-ivory').background, TERMINAL_THEMES['warm-ivory'].theme.background);
   assert.equal(resolveXtermTheme('black', 'dark').background, '#000000');
   assert.equal(resolveXtermTheme('dracula', 'light').background, TERMINAL_THEMES.dracula.theme.background);
   assert.equal(sanitizeSettings({ theme: 'black' }).theme, 'black');
+  assert.equal(sanitizeSettings({ theme: 'tokyo-night' }).theme, 'tokyo-night');
+  assert.equal(sanitizeSettings({ theme: 'warm-ivory' }).theme, 'warm-ivory');
+  assert.ok(UI_THEME_CHOICES.length >= 12);
   assert.equal(sanitizeSettings({ terminalTheme: 'invalid-theme' }).terminalTheme, 'auto');
   assert.equal(sanitizeSettings({ terminalTheme: 'tokyo-night' }).terminalTheme, 'tokyo-night');
   assert.equal(sanitizeSettings({ terminalTheme: 'black' }).terminalTheme, 'black');
