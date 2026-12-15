@@ -5,6 +5,9 @@
   "license": "MIT",
   "author": "abaz1d <abaz.my.id@gmail.com>",
   "type": "module",
+  "bin": {
+    "sidekick": "./bin/sidekick-cli.mjs"
+  },
   "engines": {
     "node": ">=22"
   },
