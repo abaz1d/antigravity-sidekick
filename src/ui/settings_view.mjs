@@ -10,11 +10,15 @@ export const DEFAULT_SETTINGS = Object.freeze({
   editorFontSize: 12,
   tabSize: 4,
   wordWrap: false,
+  autoSave: 'off',
+  previewTabs: true,
   terminalTheme: 'auto',
   // terminal.integrated.fontSize default on macOS (Menlo, line height 1)
   terminalFontSize: 12,
   terminalCursorBlink: false,
   terminalShellIntegration: true,
+  // How agent terminal commands are approved (see src/agent_policy.mjs)
+  agentTerminalMode: 'smart',
   dbQueryLimit: 100,
   autoCheckUpdates: true,
   showReloadPlugin: false,
@@ -372,6 +376,7 @@ const TERMINAL_THEME_OPTIONS = new Set(['auto', ...Object.keys(TERMINAL_THEMES)]
 const EDITOR_FONT_SIZES = new Set([12, 13, 13.5, 14, 15, 16]);
 const TERMINAL_FONT_SIZES = new Set([11, 12, 12.5, 13, 14, 15]);
 const TAB_SIZES = new Set([2, 4]);
+const AUTO_SAVE_OPTIONS = new Set(['off', 'afterDelay', 'onFocusChange']);
 const DB_LIMITS = new Set([50, 100, 200, 500]);
 
 /**
@@ -392,6 +397,8 @@ export function sanitizeSettings(raw) {
       : DEFAULT_SETTINGS.editorFontSize,
     tabSize: TAB_SIZES.has(tabSize) ? tabSize : DEFAULT_SETTINGS.tabSize,
     wordWrap: typeof src.wordWrap === 'boolean' ? src.wordWrap : DEFAULT_SETTINGS.wordWrap,
+    autoSave: AUTO_SAVE_OPTIONS.has(src.autoSave) ? src.autoSave : DEFAULT_SETTINGS.autoSave,
+    previewTabs: typeof src.previewTabs === 'boolean' ? src.previewTabs : DEFAULT_SETTINGS.previewTabs,
     terminalTheme: TERMINAL_THEME_OPTIONS.has(src.terminalTheme)
       ? src.terminalTheme
       : DEFAULT_SETTINGS.terminalTheme,
@@ -406,6 +413,9 @@ export function sanitizeSettings(raw) {
       typeof src.terminalShellIntegration === 'boolean'
         ? src.terminalShellIntegration
         : DEFAULT_SETTINGS.terminalShellIntegration,
+    agentTerminalMode: ['smart', 'strict', 'free'].includes(src.agentTerminalMode)
+      ? src.agentTerminalMode
+      : DEFAULT_SETTINGS.agentTerminalMode,
     dbQueryLimit: DB_LIMITS.has(dbQueryLimit) ? dbQueryLimit : DEFAULT_SETTINGS.dbQueryLimit,
     autoCheckUpdates:
       typeof src.autoCheckUpdates === 'boolean'
@@ -656,6 +666,23 @@ const SETTINGS_SCHEMA = [
         description: 'Wrap long lines inside the code editor (⌥Z).',
         type: 'toggle',
       },
+      {
+        key: 'autoSave',
+        label: 'Auto Save',
+        description: 'Save local files automatically. Untitled and server (SFTP) files are never auto saved.',
+        type: 'select',
+        options: [
+          { value: 'off', label: 'Off' },
+          { value: 'afterDelay', label: 'After Delay (1s)' },
+          { value: 'onFocusChange', label: 'On Focus Change' },
+        ],
+      },
+      {
+        key: 'previewTabs',
+        label: 'Preview Tabs',
+        description: 'A single click opens a file in a reusable italic tab; editing or double-click keeps it.',
+        type: 'toggle',
+      },
     ],
   },
   {
@@ -688,6 +715,18 @@ const SETTINGS_SCHEMA = [
         label: 'Cursor Blink',
         description: 'Enable blinking cursor in local terminal and SSH sessions.',
         type: 'toggle',
+      },
+      {
+        key: 'agentTerminalMode',
+        label: 'Agent Commands',
+        description:
+          'When the agent may act without asking. Smart: read-only commands such as ls, git status and git diff run directly; other commands, Docker actions and killing processes wait for you. Strict: every command waits. Free: no protection for local terminals, Docker or processes (SSH tabs still follow Smart).',
+        type: 'select',
+        options: [
+          { value: 'smart', label: 'Smart (ask for changes)' },
+          { value: 'strict', label: 'Strict (always ask)' },
+          { value: 'free', label: 'Free (never ask)' },
+        ],
       },
       {
         key: 'terminalShellIntegration',
