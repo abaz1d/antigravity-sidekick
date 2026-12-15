@@ -2755,7 +2755,8 @@ textarea:focus-visible,
     display: contents !important;
   }
 
-  .app-shell:not(.narrow-viewer) .editor-main {
+  .app-shell:not(.narrow-viewer) .editor-main,
+  .app-shell:not(.narrow-viewer) .sk-groups {
     display: none !important;
   }
 
@@ -2807,7 +2808,8 @@ textarea:focus-visible,
   display: contents;
 }
 
-.app-shell.is-narrow.narrow-sidebar .editor-main {
+.app-shell.is-narrow.narrow-sidebar .editor-main,
+.app-shell.is-narrow.narrow-sidebar .sk-groups {
   display: none;
 }
 
@@ -4289,6 +4291,7 @@ textarea:focus-visible,
 
 .api-env-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   padding: 7px 8px;
