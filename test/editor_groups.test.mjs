@@ -9,9 +9,11 @@ import {
   normalizeGroups,
   popClosed,
   rememberClosed,
+  relayoutWithTab,
   restoreGroups,
   serializeGroups,
   splitGroups,
+  splitWithTab,
   tabsInGroup,
 } from '../src/ui/editor_groups.mjs';
 
@@ -92,4 +94,36 @@ test('closed editors come back most recent first', () => {
   assert.equal(popClosed(state).relPath, 'two');
   assert.equal(popClosed(state).relPath, 'one');
   assert.ok(!popClosed(state));
+});
+
+test('a tab dropped on an edge gets its own group on that side', () => {
+  const right = make(['a', 'b', 'c'], 'c');
+  assert.equal(splitWithTab(right, 'a', 'right'), true);
+  assert.deepEqual([right.groups.dir, right.groups.focus, right.activeTabKey], ['row', 1, 'a']);
+  assert.deepEqual(keys(tabsInGroup(right, 0)), ['b', 'c']);
+
+  const top = make(['a', 'b', 'c'], 'c');
+  assert.equal(splitWithTab(top, 'b', 'top'), true);
+  assert.deepEqual([top.groups.dir, top.groups.focus], ['column', 0]);
+  assert.deepEqual(keys(tabsInGroup(top, 0)), ['b']);
+  assert.deepEqual(keys(tabsInGroup(top, 1)), ['a', 'c']);
+
+  assert.equal(splitWithTab(top, 'a', 'left'), false, 'already split');
+  assert.equal(splitWithTab(make(['a']), 'a', 'right'), false, 'a single tab has nothing to split from');
+});
+
+test('a tab dragged across an existing split re-arranges the two groups', () => {
+  const state = make(['a', 'b', 'c'], 'c');
+  splitGroups(state, 'row'); // c on the right, a and b on the left
+  assert.equal(relayoutWithTab(state, 'c', 'bottom'), true);
+  assert.deepEqual([state.groups.dir, keys(tabsInGroup(state, 0)), keys(tabsInGroup(state, 1))], ['column', ['a', 'b'], ['c']]);
+  assert.equal(state.activeTabKey, 'c');
+
+  // Dragging a tab of the upper group to the bottom swaps who is on top
+  assert.equal(relayoutWithTab(state, 'a', 'bottom'), true);
+  assert.deepEqual([keys(tabsInGroup(state, 0)), keys(tabsInGroup(state, 1))], [['c'], ['a', 'b']]);
+  assert.equal(state.activeTabKey, 'a');
+
+  assert.equal(relayoutWithTab(state, 'a', 'bottom'), false, 'nothing changes');
+  assert.equal(relayoutWithTab(make(['a', 'b']), 'a', 'top'), false, 'not split');
 });

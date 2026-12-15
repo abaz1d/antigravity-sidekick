@@ -81,6 +81,45 @@ export function splitGroups(state, dir = 'row') {
   return true;
 }
 
+/** A tab dragged to an edge of the single editor: it gets a new group on that side. */
+export function splitWithTab(state, key, side) {
+  const g = state.groups;
+  const tab = state.tabs.find((t) => t.key === key);
+  if (!tab || g.open || state.tabs.length < 2) return false;
+  state.activeTabKey = key;
+  if (!splitGroups(state, side === 'top' || side === 'bottom' ? 'column' : 'row')) return false;
+  if (side === 'left' || side === 'top') {
+    // The first group is the left / upper one
+    for (const t of state.tabs) t.group = t === tab ? 0 : 1;
+    g.focus = 0;
+  }
+  normalizeGroups(state);
+  return true;
+}
+
+/**
+ * A tab dragged to an edge of an editor that is already split: the two groups line up the other
+ * way (side by side or stacked) and the tab's group takes the dragged-to side.
+ */
+export function relayoutWithTab(state, key, side) {
+  const g = state.groups;
+  const tab = state.tabs.find((t) => t.key === key);
+  if (!g.open || !tab) return false;
+  const dir = side === 'top' || side === 'bottom' ? 'column' : 'row';
+  const wanted = side === 'left' || side === 'top' ? 0 : 1;
+  const mine = groupOf(tab);
+  if (g.dir === dir && mine === wanted) return false;
+  if (mine !== wanted) {
+    // Group 0 is always the left / upper one, so swapping places means swapping numbers
+    for (const t of state.tabs) t.group = 1 - t.group;
+    g.focus = 1 - g.focus;
+  }
+  g.dir = dir;
+  state.activeTabKey = key;
+  normalizeGroups(state);
+  return true;
+}
+
 export function joinGroups(state) {
   collapse(state);
   normalizeGroups(state);
