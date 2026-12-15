@@ -61,6 +61,40 @@ function stripAnsi(str) {
   return String(str || '').replace(ANSI_STRIP_RE, '');
 }
 
+const STREAM_IDLE_MS = 2000;
+
+/** Filters out single-keystroke terminal echoes right after user input so typing does not flicker the tab dot. */
+export function isMeaningfulSshOutput(data, { now = Date.now(), lastInputAt = 0 } = {}) {
+  if (!data || typeof data !== 'string') return false;
+  if (now - (lastInputAt || 0) < 250 && !data.includes('\n')) {
+    const visible = stripAnsi(data).trim();
+    if (visible.length <= 6) return false;
+  }
+  return true;
+}
+
+/** Tab-level activity/connection indicator for an SSH tab (shared between tab bars and tooltips). */
+export function getSshTabIndicator(tab) {
+  const panes = tab?.ssh?.panes;
+  if (!Array.isArray(panes) || panes.length === 0) return null;
+  if (panes.some((p) => p.streaming)) {
+    return { state: 'streaming', title: 'Active output in SSH session' };
+  }
+  if (panes.some((p) => p.sshState === 'connecting')) {
+    return { state: 'connecting', title: 'Connecting to SSH host…' };
+  }
+  if (tab.ssh.unread) {
+    return { state: 'unread', title: 'New output in SSH session' };
+  }
+  if (panes.every((p) => !p.alive || p.sshState === 'failed' || p.sshState === 'disconnected')) {
+    if (panes.some((p) => p.sshState === 'failed')) {
+      return { state: 'failed', title: 'SSH connection failed' };
+    }
+    return { state: 'disconnected', title: 'SSH session disconnected' };
+  }
+  return null;
+}
+
 export function createSshTabController({
   callTool,
   showToast,
@@ -72,6 +106,7 @@ export function createSshTabController({
   closeWorkbenchTab,
   getAllSshTabs,
   getActiveTab,
+  isTabVisible,
   rerenderChrome,
   onHostsUpdated,
   getSettings,
@@ -137,6 +172,7 @@ export function createSshTabController({
 
   function writeToPane(pane, data) {
     if (!pane?.alive || !pane.sessionId || !data) return;
+    pane.lastInputAt = Date.now();
     if (pane.ws && pane.ws.readyState === WebSocket.OPEN) {
       pane.ws.send(JSON.stringify({ type: 'input', data }));
     } else {
@@ -148,7 +184,46 @@ export function createSshTabController({
     }
   }
 
+  function syncTabIndicator(tab) {
+    if (!tab?.ssh) return;
+    const nextKey = getSshTabIndicator(tab)?.state || 'idle';
+    if (tab.ssh.lastIndicatorKey === nextKey) return;
+    tab.ssh.lastIndicatorKey = nextKey;
+    rerenderChrome?.();
+  }
+
+  function clearPaneStreaming(pane) {
+    if (pane.streamTimer) {
+      clearTimeout(pane.streamTimer);
+      pane.streamTimer = null;
+    }
+    pane.streaming = false;
+  }
+
+  function notePaneOutput(tab, pane, data) {
+    if (!tab?.ssh || !pane?.alive || pane.sshState !== 'connected') return;
+    const now = Date.now();
+    if (!isMeaningfulSshOutput(data, { now, lastInputAt: pane.lastInputAt })) return;
+    pane.streaming = true;
+    if (pane.streamTimer) clearTimeout(pane.streamTimer);
+    pane.streamTimer = setTimeout(() => {
+      pane.streamTimer = null;
+      pane.streaming = false;
+      syncTabIndicator(tab);
+    }, STREAM_IDLE_MS);
+    const visible = isTabVisible ? isTabVisible(tab) : getActiveTab?.() === tab;
+    if (!visible) tab.ssh.unread = true;
+    syncTabIndicator(tab);
+  }
+
+  function clearTabUnread(tab) {
+    if (!tab?.ssh?.unread) return;
+    tab.ssh.unread = false;
+    tab.ssh.lastIndicatorKey = getSshTabIndicator(tab)?.state || 'idle';
+  }
+
   function stopPaneTransport(pane) {
+    clearPaneStreaming(pane);
     if (pane.wsFallbackTimer) {
       clearTimeout(pane.wsFallbackTimer);
       pane.wsFallbackTimer = null;
@@ -749,6 +824,7 @@ export function createSshTabController({
         scheduleFit(tab);
         pane.term.focus();
       }
+      if (tab?.ssh) tab.ssh.lastIndicatorKey = getSshTabIndicator(tab)?.state || 'idle';
       rerenderChrome?.();
     }
   }
@@ -760,6 +836,7 @@ export function createSshTabController({
     const pollOnce = async () => {
       if (!pane.sessionId || pane.transport !== 'ipc') return;
       try {
+        const hadCursor = pane.cursor > 0;
         const res = await callTool('sidekick_term_io', {
           action: 'poll',
           sessionId: pane.sessionId,
@@ -774,9 +851,14 @@ export function createSshTabController({
           idleTicks = Math.min(idleTicks + 1, 10);
         }
         applySshStateUpdate(tab, pane, res);
+        if (res.data && hadCursor) {
+          notePaneOutput(tab, pane, res.data);
+        }
         if (!res.alive && pane.alive) {
           pane.alive = false;
           pane.exitCode = res.exitCode ?? 0;
+          clearPaneStreaming(pane);
+          if (tab?.ssh) tab.ssh.lastIndicatorKey = getSshTabIndicator(tab)?.state || 'idle';
           hidePopup(pane);
           stopPaneTransport(pane);
           renderPaneOverlay(tab, pane);
@@ -832,12 +914,15 @@ export function createSshTabController({
             if (msg.data) {
               pane.term.write(msg.data);
               inspectOutputForPrompts(pane, msg.data);
+              if (msg.type === 'data') notePaneOutput(tab, pane, msg.data);
             }
           } else if (msg.type === 'ssh_state') {
             applySshStateUpdate(tab, pane, msg);
           } else if (msg.type === 'exit') {
             pane.alive = false;
             pane.exitCode = msg.exitCode ?? 0;
+            clearPaneStreaming(pane);
+            if (tab?.ssh) tab.ssh.lastIndicatorKey = getSshTabIndicator(tab)?.state || 'idle';
             hidePopup(pane);
             renderPaneOverlay(tab, pane);
             rerenderChrome?.();
@@ -872,6 +957,8 @@ export function createSshTabController({
     pane.sshError = null;
     pane.alive = true;
     pane.exitCode = null;
+    clearPaneStreaming(pane);
+    pane.lastInputAt = 0;
     pane.cursor = 0;
     pane.cmdBuf = '';
     pane.tailBuf = '';
@@ -885,6 +972,7 @@ export function createSshTabController({
     ];
     hidePopup(pane);
     renderPaneOverlay(tab, pane);
+    if (tab?.ssh) tab.ssh.lastIndicatorKey = getSshTabIndicator(tab)?.state || 'idle';
     rerenderChrome?.();
 
     try {
@@ -990,6 +1078,9 @@ export function createSshTabController({
       ws: null,
       pollTimer: null,
       cursor: 0,
+      streaming: false,
+      streamTimer: null,
+      lastInputAt: 0,
       sshState: 'connecting',
       sshError: null,
       connLogs: [],
@@ -1195,6 +1286,8 @@ export function createSshTabController({
       rootEl,
       customName,
       renaming: false,
+      unread: false,
+      lastIndicatorKey: null,
     };
     const tab = openSshTabInWorkbench(host, sshStateObj);
     const pane = createPane(tab, host);
@@ -1230,6 +1323,7 @@ export function createSshTabController({
   }
 
   function renderSshTabBody(tab, body) {
+    clearTabUnread(tab);
     body.classList.add('ssh-mode');
     if (!tab?.ssh?.rootEl) return;
     if (tab.ssh.rootEl.parentElement !== body) {
@@ -1362,6 +1456,7 @@ export function createSshTabController({
     applySettings,
     openFind: () => findCtrl.open(),
     getTabStatusSummary,
+    clearTabUnread,
     copyActivePane: (tab) => {
       const panes = tab?.ssh?.panes || [];
       const active = panes.find((p) => p.id === tab.ssh.activePaneId) || panes[0];

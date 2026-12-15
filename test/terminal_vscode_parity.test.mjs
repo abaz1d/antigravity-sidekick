@@ -352,4 +352,30 @@ test('terminal tabs, keybindings and xterm options follow VS Code', async () => 
   assert.equal(opts.cursorInactiveStyle, 'outline');
   assert.equal(opts.wordSeparator, " ()[]{}',\"`─‘’“”|");
   assert.equal(m.vscodeXtermOptions({ terminalFontSize: 14 }, { mac: true }).fontSize, 14);
+
+  // Local terminal running indicator helpers
+  assert.equal(m.isTerminalCommandRunning({ alive: true, processTitle: 'zsh', commandRunning: false }), false);
+  assert.equal(m.isTerminalCommandRunning({ alive: true, processTitle: 'node', commandRunning: false }), true);
+  assert.equal(m.isTerminalCommandRunning({ alive: true, processTitle: 'zsh', commandRunning: true, runningCommand: 'npm test' }), true);
+  assert.equal(m.isTerminalCommandRunning({ alive: false, processTitle: 'node', commandRunning: true }), false);
+  assert.equal(m.terminalRunningTitle({ alive: true, processTitle: 'zsh', commandRunning: true, runningCommand: 'npm test' }), 'Running: npm test');
+  assert.equal(m.terminalRunningTitle({ alive: true, processTitle: 'vite', commandRunning: false }), 'Running: vite');
+});
+
+test('SSH tab activity indicator filters echoes and prioritizes connection/streaming/unread states', async () => {
+  const ssh = await loadUiModule('src/ui/ssh_tab.mjs');
+  const t0 = 1_000_000;
+  // Typing echo shortly after user input is ignored
+  assert.equal(ssh.isMeaningfulSshOutput('a', { now: t0 + 50, lastInputAt: t0 }), false);
+  assert.equal(ssh.isMeaningfulSshOutput('\x1b[Kls', { now: t0 + 50, lastInputAt: t0 }), false);
+  // Output with newline, long chunk, or output long after input is meaningful
+  assert.equal(ssh.isMeaningfulSshOutput('a', { now: t0 + 500, lastInputAt: t0 }), true);
+  assert.equal(ssh.isMeaningfulSshOutput('[vite-plugin-svelte] building...\n', { now: t0 + 40, lastInputAt: t0 }), true);
+
+  assert.equal(ssh.getSshTabIndicator({ ssh: { unread: false, panes: [{ alive: true, sshState: 'connected', streaming: false }] } }), null);
+  assert.equal(ssh.getSshTabIndicator({ ssh: { unread: true, panes: [{ alive: true, sshState: 'connected', streaming: true }] } }).state, 'streaming');
+  assert.equal(ssh.getSshTabIndicator({ ssh: { unread: false, panes: [{ alive: true, sshState: 'connecting', streaming: false }] } }).state, 'connecting');
+  assert.equal(ssh.getSshTabIndicator({ ssh: { unread: true, panes: [{ alive: true, sshState: 'connected', streaming: false }] } }).state, 'unread');
+  assert.equal(ssh.getSshTabIndicator({ ssh: { unread: false, panes: [{ alive: false, sshState: 'disconnected', streaming: false }] } }).state, 'disconnected');
+  assert.equal(ssh.getSshTabIndicator({ ssh: { unread: false, panes: [{ alive: false, sshState: 'failed', streaming: false }] } }).state, 'failed');
 });
