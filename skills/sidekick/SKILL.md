@@ -29,7 +29,7 @@ Use the `open_sidekick` MCP tool (server `sidekick_sidekick`) to open or update 
 - `sidekick_ssh_tunnel`: list, start, or stop SSH port-forwarding tunnels configured on saved hosts.
 - `sidekick_sftp_inspect`: read-only SFTP connect/browse/read remote files using saved SSH hosts.
 - `sidekick_services_inspect`: read-only inspection of workspace tasks, listening TCP ports, Docker containers/logs, system CPU/RAM/disk/battery, and Antigravity AI quota/usage.
-- `sidekick_services_action`: start/stop/restart Docker containers or terminate a listening port PID (requires `confirmed: true` after user approval).
+- `sidekick_services_action`: start/stop/restart Docker containers or terminate a listening port PID; the call may wait for the user to approve it in the Sidekick panel; if it is rejected or times out, do not do it another way.
 - `sidekick_git_inspect`: read-only Git branches, paginated commit log, commit details/files, stashes, line blame, and remote URLs.
 - `sidekick_terminal`: open/focus Terminal Drawer tabs, run commands or workspace tasks, list sessions, send input, read logs, or close a specific session.
 
