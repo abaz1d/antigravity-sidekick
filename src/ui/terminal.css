@@ -2,19 +2,20 @@
 /* Values from workbench.desktop.main.css (terminal contrib) of Antigravity IDE */
 
 .terminal-drawer {
-  --sk-term-deco-success: #1b81a8;
-  --sk-term-deco-error: #f14c4c;
-  --sk-term-deco-default: #ffffff40;
-  --sk-term-sticky-hover: #2a2d2e;
-  --sk-term-scroll-shadow: #000000;
+  --sk-term-deco-success: #3b82f6;
+  --sk-term-deco-error: #f87171;
+  --sk-term-deco-default: rgba(255, 255, 255, 0.28);
+  --sk-term-sticky-hover: #1d2128;
+  --sk-term-scroll-shadow: #090a0d;
 }
 
-[data-theme='light'] .terminal-drawer {
-  --sk-term-deco-success: #2090d3;
-  --sk-term-deco-error: #e51400;
-  --sk-term-deco-default: #00000040;
-  --sk-term-sticky-hover: #f0f0f0;
-  --sk-term-scroll-shadow: #dddddd;
+[data-theme='light'] .terminal-drawer,
+[data-theme-mode='light'] .terminal-drawer {
+  --sk-term-deco-success: #2563eb;
+  --sk-term-deco-error: #dc2626;
+  --sk-term-deco-default: rgba(15, 23, 42, 0.28);
+  --sk-term-sticky-hover: #e7e9ef;
+  --sk-term-scroll-shadow: #e2e5eb;
 }
 
 /* Terminal area takes the panel background, like terminal.background → panel.background */

@@ -5705,7 +5705,6 @@ textarea {
   padding-left: 4px;
 }
 
-/* Panel tabs (PROBLEMS · OUTPUT · TERMINAL) */
 .db-viewtab {
   position: relative;
   display: inline-flex;
@@ -5713,8 +5712,8 @@ textarea {
   gap: 6px;
   padding: 0 10px;
   font-size: 11px;
-  font-weight: 400;
-  letter-spacing: 0.04em;
+  font-weight: 600;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--sk-text-muted);
 }
@@ -5733,20 +5732,22 @@ textarea {
   left: 10px;
   right: 10px;
   bottom: 0;
-  height: 1px;
+  height: 2px;
   background: var(--sk-tab-active-border);
 }
 
 .db-count {
   min-width: 18px;
   height: 16px;
-  padding: 0 5px;
-  border-radius: 8px;
+  padding: 0 6px;
+  border-radius: 999px;
   background: var(--sk-count-badge-bg);
   color: var(--sk-count-badge-fg);
-  font-size: 11px;
+  font-size: 10.5px;
+  font-weight: 600;
   line-height: 16px;
   letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
   text-align: center;
 }
 
@@ -6015,10 +6016,10 @@ textarea {
   position: sticky;
   top: 0;
   z-index: 2;
-  height: 24px;
+  height: 28px;
   padding: 0;
-  background: var(--sk-editor-bg);
-  color: var(--sk-text);
+  background: var(--sk-sidebar-bg);
+  color: var(--sk-text-bright);
   font-family: var(--sk-font-sans);
   font-size: 12px;
   font-weight: 600;
@@ -6038,11 +6039,11 @@ textarea {
   display: flex;
   align-items: center;
   width: 100%;
-  height: 24px;
+  height: 28px;
   padding: 0 10px;
   font-weight: 600;
   text-align: left;
-  color: var(--sk-text);
+  color: var(--sk-text-bright);
   cursor: pointer;
 }
 
@@ -6116,8 +6117,10 @@ thead .db-rownum-col {
 }
 
 .db-grid tbody tr.is-row-selected td.db-rownum-col {
+  background: color-mix(in srgb, var(--sk-focus) 14%, var(--sk-list-inactive-bg));
   color: var(--sk-text-bright) !important;
-  box-shadow: inset 2px 0 0 var(--sk-focus), inset -1px 0 0 var(--sk-border);
+  font-weight: 600;
+  box-shadow: inset -1px 0 0 var(--sk-border);
 }
 
 .db-rowsel-all {
@@ -6239,14 +6242,14 @@ thead .db-rownum-col {
 .db-inspector-edit-input {
   flex: 1;
   min-width: 100px;
-  height: 24px;
-  padding: 0 6px;
+  height: 26px;
+  padding: 0 8px;
   font-family: var(--sk-font-mono);
   font-size: 12px;
   color: var(--sk-text-bright);
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-input-border);
-  border-radius: 2px;
+  border-radius: 5px;
   outline: none;
 }
 
@@ -7580,11 +7583,11 @@ select.db-field-input {
 
 .svc-filter-input {
   width: 100%;
-  padding: 5px 8px;
+  padding: 5px 9px;
   background: var(--sk-input-bg);
   color: var(--sk-text-bright);
   border: 1px solid var(--sk-input-border);
-  border-radius: 3px;
+  border-radius: 5px;
   font-size: 12.5px;
 }
 
@@ -7646,8 +7649,9 @@ select.db-field-input {
 
 .svc-port-badge {
   font-family: var(--sk-font-mono);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--sk-diff-hunk-fg);
   flex-shrink: 0;
 }
@@ -7768,11 +7772,23 @@ select.db-field-input {
 .svc-empty {
   padding: 10px 12px;
   font-size: 12.5px;
+  line-height: 1.5;
   color: var(--sk-text-muted);
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
+}
+
+.svc-empty > .svc-chips,
+.svc-empty > .btn-sm {
+  margin-top: 8px;
+}
+
+.svc-empty code {
+  font-family: var(--sk-font-mono);
+  font-size: 11.5px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--sk-input-bg);
+  border: 1px solid var(--sk-border);
+  color: var(--sk-text);
 }
 
 .svc-confirm {
@@ -7780,7 +7796,7 @@ select.db-field-input {
   padding: 8px 10px;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-git-deleted);
-  border-radius: 4px;
+  border-radius: 6px;
   font-size: 12px;
   color: var(--sk-text-bright);
   display: flex;
@@ -7900,7 +7916,7 @@ select.db-field-input {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  background: #2b2b2b;
+  background: var(--sk-sidebar-bg);
   display: flex;
   flex-direction: column;
 }
@@ -7914,7 +7930,7 @@ select.db-field-input {
   width: 100%;
   min-height: 0;
   border: 0;
-  background: #2b2b2b;
+  background: var(--sk-sidebar-bg);
 }
 
 /* .docx rendered in-process (docx-preview): white pages on the dark stage, scrollable both ways */
@@ -7945,7 +7961,7 @@ select.db-field-input {
   gap: 4px;
   padding: 6px 10px;
   border-top: 1px solid var(--sk-border);
-  background: var(--sk-bg-panel);
+  background: var(--sk-panel-bg);
   overflow-x: auto;
   flex-shrink: 0;
 }
@@ -9533,12 +9549,12 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
    Database manager: structure view, staged edits, query editor, history, Redis info, MongoDB views
    ===================================================================================================== */
 .db-env-tag.is-production {
-  color: #fff;
-  background: #a1260d;
-  border-color: #a1260d;
+  color: #ffffff;
+  background: #dc2626;
+  border-color: #dc2626;
 }
 .db-env-tag.is-staging {
-  color: #1f1f1f;
+  color: #111214;
   background: var(--sk-warning-fg);
   border-color: var(--sk-warning-fg);
 }
@@ -9548,7 +9564,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   border-color: currentColor;
 }
 .db-conn-row.is-production {
-  box-shadow: inset 2px 0 0 #c72e0f;
+  background: color-mix(in srgb, var(--sk-error-fg) 6%, transparent);
 }
 .db-ro-badge {
   display: inline-flex;
@@ -9704,8 +9720,8 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   background: var(--sk-git-modified);
 }
 .db-grid td.db-cell.is-dirty {
-  background: var(--sk-modified-bar);
-  box-shadow: inset 2px 0 0 var(--sk-git-modified);
+  background: color-mix(in srgb, var(--sk-warning-fg) 18%, transparent);
+  color: var(--sk-text-bright);
 }
 
 /* Query editor + history layout */
@@ -10388,7 +10404,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   height: 100%;
   width: 0;
   border-radius: 3px;
-  background: var(--sk-focus, #0078d4);
+  background: var(--sk-focus, #3b82f6);
   transition: width 0.4s ease;
 }
 .sys-bar > i.sys-warn {
@@ -10467,7 +10483,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   flex-shrink: 0;
 }
 .status-sys-svg .sys-qring-track {
-  stroke: rgba(255, 255, 255, 0.22);
+  stroke: color-mix(in srgb, var(--sk-text-muted) 42%, transparent);
   stroke-width: 2.2;
 }
 .status-sys-svg .sys-qring-fill {
@@ -10509,7 +10525,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 .ai-scan {
   padding-left: 0;
-  color: var(--sk-focus, #0078d4);
+  color: var(--sk-focus, #3b82f6);
 }
 .ai-chart {
   display: flex;
@@ -10524,7 +10540,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   background: var(--sk-border-strong, #3c3c3c);
 }
 .ai-chart > i.on {
-  background: var(--sk-focus, #0078d4);
+  background: var(--sk-focus, #3b82f6);
 }
 .ai-global,
 .ai-note {
@@ -10884,25 +10900,25 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 
 .db-erd-stage[data-erd-theme='light'] {
-  --sk-editor-bg: #ffffff;
-  --sk-sidebar-bg: #f8f8f8;
-  --sk-border-strong: #cecece;
-  --sk-text: #3b3b3b;
-  --sk-text-bright: #1f1f1f;
-  --sk-text-muted: #616161;
-  --sk-focus: #005fb8;
-  --sk-diff-hunk-fg: #0550ae;
+  --sk-editor-bg: #f4f5f7;
+  --sk-sidebar-bg: #eceef2;
+  --sk-border-strong: #cbd1dc;
+  --sk-text: #27272a;
+  --sk-text-bright: #09090b;
+  --sk-text-muted: #525866;
+  --sk-focus: #2563eb;
+  --sk-diff-hunk-fg: #1d4ed8;
 }
 
 .db-erd-stage[data-erd-theme='dark'] {
-  --sk-editor-bg: #1f1f1f;
-  --sk-sidebar-bg: #181818;
-  --sk-border-strong: #3c3c3c;
-  --sk-text: #cccccc;
-  --sk-text-bright: #ffffff;
-  --sk-text-muted: #9d9d9d;
-  --sk-focus: #0078d4;
-  --sk-diff-hunk-fg: #79c0ff;
+  --sk-editor-bg: #111214;
+  --sk-sidebar-bg: #16181c;
+  --sk-border-strong: #313640;
+  --sk-text: #d4d4d8;
+  --sk-text-bright: #fafafa;
+  --sk-text-muted: #939aa6;
+  --sk-focus: #3b82f6;
+  --sk-diff-hunk-fg: #93c5fd;
 }
 
 .db-erd-stage [data-erd-table] {
