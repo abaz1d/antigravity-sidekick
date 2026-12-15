@@ -190,6 +190,7 @@ export function boot(monaco, assets) {
       .join('')}}`;
   }
   let currentKind = 'dark';
+  const customThemes = new Set();
   const grammarCache = new Map();
   const tmThemes = {};
   for (const kind of THEME_KINDS) {
@@ -324,7 +325,29 @@ export function boot(monaco, assets) {
       registry.setTheme(tmThemes[currentKind]);
       colorMap = registry.getColorMap();
     }
-    monaco.editor.setTheme(`sk-${currentKind}`);
+    let monacoTheme = `sk-${currentKind}`;
+    const skBg =
+      typeof document !== 'undefined'
+        ? getComputedStyle(document.documentElement).getPropertyValue('--sk-editor-bg').trim()
+        : '';
+    const baseBg = assets.themes[currentKind]?.colors?.['editor.background'] || '';
+    if (/^#[0-9a-fA-F]{6}$/.test(skBg) && skBg.toLowerCase() !== baseBg.toLowerCase()) {
+      monacoTheme = `sk-${currentKind}-${skBg.slice(1).toLowerCase()}`;
+      if (!customThemes.has(monacoTheme)) {
+        const patchedTheme = {
+          ...assets.themes[currentKind],
+          colors: {
+            ...assets.themes[currentKind].colors,
+            'editor.background': skBg,
+            'minimap.background': skBg,
+            'editorGutter.background': skBg,
+          },
+        };
+        monaco.editor.defineTheme(monacoTheme, toMonacoTheme(patchedTheme, colorMap));
+        customThemes.add(monacoTheme);
+      }
+    }
+    monaco.editor.setTheme(monacoTheme);
     writeThemeVars(currentKind);
     metaCache.clear();
     // Re-register so open models re-tokenize with the new colors
