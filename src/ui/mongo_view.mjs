@@ -912,16 +912,9 @@ export function createMongoView(deps) {
     else if (view === 'schema') main += renderSchemaView(db);
     else if (view === 'indexes') main += renderIndexesView(db, ro);
 
-    // Keep scroll position of the document list across re-renders
-    const prevScroll = body.querySelector('.mg-docs, .mg-table-wrap');
-    const keep = body.dataset.mgSig === `${tab.key}:${view}:${db.docView}:${db.offset}` && prevScroll ? { top: prevScroll.scrollTop, left: prevScroll.scrollLeft } : null;
+    body.dataset.scrollScope = `${tab.key}|${view}|${db.docView}`;
+    body.dataset.scrollPage = JSON.stringify([db.offset, db.limit, db.query || '']);
     body.innerHTML = `${toolbar}${main}`;
-    body.dataset.mgSig = `${tab.key}:${view}:${db.docView}:${db.offset}`;
-    const nextScroll = body.querySelector('.mg-docs, .mg-table-wrap');
-    if (keep && nextScroll) {
-      nextScroll.scrollTop = keep.top;
-      nextScroll.scrollLeft = keep.left;
-    }
     wireCollectionTab(tab, body, db, res, ro);
   }
 
@@ -1787,8 +1780,8 @@ export function createMongoView(deps) {
       </div>`;
     }
     const edHeight = q.editorHeight || 150;
-    const prev = body.querySelector('.mg-docs, .mg-table-wrap');
-    const keep = body.__mgShellRes === res && prev ? { top: prev.scrollTop, left: prev.scrollLeft } : null;
+    body.dataset.scrollScope = `${tab.key}|mongo-shell`;
+    body.dataset.scrollPage = res?.statement || q.resultSql || '';
     body.innerHTML = `
       <div class="db-toolbar">
         <div class="db-toolbar-group">
@@ -1824,12 +1817,6 @@ export function createMongoView(deps) {
         </div>
         ${q.sidePanel === 'history' ? renderHistoryPanelHtml(q) : ''}
       </div>`;
-    body.__mgShellRes = res;
-    const next = body.querySelector('.mg-docs, .mg-table-wrap');
-    if (keep && next) {
-      next.scrollTop = keep.top;
-      next.scrollLeft = keep.left;
-    }
     mountQueryEditor(tab, body.querySelector('#dbSqlEditorSlot'), {
       placeholder: 'db.collection.find({ field: "value" }).limit(20)',
       onRun: () => runQueryTab(tab, { mode: 'statement' }),
