@@ -56,6 +56,34 @@ export function splitPrefix(index, length) {
   return index === length - 1 ? '└' : '├';
 }
 
+const IDLE_SHELL_NAMES = new Set([
+  'zsh', 'bash', 'sh', 'fish', 'nu', 'pwsh', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'login',
+]);
+
+/** True when a live terminal session is actively running a command (via OSC 633 or non-shell foreground process). */
+export function isTerminalCommandRunning(session) {
+  if (!session || session.alive === false) return false;
+  if (session.commandRunning) return true;
+  const proc = String(session.processTitle || '').trim().toLowerCase();
+  if (!proc) return false;
+  return !IDLE_SHELL_NAMES.has(proc);
+}
+
+export function terminalRunningTitle(session) {
+  if (!isTerminalCommandRunning(session)) return '';
+  if (session.runningCommand) return `Running: ${session.runningCommand}`;
+  if (session.processTitle && !IDLE_SHELL_NAMES.has(String(session.processTitle).trim().toLowerCase())) {
+    return `Running: ${session.processTitle}`;
+  }
+  return 'Command running';
+}
+
+function runningIndicatorHtml(session) {
+  const tip = terminalRunningTitle(session);
+  if (!tip) return '';
+  return `<span class="term-running-dot" title="${esc(tip)}" aria-label="${esc(tip)}"></span>`;
+}
+
 /** The tab title VS Code shows: custom agent/task title if set, else foreground process ("node", "vim"), else shell name. */
 export function terminalLabel(session) {
   if (session?.customTitle && session?.title) return session.title;
@@ -192,6 +220,39 @@ export function createTerminalController({
   let controlWsConnected = false;
   let lastAgentEventSeq = 0;
   let agentEventQueue = Promise.resolve();
+  let openingCount = 0;
+  const beginOpening = () => {
+    openingCount++;
+    termState.opening = true;
+  };
+  const endOpening = () => {
+    openingCount = Math.max(0, openingCount - 1);
+    termState.opening = openingCount > 0;
+  };
+  let listMenuOpen = false;
+  let listMenuToken = 0;
+  let closeActiveListMenu = null;
+
+  function closeListMenu() {
+    listMenuToken++;
+    listMenuOpen = false;
+    const close = closeActiveListMenu;
+    closeActiveListMenu = null;
+    close?.();
+  }
+
+  function openListMenu(btn) {
+    if (!openContextMenu || !btn) return;
+    const token = ++listMenuToken;
+    listMenuOpen = true;
+    closeActiveListMenu = openContextMenu(btn, termListMenuItems(), {
+      onClose: () => {
+        if (listMenuToken !== token) return;
+        listMenuOpen = false;
+        closeActiveListMenu = null;
+      },
+    });
+  }
 
   const findCtrl = createTerminalFindController({
     getContainer: () => $('termViewport'),
@@ -357,15 +418,22 @@ export function createTerminalController({
           const isActive = s.id === termState.activeSessionId;
           const prefix = splitPrefix(i, splitLen);
           const label = terminalLabel(s);
-          const statusTitle = s.alive ? '' : ` (Exited ${s.exitCode ?? 0})`;
+          const runningTip = terminalRunningTitle(s);
+          const statusTitle = s.alive ? (runningTip ? `\n${runningTip}` : '') : ` (Exited ${s.exitCode ?? 0})`;
           rows.push(`
-            <div class="term-tree-row ${isActive ? 'active' : ''} ${s.alive ? '' : 'exited'}"
+            <div class="term-tree-row ${isActive ? 'active' : ''} ${s.alive ? '' : 'exited'} ${runningTip ? 'is-running' : ''}"
               role="button" tabindex="0"
               data-term-select="${esc(s.id)}"
               title="${esc(label)}${s.cwd ? `\n${esc(s.cwd)}` : ''}${statusTitle}">
               ${prefix ? `<span class="term-tree-prefix" aria-hidden="true">${prefix}</span>` : ''}
               <span class="term-tree-icon">${TERM_ICONS.prompt}</span>
-              <span class="term-tree-title">${esc(label)}</span>
+              ${
+                termState.renamingId === s.id
+                  ? `<input type="text" class="term-rename-input" data-term-rename="${esc(s.id)}" value="${esc(termState.renameValue)}" maxlength="60" aria-label="Terminal name" spellcheck="false" />`
+                  : `<span class="term-tree-title">${esc(label)}</span>`
+              }
+              ${runningIndicatorHtml(s)}
+              ${agentBadge(s)}
               ${s.subLabel ? `<span class="term-tree-sub">${esc(s.subLabel)}</span>` : ''}
               <span class="row-actions">
                 <button type="button" class="row-action-btn" data-term-split-id="${esc(s.id)}" title="Split Terminal (${IS_MAC ? '⌘\\' : 'Ctrl+Shift+5'})" aria-label="Split ${esc(label)}">${TERM_ICONS.split}</button>
@@ -375,7 +443,11 @@ export function createTerminalController({
           `);
         }
       }
-      sidebarEl.innerHTML = rows.join('');
+      // Keep the rows while a name is being typed, so output or title events don't eat the input
+      if (!(termState.renamingId && sidebarEl.querySelector('[data-term-rename]'))) {
+        sidebarEl.innerHTML = rows.join('');
+        bindRenameInput(sidebarEl);
+      }
     }
 
     // Narrow viewports / collapsed sidebar: one dropdown button for the active terminal
@@ -387,10 +459,17 @@ export function createTerminalController({
         ? `
           <button type="button" class="term-compact-tab term-list-dropdown active" data-term-list-toggle aria-haspopup="menu" title="Show all terminals (${total})">
             <span class="term-list-label">${esc(label)}</span>
+            ${runningIndicatorHtml(activeSession)}
+            ${agentBadge(activeSession)}
             <span class="codicon codicon-chevron-down" aria-hidden="true"></span>
           </button>
         `
         : '';
+      if (listMenuOpen) {
+        const toggleBtn = termState.open && total > 0 ? compactEl.querySelector('[data-term-list-toggle]') : null;
+        if (toggleBtn) openListMenu(toggleBtn);
+        else closeListMenu();
+      }
     }
 
     // Manage honest empty state when drawer has no sessions
@@ -436,7 +515,7 @@ export function createTerminalController({
       }
       if (focus) {
         const focused = findSessionAndGroup(termState.activeSessionId)?.session;
-        focused?.xterm.focus();
+        if (!termState.renamingId && !listMenuOpen) focused?.xterm.focus(); // never steal focus from the rename input or open dropdown
       }
     });
   }
@@ -588,6 +667,8 @@ export function createTerminalController({
     if (!session.alive) return;
     session.alive = false;
     session.exitCode = exitCode;
+    session.commandRunning = false;
+    session.runningCommand = '';
     clearTimeout(session.pollTimer);
     session.pollTimer = null;
     session.xterm.write(`\r\n\x1b[2m[Process exited with code ${exitCode}]\x1b[0m\r\n`);
@@ -720,7 +801,7 @@ export function createTerminalController({
   } = {}) {
     const prevOpen = termState.open;
     if (open && !attachOnly) termState.open = true;
-    termState.opening = true;
+    beginOpening();
     renderDrawerChrome();
 
     const targetGroup = split
@@ -764,7 +845,7 @@ export function createTerminalController({
           termState.activeGroupId = pair.group.id;
           termState.activeSessionId = mounted.id;
         }
-        termState.opening = false;
+        endOpening();
         if (open) termState.open = true;
         renderDrawerChrome();
         if (termState.open) scheduleFitActive({ focus: open });
@@ -818,7 +899,7 @@ export function createTerminalController({
         termState.activeGroupId = alreadyMounted.group.id;
         termState.activeSessionId = existing.id;
         if (open) termState.open = true;
-        termState.opening = false;
+        endOpening();
         existing.alive = res.alive !== false;
         if (!existing.ws || existing.ws.readyState !== WebSocket.OPEN) {
           attachWebSocket(existing, res.wsUrl, existing.cursor);
@@ -873,6 +954,7 @@ export function createTerminalController({
         pendingInput: '',
         flushTimer: null,
         recovering: false,
+        agentAccess: Boolean(res.agentAccess),
         disposed: false,
         // a stand-in terminal opened only because no saved layout was known yet; the user has not used it
         autoDefault: Boolean(autoDefault),
@@ -913,6 +995,13 @@ export function createTerminalController({
           session.subLabel = shortPathName(clean);
           renderDrawerChrome();
         },
+        onRunningChange: (running, cmdLine) => {
+          if (session.kind !== 'local') return;
+          if (session.commandRunning === running && session.runningCommand === cmdLine) return;
+          session.commandRunning = running;
+          session.runningCommand = cmdLine;
+          renderDrawerChrome();
+        },
         openMenu: openContextMenu ? (e, items) => openContextMenu(e, items) : null,
         writeInput: (txt) => writeToSession(session, txt),
         copyText: (txt) => copyPlainText(txt),
@@ -927,14 +1016,14 @@ export function createTerminalController({
             termState.activeSessionId = session.id;
             renderDrawerChrome();
           }
-          openContextMenu(
-            e,
-            buildTerminalContextMenuItems({
+          openContextMenu(e, [
+            ...buildTerminalContextMenuItems({
               term: xterm,
               onPaste: (txt) => writeToSession(session, txt),
               showToast,
             }),
-          );
+            ...agentAccessMenuItems(session),
+          ]);
         };
       }
 
@@ -986,7 +1075,7 @@ export function createTerminalController({
 
       termState.activeSessionId = session.id;
       if (open) termState.open = true;
-      termState.opening = false;
+      endOpening();
       renderDrawerChrome();
 
       attachWebSocket(session, res.wsUrl, 0);
@@ -994,7 +1083,7 @@ export function createTerminalController({
       flushQueuedRemoteSync();
       return session;
     } catch (err) {
-      termState.opening = false;
+      endOpening();
       const msg = String(err?.message || err || 'Unknown error');
       if (attachOnly && (isSessionClosedError(err) || isSessionNotFoundError(err))) {
         if (termState.groups.length === 0) termState.open = prevOpen;
@@ -1025,6 +1114,8 @@ export function createTerminalController({
     session.disposed = true;
     clearTimeout(session.pollTimer);
     clearTimeout(session.flushTimer);
+    clearTimeout(session.wsFallbackTimer);
+    session.wsFallbackTimer = null;
     try {
       session.ws?.close();
     } catch {}
@@ -1143,10 +1234,14 @@ export function createTerminalController({
 
       const sameId = res.sessionId === session.id;
       session.id = res.sessionId;
+      // A respawned PTY starts without agent access, like any new tab
+      if (!sameId) session.agentAccess = false;
       session.cwd = res.cwd || session.cwd;
       session.projectRoot = normPath(res.projectRoot || wsRoot || session.projectRoot);
       session.alive = true;
       session.exitCode = null;
+      session.commandRunning = false;
+      session.runningCommand = '';
       session.transport = 'connecting';
       if (!sameId) {
         session.cursor = 0;
@@ -1171,6 +1266,43 @@ export function createTerminalController({
       session.recovering = false;
     }
   }
+
+  function applyAgentAccess(sessionId, allow) {
+    const found = findSessionAndGroup(sessionId);
+    if (!found || Boolean(found.session.agentAccess) === Boolean(allow)) return;
+    found.session.agentAccess = Boolean(allow);
+    renderDrawerChrome();
+  }
+
+  /** Approvals and per-tab agent access as reported by a `list` call. */
+  function applyAgentState(res) {
+    if (Array.isArray(res?.approvals)) onApprovals?.(res.approvals);
+    for (const s of res?.sessions || []) {
+      if (s.kind === 'ssh') applyAgentAccess(s.sessionId, s.agentAccess);
+    }
+  }
+
+  async function toggleAgentAccess(session) {
+    const allow = !session.agentAccess;
+    try {
+      await callTool('sidekick_term_io', { action: 'agent_access', sessionId: session.id, allow });
+      applyAgentAccess(session.id, allow);
+      showToast(allow ? 'The agent can now read and type into this SSH tab' : 'Agent access to this SSH tab revoked');
+    } catch (err) {
+      showToast(`Could not change agent access: ${err.message}`, 'error');
+    }
+  }
+
+  function agentAccessMenuItems(session) {
+    if (session?.kind !== 'ssh') return [];
+    return [
+      { sep: true },
+      { label: session.agentAccess ? 'Revoke Agent Access' : 'Allow Agent Access', disabled: !session.alive, onClick: () => toggleAgentAccess(session) },
+    ];
+  }
+
+  const agentBadge = (session) =>
+    session?.agentAccess ? '<span class="term-agent-badge" title="The agent can read and type into this tab">AGENT</span>' : '';
 
   function connectControlWs(url) {
     if (!url || typeof WebSocket === 'undefined') return;
@@ -1202,7 +1334,12 @@ export function createTerminalController({
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === 'agent_terminal_sync') {
+          if (msg.type === 'agent_approvals') {
+            onApprovals?.(msg.approvals);
+          } else if (msg.type === 'agent_access') {
+            applyAgentAccess(msg.sessionId, msg.allow);
+          } else if (msg.type === 'agent_terminal_sync') {
+            onApprovals?.(msg.approvals || []);
             for (const closedId of msg.closedSessionIds || []) {
               if (findSessionAndGroup(closedId)) detachClientPane(closedId);
             }
@@ -1303,6 +1440,7 @@ export function createTerminalController({
     try {
       const res = await callTool('sidekick_term_io', { action: 'list' });
       if (res?.controlWsUrl) connectControlWs(res.controlWsUrl);
+      applyAgentState(res);
       for (const closedId of res?.closedSessionIds || []) {
         if (findSessionAndGroup(closedId)) detachClientPane(closedId);
       }
@@ -1436,6 +1574,7 @@ export function createTerminalController({
     try {
       const res = await callTool('sidekick_term_io', { action: 'list' });
       if (res?.controlWsUrl) connectControlWs(res.controlWsUrl);
+      applyAgentState(res);
       let serverList = Array.isArray(res?.sessions) ? res.sessions : [];
       const agentEvents = Array.isArray(res?.agentEvents) ? res.agentEvents : [];
       const closedIds = new Set(Array.isArray(res?.closedSessionIds) ? res.closedSessionIds : []);
@@ -1858,6 +1997,18 @@ export function createTerminalController({
           notifyChange();
         },
       },
+      ...agentAccessMenuItems(active),
+      {
+        label: 'Clear Always-Allowed Agent Commands',
+        onClick: async () => {
+          try {
+            const res = await callTool('sidekick_term_approval', { action: 'clear_rules' });
+            showToast(`Cleared ${res?.cleared ?? 0} always-allowed command(s)`);
+          } catch (err) {
+            showToast(`Could not clear: ${err.message}`, 'error');
+          }
+        },
+      },
       { sep: true },
       { label: 'Kill Terminal', disabled: !active, onClick: () => active && closeSession(active.id) },
       {
@@ -1894,18 +2045,23 @@ export function createTerminalController({
       g.panes.forEach((s, i) => {
         const label = terminalLabel(s);
         const cwdHint = s.subLabel || shortPathName(s.cwd);
+        const runningTip = terminalRunningTitle(s);
+        const hint = s.alive
+          ? (runningTip ? (cwdHint ? `Running · ${cwdHint}` : 'Running') : cwdHint)
+          : `Exited ${s.exitCode ?? 0}`;
         items.push({
           label,
           prefix: anySplit ? splitPrefix(i, g.panes.length) || '' : undefined,
           checked: s.id === termState.activeSessionId,
-          hint: s.alive ? cwdHint : `Exited ${s.exitCode ?? 0}`,
-          title: `${label}${s.cwd ? ` — ${s.cwd}` : ''}${s.alive ? '' : ` (Exited ${s.exitCode ?? 0})`}`,
+          hint,
+          title: `${label}${s.cwd ? ` — ${s.cwd}` : ''}${s.alive ? (runningTip ? ` (${runningTip})` : '') : ` (Exited ${s.exitCode ?? 0})`}`,
           onClick: () => selectSession(s.id),
           actions: [
             {
               icon: TERM_ICONS.split,
               title: `Split Terminal (${IS_MAC ? '⌘\\' : 'Ctrl+Shift+5'})`,
               ariaLabel: `Split ${label}`,
+              keepOpen: true,
               onClick: () => splitSession(s.id),
             },
             {
@@ -1930,9 +2086,73 @@ export function createTerminalController({
     return items;
   }
 
+  // ---- Rename (F2 / double-click / context menu), like VS Code's terminal list ----
+  function startRename(sessionId) {
+    const session = findSessionAndGroup(sessionId)?.session;
+    if (!session) return;
+    termState.renamingId = sessionId;
+    termState.renameValue = terminalLabel(session);
+    termState.renameFocus = true;
+    renderDrawerChrome();
+  }
+
+  function finishRename(commit) {
+    const id = termState.renamingId;
+    if (!id) return;
+    termState.renamingId = null;
+    const session = findSessionAndGroup(id)?.session;
+    const title = String(termState.renameValue || '').trim().slice(0, 60);
+    if (commit && session && title && title !== terminalLabel(session)) {
+      session.title = title;
+      session.customTitle = true;
+      callTool('sidekick_term_io', { action: 'rename', sessionId: id, data: title }).catch((err) => showToast(err.message, 'error'));
+    }
+    renderDrawerChrome();
+  }
+
+  function bindRenameInput(root) {
+    const input = root.querySelector('[data-term-rename]');
+    if (!input) return;
+    input.oninput = () => {
+      termState.renameValue = input.value;
+    };
+    input.onclick = (e) => e.stopPropagation();
+    input.onkeydown = (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter' || e.key === 'Escape') {
+        e.preventDefault();
+        finishRename(e.key === 'Enter');
+      }
+    };
+    input.onblur = () => {
+      // A re-render replaces the input (blur on a detached node): only a real focus loss commits
+      if (input.isConnected) finishRename(true);
+    };
+    input.focus();
+    if (termState.renameFocus) {
+      termState.renameFocus = false;
+      input.select();
+    }
+  }
+
   function mount() {
     const sidebarEl = $('termSidebar');
     if (sidebarEl) {
+      // The first click re-renders the list, so the browser never raises `dblclick`: time it here
+      let lastRowClick = { id: null, at: 0 };
+      sidebarEl.oncontextmenu = (e) => {
+        const row = e.target.closest('[data-term-select]');
+        if (!row || !openContextMenu) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const id = row.dataset.termSelect;
+        openContextMenu(e, [
+          { label: 'Rename…', hint: 'F2', onClick: () => startRename(id) },
+          { label: 'Split Terminal', onClick: () => splitSession(id) },
+          { sep: true },
+          { label: 'Kill Terminal', danger: true, onClick: () => closeSession(id) },
+        ]);
+      };
       sidebarEl.onclick = (e) => {
         const splitBtn = e.target.closest('[data-term-split-id]');
         if (splitBtn) {
@@ -1947,9 +2167,20 @@ export function createTerminalController({
           return;
         }
         const row = e.target.closest('[data-term-select]');
-        if (row) selectSession(row.dataset.termSelect);
+        if (!row || e.target.closest('input')) return;
+        const id = row.dataset.termSelect;
+        const isDouble = lastRowClick.id === id && e.timeStamp - lastRowClick.at < 450;
+        lastRowClick = { id: isDouble ? null : id, at: e.timeStamp };
+        if (isDouble) startRename(id);
+        else selectSession(id);
       };
       sidebarEl.onkeydown = (e) => {
+        if (e.key === 'F2' && e.target.dataset.termSelect) {
+          e.preventDefault();
+          e.stopPropagation();
+          startRename(e.target.dataset.termSelect);
+          return;
+        }
         if ((e.key === 'Enter' || e.key === ' ') && e.target.dataset.termSelect) {
           e.preventDefault();
           selectSession(e.target.dataset.termSelect);
@@ -1964,7 +2195,7 @@ export function createTerminalController({
         if (!btn || !openContextMenu) return;
         // Stop here so the document-level click handler doesn't close the menu right away
         e.stopPropagation();
-        openContextMenu(btn, termListMenuItems());
+        openListMenu(btn);
       };
     }
 
@@ -2052,8 +2283,35 @@ export function createTerminalController({
     renderDrawerChrome();
   }
 
+  function disposeAll() {
+    closeListMenu();
+    if (fitFrame) {
+      cancelAnimationFrame(fitFrame);
+      fitFrame = null;
+    }
+    try {
+      resizeObserver?.disconnect();
+    } catch {}
+    resizeObserver = null;
+    if (controlWs) {
+      try {
+        controlWs.onopen = null;
+        controlWs.onmessage = null;
+        controlWs.onerror = null;
+        controlWs.onclose = null;
+        controlWs.close();
+      } catch {}
+      controlWs = null;
+      controlWsConnected = false;
+    }
+    for (const s of allSessions()) {
+      detachClientPane(s.id);
+    }
+  }
+
   return {
     mount,
+    disposeAll,
     openTerminal,
     closeSession,
     selectSession,

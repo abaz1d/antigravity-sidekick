@@ -222,3 +222,74 @@
 .term-pane.has-left-border {
   border-left: 1px solid var(--sk-border);
 }
+
+/* ---- Agent approval dialog (agent_approval.mjs) and SSH access badge ------------- */
+.sk-approval-command {
+  margin: 8px 0 0;
+  padding: 8px;
+  max-height: 30vh;
+  overflow: auto;
+  border: 1px solid var(--sk-widget-border);
+  border-radius: 4px;
+  background: var(--sk-input-bg);
+  color: var(--sk-text-bright);
+  font-family: var(--sk-font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}
+
+.sk-approval-danger {
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--sk-error-fg, #f85149);
+}
+
+.sk-approval .sk-dialog-actions .btn-sm:disabled {
+  opacity: 0.5;
+}
+
+.term-agent-badge {
+  flex: none;
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 1px solid var(--sk-warning-fg);
+  border-radius: 3px;
+  color: var(--sk-warning-fg);
+  font-size: 9px;
+  line-height: 13px;
+}
+
+.term-running-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sk-git-added, #3fb950);
+  flex-shrink: 0;
+  animation: sk-term-running-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes sk-term-running-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.42; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .term-running-dot {
+    animation: none;
+  }
+}
+
+.term-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 18px;
+  padding: 0 4px;
+  font: inherit;
+  color: var(--sk-fg, inherit);
+  background: var(--sk-input-bg, var(--sk-editor-bg));
+  border: 1px solid var(--sk-focus, #007fd4);
+  outline: none;
+}

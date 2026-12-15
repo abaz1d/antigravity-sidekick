@@ -316,6 +316,9 @@ test('terminal drawer does not restore all old panes when closed, ignores double
     sash.onpointermove({ clientY: 480 });
     sash.onpointerup({ pointerId: 1 });
     assert.equal(ctrl.getHeight(), 320);
+
+    ctrl.disposeAll();
+    assert.equal(ctrl.getCounts().total, 0);
   } finally {
     env.restore();
   }
