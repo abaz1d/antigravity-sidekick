@@ -1,0 +1,471 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-15T05:06:00Z",
+  "title": "Design System: Sidekick",
+  "extensions": {
+    "colorMeta": {
+      "cobalt-signal": {
+        "role": "primary",
+        "displayName": "Signal Cobalt",
+        "canonical": "#2563eb",
+        "tonalRamp": ["#0b1a3d", "#122a63", "#183b8c", "#1d4ed8", "#2563eb", "#3b82f6", "#60a5fa", "#dbeafe"]
+      },
+      "cobalt-press": {
+        "role": "primary",
+        "displayName": "Cobalt Press",
+        "canonical": "#1d4ed8",
+        "tonalRamp": ["#0a1736", "#102457", "#163580", "#1d4ed8", "#2563eb", "#3b82f6", "#93c5fd", "#eff6ff"]
+      },
+      "cobalt-focus": {
+        "role": "primary",
+        "displayName": "Electric Cobalt Focus",
+        "canonical": "#3b82f6",
+        "tonalRamp": ["#0c1d42", "#142e6b", "#1c4499", "#2563eb", "#3b82f6", "#60a5fa", "#93c5fd", "#dbeafe"]
+      },
+      "cobalt-link": {
+        "role": "primary",
+        "displayName": "Cobalt Link",
+        "canonical": "#60a5fa",
+        "tonalRamp": ["#0e2247", "#163673", "#1e4ba3", "#2563eb", "#3b82f6", "#60a5fa", "#93c5fd", "#eff6ff"]
+      },
+      "steel-folder": {
+        "role": "primary",
+        "displayName": "Muted Steel Blue",
+        "canonical": "#7aa2d6",
+        "tonalRamp": ["#131d2b", "#1f3047", "#2d4566", "#3b6ca8", "#5785bf", "#7aa2d6", "#a8c3e6", "#e4edf8"]
+      },
+      "emerald-live": {
+        "role": "tertiary",
+        "displayName": "Emerald Live",
+        "canonical": "#34d399",
+        "tonalRamp": ["#062419", "#0b3d2b", "#105c40", "#15803d", "#16a34a", "#34d399", "#6ee7b7", "#d1fae5"]
+      },
+      "amber-modified": {
+        "role": "tertiary",
+        "displayName": "Amber Modified",
+        "canonical": "#fbbf24",
+        "tonalRamp": ["#291b03", "#472e05", "#784907", "#b45309", "#d97706", "#f59e0b", "#fbbf24", "#fef3c7"]
+      },
+      "coral-alert": {
+        "role": "tertiary",
+        "displayName": "Coral Alert",
+        "canonical": "#f87171",
+        "tonalRamp": ["#2b0b0b", "#4c1212", "#7f1d1d", "#b91c1c", "#dc2626", "#ef4444", "#f87171", "#fee2e2"]
+      },
+      "crimson-stroke": {
+        "role": "tertiary",
+        "displayName": "Crimson Error Stroke",
+        "canonical": "#ef4444",
+        "tonalRamp": ["#2b0b0b", "#4c1212", "#7f1d1d", "#b91c1c", "#dc2626", "#ef4444", "#f87171", "#fee2e2"]
+      },
+      "matte-carbon": {
+        "role": "neutral",
+        "displayName": "Matte Carbon",
+        "canonical": "#111214",
+        "tonalRamp": ["#08090a", "#111214", "#181a1f", "#23262d", "#313640", "#525866", "#939aa6", "#f4f5f7"]
+      },
+      "graphite-rail": {
+        "role": "neutral",
+        "displayName": "Graphite Rail",
+        "canonical": "#141619",
+        "tonalRamp": ["#090a0d", "#141619", "#1b1e24", "#262a33", "#363b47", "#5a6270", "#9ca3af", "#eceef2"]
+      },
+      "carbon-slate": {
+        "role": "neutral",
+        "displayName": "Carbon Slate",
+        "canonical": "#16181c",
+        "tonalRamp": ["#0a0b0e", "#16181c", "#1f2329", "#2b303a", "#3c4250", "#636a78", "#a1a8b3", "#eceef2"]
+      },
+      "popover-charcoal": {
+        "role": "neutral",
+        "displayName": "Popover Charcoal",
+        "canonical": "#171a1f",
+        "tonalRamp": ["#0b0d10", "#171a1f", "#21252c", "#2d323c", "#3f4654", "#64748b", "#a1a8b3", "#f4f5f7"]
+      },
+      "elevated-carbon": {
+        "role": "neutral",
+        "displayName": "Elevated Carbon",
+        "canonical": "#181b20",
+        "tonalRamp": ["#0c0d10", "#181b20", "#22262e", "#2d323c", "#424957", "#6b7280", "#a1a8b3", "#ffffff"]
+      },
+      "quiet-hover": {
+        "role": "neutral",
+        "displayName": "Quiet Hover",
+        "canonical": "#1d2128",
+        "tonalRamp": ["#101216", "#1d2128", "#272c36", "#353b48", "#495263", "#717a8a", "#b2b8c2", "#e4e7ed"]
+      },
+      "cobalt-selection": {
+        "role": "neutral",
+        "displayName": "Deep Cobalt Selection",
+        "canonical": "#1d293e",
+        "tonalRamp": ["#0d1421", "#1d293e", "#263854", "#324b70", "#456899", "#698ec2", "#9bb8e0", "#dbeafe"]
+      },
+      "rail-capsule": {
+        "role": "neutral",
+        "displayName": "Active Rail Capsule",
+        "canonical": "#1f242d",
+        "tonalRamp": ["#11141a", "#1f242d", "#2a303d", "#394152", "#4e586e", "#768299", "#aeb6c7", "#ffffff"]
+      },
+      "secondary-steel": {
+        "role": "neutral",
+        "displayName": "Secondary Steel",
+        "canonical": "#22262e",
+        "tonalRamp": ["#121418", "#22262e", "#2b303a", "#3b4250", "#515a6b", "#7a8496", "#b4bac4", "#e5e7eb"]
+      },
+      "hairline-seam": {
+        "role": "neutral",
+        "displayName": "Hairline Seam",
+        "canonical": "#23262d",
+        "tonalRamp": ["#121418", "#23262d", "#2d323c", "#3d4350", "#525a6b", "#7b8494", "#b5bcc7", "#dfe3ea"]
+      },
+      "control-stroke": {
+        "role": "neutral",
+        "displayName": "Control Stroke",
+        "canonical": "#2d323c",
+        "tonalRamp": ["#16191f", "#2d323c", "#383f4d", "#495263", "#606b80", "#8792a6", "#bbc2cf", "#cbd1dc"]
+      },
+      "strong-seam": {
+        "role": "neutral",
+        "displayName": "Strong Seam",
+        "canonical": "#313640",
+        "tonalRamp": ["#181b21", "#313640", "#3d4452", "#4e5769", "#667187", "#8d97ab", "#c0c7d4", "#c8cfd9"]
+      },
+      "chalk-ink": {
+        "role": "neutral",
+        "displayName": "Crisp Chalk Ink",
+        "canonical": "#fafafa",
+        "tonalRamp": ["#18181b", "#27272a", "#3f3f46", "#52525b", "#71717a", "#a1a1aa", "#e4e4e7", "#fafafa"]
+      },
+      "zinc-ink": {
+        "role": "neutral",
+        "displayName": "Primary Zinc Ink",
+        "canonical": "#d4d4d8",
+        "tonalRamp": ["#18181b", "#27272a", "#3f3f46", "#52525b", "#71717a", "#a1a1aa", "#d4d4d8", "#f4f4f5"]
+      },
+      "slate-muted": {
+        "role": "neutral",
+        "displayName": "Muted Slate Ink",
+        "canonical": "#939aa6",
+        "tonalRamp": ["#1c1f24", "#2f343d", "#454c59", "#5c6473", "#757e8f", "#939aa6", "#bec3cc", "#eceef2"]
+      },
+      "dim-placeholder": {
+        "role": "neutral",
+        "displayName": "Dim Placeholder Ink",
+        "canonical": "#808794",
+        "tonalRamp": ["#1a1d22", "#2b3038", "#3f4652", "#545d6c", "#6b7587", "#808794", "#b2b8c2", "#e4e7ed"]
+      },
+      "cool-alabaster": {
+        "role": "neutral",
+        "displayName": "Cool Alabaster",
+        "canonical": "#f4f5f7",
+        "tonalRamp": ["#181b20", "#2f343d", "#4d5563", "#6e7787", "#9aa3b2", "#c8cfd9", "#e4e7ed", "#f4f5f7"]
+      },
+      "cool-paper": {
+        "role": "neutral",
+        "displayName": "Cool Paper Chrome",
+        "canonical": "#eceef2",
+        "tonalRamp": ["#16181c", "#2b303a", "#474f5e", "#677082", "#919bad", "#bfc6d1", "#dfe3ea", "#eceef2"]
+      },
+      "pure-sheet": {
+        "role": "neutral",
+        "displayName": "Pure Elevated Sheet",
+        "canonical": "#ffffff",
+        "tonalRamp": ["#111214", "#27272a", "#525866", "#717a8a", "#9ca3af", "#cbd1dc", "#eceef2", "#ffffff"]
+      },
+      "alabaster-hover": {
+        "role": "neutral",
+        "displayName": "Alabaster Hover",
+        "canonical": "#e4e7ed",
+        "tonalRamp": ["#16181c", "#2d323c", "#485161", "#687285", "#939eb0", "#bcc4d1", "#d6dbe3", "#e4e7ed"]
+      },
+      "light-cobalt-wash": {
+        "role": "neutral",
+        "displayName": "Cobalt Wash Selection",
+        "canonical": "#dbeafe",
+        "tonalRamp": ["#0d1e40", "#173470", "#224ca3", "#3067d4", "#5589ed", "#89b2f7", "#bfd7fc", "#dbeafe"]
+      },
+      "light-hairline": {
+        "role": "neutral",
+        "displayName": "Light Hairline Seam",
+        "canonical": "#dfe3ea",
+        "tonalRamp": ["#171a1f", "#2e333d", "#495161", "#697385", "#919cad", "#b9c2cf", "#d3d9e3", "#dfe3ea"]
+      },
+      "light-control-stroke": {
+        "role": "neutral",
+        "displayName": "Light Control Stroke",
+        "canonical": "#cbd1dc",
+        "tonalRamp": ["#171a1f", "#2d323c", "#474f5e", "#646e80", "#8994a8", "#adb6c7", "#c1c8d4", "#cbd1dc"]
+      },
+      "light-strong-seam": {
+        "role": "neutral",
+        "displayName": "Light Strong Seam",
+        "canonical": "#c8cfd9",
+        "tonalRamp": ["#171a1f", "#2d323c", "#474f5e", "#646e80", "#8792a6", "#aab3c4", "#bcc4d1", "#c8cfd9"]
+      },
+      "obsidian-ink": {
+        "role": "neutral",
+        "displayName": "Obsidian Ink",
+        "canonical": "#09090b",
+        "tonalRamp": ["#09090b", "#18181b", "#27272a", "#3f3f46", "#52525b", "#71717a", "#a1a1aa", "#e4e4e7"]
+      },
+      "charcoal-ink": {
+        "role": "neutral",
+        "displayName": "Charcoal Body Ink",
+        "canonical": "#27272a",
+        "tonalRamp": ["#09090b", "#18181b", "#27272a", "#3f3f46", "#52525b", "#71717a", "#a1a1aa", "#d4d4d8"]
+      },
+      "graphite-muted": {
+        "role": "neutral",
+        "displayName": "Graphite Muted Ink",
+        "canonical": "#525866",
+        "tonalRamp": ["#16181c", "#272b33", "#3c424f", "#525866", "#6b7385", "#8e96a6", "#b8bfc9", "#e4e7ed"]
+      },
+      "emerald-light": {
+        "role": "tertiary",
+        "displayName": "Emerald Light",
+        "canonical": "#15803d",
+        "tonalRamp": ["#052110", "#0b3b1e", "#105c2e", "#15803d", "#16a34a", "#22c55e", "#4ade80", "#dcfce7"]
+      },
+      "amber-light": {
+        "role": "tertiary",
+        "displayName": "Amber Light",
+        "canonical": "#b45309",
+        "tonalRamp": ["#261102", "#451f04", "#783506", "#b45309", "#d97706", "#f59e0b", "#fbbf24", "#fef3c7"]
+      },
+      "coral-light": {
+        "role": "tertiary",
+        "displayName": "Coral Light",
+        "canonical": "#dc2626",
+        "tonalRamp": ["#290707", "#4a0d0d", "#7f1d1d", "#b91c1c", "#dc2626", "#ef4444", "#f87171", "#fee2e2"]
+      }
+    },
+    "typographyMeta": {
+      "title": {
+        "displayName": "Title",
+        "purpose": "Welcome studio title, WireGuard tunnel heading, and Settings page heading."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Modal dialog titles and empty-state subheadings."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Standard 13px workbench UI density for tree rows, inputs, menus, and buttons."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "Monospace editor host, diff viewer, and search editor output."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Uppercase tracked 11px headers for sidebar views, collapsible panes, and settings sections."
+      },
+      "telemetry": {
+        "displayName": "Telemetry",
+        "purpose": "Tabular-numeral status bar readouts, ports, and compact counters."
+      }
+    },
+    "shadows": [
+      {
+        "name": "widget-menu",
+        "value": "0 2px 8px rgba(0, 0, 0, 0.45)",
+        "purpose": "Floating context dropdowns, tooltips, and GitLens blame hover cards (uses 0.10 opacity in Light mode)."
+      },
+      {
+        "name": "toast-lift",
+        "value": "0 2px 8px 1px rgba(0, 0, 0, 0.45)",
+        "purpose": "Bottom-right notification stack cards."
+      },
+      {
+        "name": "inline-widget",
+        "value": "0 0 8px 2px rgba(0, 0, 0, 0.45)",
+        "purpose": "Explorer tree find widget and inline confirm bars."
+      },
+      {
+        "name": "dialog-float",
+        "value": "0 0 20px 4px rgba(0, 0, 0, 0.45)",
+        "purpose": "Modal confirm and agent-approval dialogs."
+      },
+      {
+        "name": "palette-sheet",
+        "value": "0 16px 40px rgba(0, 0, 0, 0.45)",
+        "purpose": "Quick Open and workspace switcher backdrop dialog."
+      },
+      {
+        "name": "sticky-lip",
+        "value": "0 3px 3px -2px rgba(0, 0, 0, 0.45)",
+        "purpose": "Sticky-scroll header boundary lip inside trees and terminal panes."
+      }
+    ],
+    "motion": [
+      {
+        "name": "row-hover",
+        "value": "110ms ease",
+        "purpose": "Tree and list row hover/selection transitions."
+      },
+      {
+        "name": "chrome-state",
+        "value": "120ms ease",
+        "purpose": "Tab ticks, status bar items, and resize sash feedback."
+      },
+      {
+        "name": "control-state",
+        "value": "130ms ease",
+        "purpose": "Button fills, action chips, and input focus border shifts."
+      },
+      {
+        "name": "rail-toggle",
+        "value": "140ms ease",
+        "purpose": "Activity bar capsules, icon buttons, and settings toggle switches."
+      },
+      {
+        "name": "panel-enter",
+        "value": "140ms cubic-bezier(0.2, 0.8, 0.2, 1)",
+        "purpose": "Sidebar and viewer enter micro-lift and boot shell reveal."
+      },
+      {
+        "name": "toast-slide",
+        "value": "150ms ease-out",
+        "purpose": "Toast notification entry and exit fade/translate."
+      }
+    ],
+    "breakpoints": [
+      { "name": "compact-statusbar", "value": "480px" },
+      { "name": "narrow-aux-pane", "value": "560px" },
+      { "name": "stack-kv-rows", "value": "600px" },
+      { "name": "compact-terminal-tabs", "value": "640px" },
+      { "name": "stack-sftp-panes", "value": "720px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary Signal Cobalt action button for commits, connection triggers, and modal confirmations.",
+      "html": "<button type=\"button\" class=\"ds-btn-primary\">Commit Changes</button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 26px; padding: 0 10px; border: 1px solid transparent; border-radius: 5px; background: var(--sk-badge-bg, #2563eb); color: var(--sk-badge-fg, #ffffff); font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 130ms ease; } .ds-btn-primary:hover { background: var(--sk-button-hover-bg, #1d4ed8); } .ds-btn-primary:focus-visible { outline: 1.5px solid var(--sk-focus, #3b82f6); outline-offset: -1.5px; } .ds-btn-primary:active { filter: brightness(0.95); }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Stepped neutral secondary action button framed by a 1px Strong Seam border.",
+      "html": "<button type=\"button\" class=\"ds-btn-secondary\">Open Folder</button>",
+      "css": ".ds-btn-secondary { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 26px; padding: 0 10px; border: 1px solid var(--sk-border-strong, #313640); border-radius: 5px; background: var(--sk-button-secondary-bg, #22262e); color: var(--sk-button-secondary-fg, #e4e4e7); font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 130ms ease, color 130ms ease; } .ds-btn-secondary:hover { background: var(--sk-button-secondary-hover-bg, #2b303a); color: var(--sk-text-bright, #fafafa); } .ds-btn-secondary:focus-visible { outline: 1.5px solid var(--sk-focus, #3b82f6); outline-offset: -1.5px; }"
+    },
+    {
+      "name": "Danger Button",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "Outlined Coral Alert button for destructive operations; fills solid crimson on hover.",
+      "html": "<button type=\"button\" class=\"ds-btn-danger\">Kill Process</button>",
+      "css": ".ds-btn-danger { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 26px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--sk-error-fg, #f87171) 48%, transparent); border-radius: 5px; background: transparent; color: var(--sk-error-fg, #f87171); font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease; } .ds-btn-danger:hover { background: var(--sk-error-fg, #f87171); border-color: var(--sk-error-fg, #f87171); color: #ffffff; } .ds-btn-danger:focus-visible { outline: 1.5px solid var(--sk-focus, #3b82f6); outline-offset: -1.5px; }"
+    },
+    {
+      "name": "Text Input with Inline Toggles",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Compact 28px search and filter wrapper with cobalt focus border shift and inline mode pills.",
+      "html": "<div class=\"ds-input-wrap\"><input class=\"ds-input\" type=\"text\" placeholder=\"Search files...\" value=\"src/ui\" /><button type=\"button\" class=\"ds-toggle-pill is-active\" aria-pressed=\"true\" title=\"Match Case\">Aa</button><button type=\"button\" class=\"ds-toggle-pill\" aria-pressed=\"false\" title=\"Use Regex\">.*</button></div>",
+      "css": ".ds-input-wrap { display: flex; align-items: center; gap: 3px; height: 28px; padding: 0 4px 0 8px; background: var(--sk-input-bg, #181b20); border: 1px solid var(--sk-input-border, #2d323c); border-radius: 5px; transition: border-color 130ms ease; } .ds-input-wrap:focus-within { border-color: var(--sk-focus, #3b82f6); } .ds-input { flex: 1; min-width: 0; background: transparent; border: 0; outline: none; color: var(--sk-text, #d4d4d8); font-size: 13px; } .ds-input::placeholder { color: var(--sk-placeholder, #808794); } .ds-toggle-pill { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 1px 3px; border: 1px solid transparent; border-radius: 3px; background: transparent; color: var(--sk-icon, #a1a8b3); font-size: 11.5px; cursor: pointer; } .ds-toggle-pill:hover { background: var(--sk-toolbar-hover, rgba(148,163,184,0.14)); } .ds-toggle-pill.is-active { background: var(--sk-option-active-bg, rgba(59,130,246,0.22)); border-color: var(--sk-option-active-border, #3b82f6); color: var(--sk-option-active-fg, #ffffff); }"
+    },
+    {
+      "name": "Activity Rail Item",
+      "kind": "nav",
+      "refersTo": "activity-rail-item",
+      "description": "Right-edge 46px rail button with active capsule fill and 2px right-hand cobalt edge bar.",
+      "html": "<nav class=\"ds-activity-rail\" aria-label=\"Activity Bar\"><button type=\"button\" class=\"ds-activity-btn is-active\" aria-label=\"Explorer\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\"><path d=\"M2.5 3.5h4l1.5 1.5h5.5v7.5h-11z\"/></svg></button><button type=\"button\" class=\"ds-activity-btn\" aria-label=\"Search\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\"><circle cx=\"7\" cy=\"7\" r=\"4.2\"/><path d=\"M10.2 10.2L13.5 13.5\"/></svg></button></nav>",
+      "css": ".ds-activity-rail { display: inline-flex; flex-direction: column; align-items: center; gap: 3px; width: 46px; padding: 6px 0; background: var(--sk-activity-bg, #111214); border-left: 1px solid var(--sk-border, #23262d); } .ds-activity-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 34px; border: 0; border-radius: 6px; background: transparent; color: var(--sk-activity-inactive, #7b8290); cursor: pointer; transition: background-color 140ms ease, color 140ms ease; } .ds-activity-btn:hover { background: var(--sk-activity-hover, #1b1e24); color: var(--sk-activity-fg, #fafafa); } .ds-activity-btn.is-active { background: var(--sk-activity-active, #1f242d); color: var(--sk-activity-fg, #fafafa); } .ds-activity-btn.is-active::after { content: ''; position: absolute; right: -5px; top: 7px; bottom: 7px; width: 2px; border-radius: 2px 0 0 2px; background: var(--sk-focus, #3b82f6); } .ds-activity-btn:focus-visible { outline: 1.5px solid var(--sk-focus, #3b82f6); outline-offset: -1.5px; }"
+    },
+    {
+      "name": "Editor Tab",
+      "kind": "nav",
+      "refersTo": "editor-tab",
+      "description": "36px integrated editor tab featuring the signature 3x12px leading semantic tick and 2px bottom active rule.",
+      "html": "<div class=\"ds-tabs-bar\" role=\"tablist\"><button type=\"button\" class=\"ds-tab is-active\" role=\"tab\" aria-selected=\"true\"><span class=\"ds-tab-label\">styles.css</span><span class=\"ds-tab-close\" aria-hidden=\"true\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"><path d=\"M4 4l8 8M12 4l-8 8\"/></svg></span></button><button type=\"button\" class=\"ds-tab is-dirty\" role=\"tab\" aria-selected=\"false\"><span class=\"ds-tab-label\">template.html</span><span class=\"ds-tab-badge\">M</span></button></div>",
+      "css": ".ds-tabs-bar { display: flex; align-items: stretch; height: 36px; background: var(--sk-tabbar-bg, #141619); box-shadow: inset 0 -1px 0 var(--sk-border, #23262d); } .ds-tab { position: relative; display: inline-flex; align-items: center; height: 36px; min-width: 84px; padding: 0 6px 0 10px; border: 0; border-right: 1px solid var(--sk-border, #23262d); background: var(--sk-tabbar-bg, #141619); color: var(--sk-tab-inactive-fg, #8b929e); font-size: 12.5px; cursor: pointer; transition: background-color 120ms ease, color 120ms ease; } .ds-tab::before { content: ''; width: 3px; height: 12px; margin-right: 7px; border-radius: 1.5px; background: var(--sk-border-strong, #313640); flex-shrink: 0; } .ds-tab.is-dirty::before { background: var(--sk-git-modified, #fbbf24); } .ds-tab:hover { background: var(--sk-hover, #1d2128); color: var(--sk-text, #d4d4d8); } .ds-tab.is-active { background: var(--sk-editor-bg, #111214); color: var(--sk-text-bright, #fafafa); font-weight: 500; } .ds-tab.is-active::before { background: var(--sk-tab-active-border, #3b82f6); } .ds-tab.is-active::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--sk-tab-active-border, #3b82f6); } .ds-tab-badge { margin-left: 6px; font-size: 10px; font-weight: 600; color: var(--sk-git-modified, #fbbf24); } .ds-tab-close { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; margin-left: 6px; border-radius: 5px; color: var(--sk-icon, #a1a8b3); } .ds-tab-close:hover { background: var(--sk-toolbar-hover, rgba(148,163,184,0.14)); }"
+    },
+    {
+      "name": "Status Action Chip",
+      "kind": "chip",
+      "refersTo": "status-chip",
+      "description": "Compact 24px action chip for view toolbars, toggles, and telemetry controls.",
+      "html": "<button type=\"button\" class=\"ds-chip is-primary\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\"><circle cx=\"8\" cy=\"8\" r=\"5\"/></svg><span>Connected</span></button>",
+      "css": ".ds-chip { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border: 1px solid var(--sk-border-strong, #313640); border-radius: 5px; background: var(--sk-button-secondary-bg, #22262e); color: var(--sk-button-secondary-fg, #e4e4e7); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; cursor: pointer; transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease; } .ds-chip:hover { background: var(--sk-button-secondary-hover-bg, #2b303a); color: var(--sk-text-bright, #fafafa); } .ds-chip.is-primary { background: var(--sk-option-active-bg, rgba(59,130,246,0.22)); border-color: var(--sk-option-active-border, #3b82f6); color: var(--sk-option-active-fg, #ffffff); } .ds-chip:focus-visible { outline: 1.5px solid var(--sk-focus, #3b82f6); outline-offset: -1.5px; }"
+    },
+    {
+      "name": "Signal-Strip Tree Row",
+      "kind": "custom",
+      "refersTo": "editor-tab-active",
+      "description": "Signature Sidekick list selection pattern pairing Deep Cobalt row wash with a 3x12px leading signal pill.",
+      "html": "<div class=\"ds-tree-list\" role=\"tree\" tabindex=\"0\"><div class=\"ds-tree-row is-selected\" role=\"treeitem\" aria-selected=\"true\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\"><path d=\"M4 2.5h5.5L13 6v7.5H4z\"/></svg><span class=\"ds-tree-name\">styles.css</span><span class=\"ds-tree-code\">M</span></div><div class=\"ds-tree-row\" role=\"treeitem\" aria-selected=\"false\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\"><path d=\"M4 2.5h5.5L13 6v7.5H4z\"/></svg><span class=\"ds-tree-name\">template.html</span></div></div>",
+      "css": ".ds-tree-list { padding: 4px 0; background: var(--sk-sidebar-bg, #16181c); outline: none; } .ds-tree-row { position: relative; display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 12px; font-size: 13px; color: var(--sk-text, #d4d4d8); cursor: pointer; transition: background-color 110ms ease, color 110ms ease; } .ds-tree-row:hover { background: var(--sk-hover, #1d2128); } .ds-tree-row.is-selected { background: var(--sk-list-active-bg, #1d293e); color: var(--sk-list-active-fg, #fafafa); } .ds-tree-row.is-selected::before { content: ''; position: absolute; left: 3px; top: 50%; transform: translateY(-50%); width: 3px; height: 12px; border-radius: 1.5px; background: var(--sk-focus, #3b82f6); } .ds-tree-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ds-tree-code { font-size: 12px; font-weight: 600; color: var(--sk-git-modified, #fbbf24); }"
+    },
+    {
+      "name": "Liner-Note Studio Card",
+      "kind": "card",
+      "refersTo": "studio-card",
+      "description": "Flat 8px container with 1px hairline border and internal hairlined shortcut table used in the Welcome empty state.",
+      "html": "<div class=\"ds-studio-card\"><div class=\"ds-studio-head\"><div class=\"ds-studio-title\">Sidekick</div><div class=\"ds-studio-path\">~/Documents/riset/sidekick</div></div><div class=\"ds-shortcut-list\"><div class=\"ds-shortcut-row\"><span>Quick Open File</span><span class=\"ds-kbd\">Cmd P</span></div><div class=\"ds-shortcut-row\"><span>Toggle Terminal</span><span class=\"ds-kbd\">Ctrl `</span></div></div></div>",
+      "css": ".ds-studio-card { width: 100%; max-width: 420px; padding: 20px; border: 1px solid var(--sk-border, #23262d); border-radius: 8px; background: var(--sk-widget-bg, #181b20); color: var(--sk-text, #d4d4d8); display: flex; flex-direction: column; gap: 16px; } .ds-studio-head { padding-bottom: 14px; border-bottom: 1px solid var(--sk-border, #23262d); } .ds-studio-title { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; color: var(--sk-text-bright, #fafafa); } .ds-studio-path { margin-top: 3px; font-family: var(--sk-font-mono, ui-monospace, monospace); font-size: 12px; color: var(--sk-text-muted, #939aa6); } .ds-shortcut-list { border: 1px solid var(--sk-border, #23262d); border-radius: 6px; background: var(--sk-editor-bg, #111214); overflow: hidden; } .ds-shortcut-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; font-size: 12.5px; border-top: 1px solid var(--sk-border, #23262d); } .ds-shortcut-row:first-child { border-top: 0; } .ds-kbd { display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border: 1px solid var(--sk-border-strong, #313640); border-radius: 4px; background: var(--sk-sidebar-bg, #16181c); color: var(--sk-text-bright, #fafafa); font-family: var(--sk-font-mono, ui-monospace, monospace); font-size: 11px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Liner-Note Studio Workbench",
+    "overview": "Sidekick is a precision-calibrated developer workbench embedded inside Antigravity Desktop's right-hand side panel. Its visual language pairs the quiet discipline of technical mastering sleeves and liner-note indexes with dense, keyboard-first operator ergonomics across file browsing, search, Git source control, WireGuard VPN, SSH/SFTP, API testing, database inspection, and service monitoring.\n\nRather than relying on heavy chrome, saturated gradients, or drop-shadow stacks, the interface builds hierarchy through stepped matte grounds, crisp 1px hairline seams, uppercase micro-labels, tabular telemetry figures, and compact 3px semantic signal strips. Both Dark mode (Matte Carbon) and Light mode (Cool Alabaster) are first-class themes synchronized to the Antigravity host context, alongside an optional high-contrast OLED Black mode.",
+    "keyCharacteristics": [
+      "Stepped matte neutral grounds divided strictly by 1px hairline borders instead of thick elevation cards.",
+      "Cobalt reserved for active focus, primary commits/actions, and live selection bars, paired with Emerald, Amber, and Coral strictly for telemetry and state.",
+      "Compact, fixed-scale hierarchy relying on font weight, uppercase section headers, and tabular numerals rather than oversized display headings.",
+      "Signature 3px × 12px leading signal-strip indicators on active tabs, selected tree rows, VPN tunnels, and API request rows.",
+      "Full Dark (Matte Carbon) and Light (Cool Alabaster) parity with immediate host theme sync and reduced-motion compliance."
+    ],
+    "rules": [
+      {
+        "name": "The One-Accent Focus Rule",
+        "body": "Cobalt is the sole interactive brand accent across the workbench. Never introduce secondary brand colors (violet, teal, neon cyan) for buttons, active tabs, or focus rings.",
+        "section": "colors"
+      },
+      {
+        "name": "The Telemetry-Only Status Rule",
+        "body": "Emerald, Amber, and Coral are reserved exclusively for live operational state (Git diffs, VPN/service status, errors/warnings, HTTP methods). Never use them for decorative borders or non-semantic badges.",
+        "section": "colors"
+      },
+      {
+        "name": "The Fixed-Scale Hierarchy Rule",
+        "body": "Rank UI regions through weight (600), uppercase micro-labels (11px, 0.05em tracking), and ink polarity (chalk-ink vs slate-muted) rather than scaling headings above 18px.",
+        "section": "typography"
+      },
+      {
+        "name": "The Tabular Numerals Rule",
+        "body": "Apply font-variant-numeric: tabular-nums on every counter badge, status bar readout, port number, and telemetry table cell so numbers align cleanly during live updates.",
+        "section": "typography"
+      },
+      {
+        "name": "The Zero-Overflow Side-Panel Rule",
+        "body": "Every flex and grid container inside the workbench must declare min-width: 0 / min-height: 0 so long paths, URLs, and SQL cells truncate or scroll internally without breaking the narrow panel shell.",
+        "section": "layout"
+      },
+      {
+        "name": "The Flat-By-Default Rule",
+        "body": "Resting workbench surfaces never cast drop shadows; separation comes from stepped tonal grounds and 1px hairline seams. Reserve shadows exclusively for floating popovers, menus, toasts, and modal dialogs.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do separate adjacent workbench regions (editor, sidebar, activity bar, status bar, terminal drawer) with 1px --sk-border hairlines rather than drop shadows or thick borders.",
+      "Do preserve both Dark (Matte Carbon) and Light (Cool Alabaster) token parity using CSS custom properties (--sk-*) for every new control and surface.",
+      "Do use the 3px × 12px leading signal-strip indicator (1.5px radius) for selected tree/list rows and editor tabs so active focus reads at a glance without heavy row borders.",
+      "Do apply font-variant-numeric: tabular-nums and min-width: 0 / overflow: hidden / text-overflow: ellipsis on telemetry strips, counts, and narrow sidebar rows.",
+      "Do keep transitions crisp (110ms–150ms) and respect @media (prefers-reduced-motion: reduce) across all animations and indicators."
+    ],
+    "donts": [
+      "Don't add drop shadows (box-shadow) to resting cards, sidebar sections, tabs, or inline buttons.",
+      "Don't introduce unprompted accent hues (gradients, neon glows, decorative pills) outside the Signal Cobalt / Emerald / Amber / Coral palette.",
+      "Don't replace or alter the preserved Sidekick footprint/workbench logo mark (assets/logo.svg) or strip keyboard shortcut hints from toolbars and welcome rows.",
+      "Don't hardcode dark-only or light-only hex colors in component styles when a semantic --sk-* CSS custom property exists.",
+      "Don't use window.confirm or window.alert inside the sandboxed MCP App webview; use .sk-dialog or .inline-confirm patterns instead."
+    ]
+  }
+}
