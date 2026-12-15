@@ -254,11 +254,17 @@ Users can switch between all **12 workbench presets** via **Settings -> Appearan
 
 ## Layout
 
-Sidekick operates inside a full-bleed `100% × 100%` viewport shell (`overflow: hidden`) composed of four structural bands:
-1. **Main Editor / Preview Pane** (`flex: 1`, `min-width: 0`): Stacked `.editor-title` (`36px` height), `.breadcrumb-bar` (`26px` height), flexible `.viewer-body` (or centered `.empty-state` liner-note studio card max-width `420px`), a `4px` horizontal resize sash (`.sash-h`), and the collapsible bottom `.terminal-drawer` (`34px` header).
-2. **Vertical Resize Sash** (`4px` hit target, `1px` hairline center rule expanding to `2px`–`4px` cobalt on hover/drag).
-3. **Right-Hand Sidebar** (`280px` default, `200px` min, `min(560px, calc(100% - 240px))` max): `36px` uppercase `.sidebar-header` above scrollable tree/list views with `26px` default (or `22px` compact) row height.
-4. **Far-Right Activity Bar** (`46px` wide) and **Bottom Status Bar** (`26px` high).
+Sidekick operates inside a full-bleed `100% × 100%` viewport shell (`overflow: hidden`) supporting three selectable layout presets (`workbenchLayout`: `classic`, `compact`, `focus`) alongside configurable dock edges (`sidebarSide`: `right` / `left`; `terminalPosition`: `bottom` / `right`):
+
+1. **Classic IDE (`classic`, Default):** Traditional `46px` vertical Activity Rail docked alongside `.sidebar` and `.editor-pane`.
+2. **Compact Top-Rail (`compact`):** Moves navigation from the vertical `46px` right rail into a horizontal `34px` Top Strip directly above `.workbench-content`, reclaiming `46px` of horizontal space and exposing a recessed Quick Open trigger (`⌘P`), Layout switcher (`codicon-split-horizontal`), Folder switcher, and Settings.
+3. **Focus Drawer (`focus`):** Keeps the `34px` Top Strip and expands `.editor-pane` to `100%` width while floating `.sidebar` as a `280px` (`z-index: 25`) slide-over drawer over a dismissible translucent backdrop (`Escape` or click outside closes).
+
+Within `.workbench-content`, the structural bands are:
+1. **Main Editor / Preview Pane** (`flex: 1`, `min-width: 0`): Stacked `.editor-title` (`36px` height), `.breadcrumb-bar` (`26px` height), flexible `.viewer-body` (or centered `.empty-state` liner-note studio card max-width `420px`), resize sash (`.sash-h`), and `.terminal-drawer` (bottom dock `260px` default or right dock `340px` beside the editor with `36px`-aligned header on `>= 640px`).
+2. **Vertical Resize Sash** (`4px` hit target, `1px` hairline center rule expanding to `2px` cobalt on hover/drag; suppressed in `focus` overlay mode).
+3. **Primary Sidebar** (`280px` default, `200px` min, `min(560px, calc(100% - 240px))` max; dockable `right` or `left`): `36px` uppercase `.sidebar-header` above scrollable tree/list views with `26px` default (or `22px` compact) row height.
+4. **Navigation Bar** (`34px` Top Strip in `compact`/`focus`; `46px` side rail in `classic`) and **Bottom Status Bar** (`26px` high).
 
 Responsive adaptation handles narrow right-side panel widths:
 - Below `720px`: Dual-pane SFTP splits stack vertically.
@@ -329,7 +335,12 @@ Right-aligned rail and integrated tab strips built for muscle memory.
 - **Status Bar (`.statusbar`):** `26px` bottom telemetry bar with `20px`-tall interactive items (`4px` radius, `11.5px` tabular numerals) showing branch, refresh, change count, terminal toggle, VPN dot, privacy toggle, system rings, file metadata, and update pill.
 
 ### Signal-Strip Row (Signature Component)
-Shared selection grammar across Explorer trees, Terminal split lists, WireGuard tunnels, and API collections: `24px`–`32px` row height, `110ms` background transition, Deep Cobalt Selection (`#1d293e` dark / `#dbeafe` light) when focused, Quiet Hover fill when unfocused, and a `3px × 12px` leading vertical signal pill (`1.5px` radius) positioned `3px` from the left edge.
+Shared selection grammar across Explorer trees, Terminal split lists, WireGuard tunnels, SSH hosts, Database connections, Services rows, and API collections: `24px`–`36px` row height separated by `1px` `--sk-border` hairlines, `110ms` background transition, Deep Cobalt Selection (`#1d293e` dark / `#dbeafe` light) when focused, Quiet Hover fill when unfocused, and a `3px × 14px` leading vertical signal pill (`1.5px` radius) positioned `3px` from the left edge (Emerald when connected/running, Coral on error, Cobalt when selected/expanded).
+
+### Ops Modules (`Liner-Note Signal Matrix`: VPN → Services)
+All five operational sidebars (`vpn`, `hosts`, `api`, `db`, `services`) share one uniform chrome grammar capped at `3` header actions (`Primary Add/Action`, `Refresh`, and `⋯` More menu):
+- **Shared Scaffolds:** `.ops-filter-bar` (`26px` filter input revealed cleanly for multi-item lists), `.ops-empty-card` (compact heading + brief copy + horizontal `.ops-empty-actions`), and `.ops-sub-footer` (`30px` top-bordered utility strip such as VPN's macOS Menu Bar toggle).
+- **Per-Module Discipline:** VPN exposes hover Connect/Disconnect beside masked `.vpn-tunnel-sub`; SSH Hosts pairs smart filter/Quick Connect with max-3 hover actions (`SFTP`, `Copy Config`, `⋯`); API Client collapses Environment selector + `Vars` + `⋯ Env` into a single `32px` row above catalog-aligned `34px` monospace method tags; Database keeps crisp connection titles separate from `.sk-sensitive` URIs and trims hover icons to `ERD`, `SQL/Shell`, `⋯`; Services omits empty `Pinned & Running` prompts when no tasks exist and eliminates Unicode emoji in favor of Codicons and plain `[pinned]` indicators.
 
 ## Do's and Don'ts
 
