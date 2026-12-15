@@ -162,6 +162,7 @@ export function attachShellIntegration(xterm, paneEl, {
   getCellSize = null,
   onCwd = null,
   onCommandFinished = null,
+  onRunningChange = null,
   openMenu = null,
   writeInput = null,
   copyText = null,
@@ -171,6 +172,8 @@ export function attachShellIntegration(xterm, paneEl, {
   const commands = []; // finished commands, oldest first
   let current = null; // the prompt / command being typed or running
   let rich = false;
+  let lastRunning = false;
+  let lastRunningCmd = '';
   let stickyEl = null;
   let stickyKey = '';
   let stickyCmd = null;
@@ -232,6 +235,15 @@ export function attachShellIntegration(xterm, paneEl, {
     for (const m of [cmd.promptMarker, cmd.commandMarker, cmd.executedMarker, cmd.endMarker]) m?.dispose?.();
   }
 
+  function notifyRunning() {
+    const isRunning = Boolean(current?.executedMarker && !current?.finishedAt);
+    const cmdLine = isRunning ? (current.commandLine || '') : '';
+    if (isRunning === lastRunning && (!isRunning || cmdLine === lastRunningCmd)) return;
+    lastRunning = isRunning;
+    lastRunningCmd = cmdLine;
+    onRunningChange?.(isRunning, cmdLine);
+  }
+
   function handle(data) {
     const { code, args } = parseOsc633(data);
     switch (code) {
@@ -290,6 +302,7 @@ export function attachShellIntegration(xterm, paneEl, {
       default:
         break;
     }
+    notifyRunning();
     scheduleSticky();
     return true;
   }
@@ -497,6 +510,9 @@ export function attachShellIntegration(xterm, paneEl, {
     },
     get current() {
       return current;
+    },
+    get running() {
+      return Boolean(current?.executedMarker && !current?.finishedAt);
     },
     get hasRichCommandDetection() {
       return rich;
