@@ -1,5 +1,6 @@
 import { esc } from '../highlight.mjs';
 import { ci } from './codicons.mjs';
+import { MONACO_SCROLLBAR } from './scrollbar_size.mjs';
 import { currentThemeKey, currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import {
   analyzeSqlStatements,
@@ -503,6 +504,7 @@ export function createDbController({
     nodeVersion: '',
 
     expandedConns: new Set(),
+    connFilter: '',
     tablesByConn: new Map(), // connId -> { loading, error, tables: [], durationMs, totalKeys, dbIndex, hasMore }
     tableFilterByConn: new Map(), // connId -> string
     redisSearchByConn: new Map(), // connId -> { query, pattern, loading, error, tables: [], hasMore }
@@ -2416,6 +2418,16 @@ export function createDbController({
         }
       };
     }
+    const moreBtn = document.getElementById('actDbMore');
+    if (moreBtn) {
+      moreBtn.onclick = (e) => {
+        e.stopPropagation();
+        openMenu(moreBtn, [
+          { label: 'Import URI / pgAdmin / DBeaver…', onClick: () => openImportPanel() },
+          { label: 'Add Database Connection…', onClick: () => openAddForm() },
+        ]);
+      };
+    }
   }
 
   function renderConnFormHtml() {
@@ -3694,16 +3706,26 @@ export function createDbController({
         </div>`;
     } else if (dbState.connections.length === 0) {
       contentHtml = `
-        <div class="sidebar-empty db-empty-state">
-          <div class="vpn-empty-title">No databases detected</div>
-          <div>No PostgreSQL, MySQL, MongoDB, Redis, or SQLite credentials found in workspace <code>.env</code> or local <code>.sqlite</code> files.</div>
-          <div class="vpn-empty-actions">
+        <div class="ops-empty-card">
+          <div class="ops-empty-title">No databases detected</div>
+          <div>No PostgreSQL, MySQL, MongoDB, Redis, or SQLite credentials found in <code>.env</code> or workspace files.</div>
+          <div class="ops-empty-actions">
             <button type="button" class="btn-sm primary" id="btnDbEmptyAdd">Add Connection</button>
-            <button type="button" class="btn-sm secondary" id="btnDbEmptyImport">Import URI / JSON</button>
+            <button type="button" class="btn-sm secondary" id="btnDbEmptyImport">Import URI</button>
           </div>
         </div>`;
     } else {
-      const itemsHtml = groupConnections(dbState.connections)
+      const cq = dbState.connFilter.trim().toLowerCase();
+      const grouped = groupConnections(dbState.connections).filter(({ conn: c }) => {
+        if (!cq) return true;
+        return (
+          String(c.label || '').toLowerCase().includes(cq) ||
+          String(c.driver || '').toLowerCase().includes(cq) ||
+          String(c.host || '').toLowerCase().includes(cq) ||
+          String(c.database || '').toLowerCase().includes(cq)
+        );
+      });
+      const itemsHtml = grouped
         .map(({ conn: c, members }) => {
           const isOpen = dbState.expandedConns.has(c.id);
           const tState = dbState.tablesByConn.get(c.id);
@@ -3771,13 +3793,13 @@ export function createDbController({
 
           return `
             <div class="db-conn-group">
-              <div class="db-conn-row ${isOpen ? 'expanded' : ''} ${c.envTag === 'production' ? 'is-production' : ''}" data-db-conn-row="${esc(c.id)}">
+              <div class="db-conn-row ${isOpen ? 'expanded' : ''} ${c.connected ? 'is-connected' : ''} ${tState?.error ? 'is-error' : ''} ${c.envTag === 'production' ? 'is-production' : ''}" data-db-conn-row="${esc(c.id)}">
                 <button type="button" class="db-conn-main" data-db-toggle="${esc(c.id)}" aria-expanded="${isOpen}" title="${esc(shown.tooltip)}">
                   <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
                   <span class="db-dot ${statusClass}" aria-hidden="true"></span>
                   <span class="db-conn-text">
                     <span class="db-conn-title">
-                      <span class="tree-name">${esc(shown.title)}</span>
+                      <span class="tree-name">${esc(shown.title || c.label || c.name || c.database || c.host || 'Database')}</span>
                       <span class="host-meta-tag">${esc(driverTag)}</span>
                       ${sourceTag ? `<span class="host-meta-tag">${esc(sourceTag)}</span>` : ''}
                       ${c.envTag ? `<span class="host-meta-tag db-env-tag is-${esc(c.envTag)}" title="Environment: ${esc(c.envTag)}">${esc(ENV_TAG_LABEL[c.envTag] || c.envTag)}</span>` : ''}
@@ -3810,7 +3832,11 @@ export function createDbController({
             </div>`;
         })
         .join('');
-      contentHtml = `<div class="db-conn-list">${itemsHtml}</div>`;
+      const connFilterBar =
+        dbState.connections.length > 5
+          ? `<div class="ops-filter-bar"><div class="input-wrap"><input id="dbConnFilterInput" type="text" placeholder="Filter connections…" value="${esc(dbState.connFilter)}" autocomplete="off" spellcheck="false" aria-label="Filter database connections" /></div></div>`
+          : '';
+      contentHtml = `${connFilterBar}<div class="db-conn-list">${itemsHtml || '<div class="sidebar-empty">No connections match this filter.</div>'}</div>`;
     }
 
     container.innerHTML = `<div class="scroller db-sidebar-wrap">${panelHtml}${contentHtml}</div>`;
@@ -4087,8 +4113,29 @@ export function createDbController({
       }
     };
 
+    const connFilter = container.querySelector('#dbConnFilterInput');
+    if (connFilter) {
+      connFilter.oninput = () => {
+        dbState.connFilter = connFilter.value;
+        const pos = connFilter.selectionStart;
+        rerenderSidebar();
+        const next = document.getElementById('dbConnFilterInput');
+        if (next) {
+          next.focus({ preventScroll: true });
+          try { next.setSelectionRange(pos, pos); } catch {}
+        }
+      };
+    }
+
     // Delegated clicks for connections & tables
     container.onclick = (e) => {
+      const moreBtn = e.target.closest('[data-db-more]');
+      if (moreBtn) {
+        e.stopPropagation();
+        const conn = findConnection(moreBtn.dataset.dbMore);
+        if (conn) openConnectionMenu(moreBtn, conn);
+        return;
+      }
       keepFoldedHeaderInView(e.target.closest('[data-db-toggle], [data-pg-db-toggle], [data-mongo-db-toggle]'));
       if (mongoView.handleSidebarClick(e)) return;
       const pgErdBtn = e.target.closest('[data-pg-erd]');

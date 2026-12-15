@@ -6,12 +6,15 @@ const VPN_ICONS = {
   importFile: ci('cloud-download'),
   importMac: ci('device-desktop'),
   settings: ci('settings-gear'),
+  play: ci('play'),
+  stop: ci('debug-stop'),
 };
 
 export function createVpnController({
   callTool,
   ICONS,
   showToast,
+  openContextMenu,
   openVpnTabInWorkbench,
   closeVpnTabById,
   rerenderSidebar,
@@ -30,6 +33,7 @@ export function createVpnController({
     menuBar: { supported: true, visible: false },
     wgQuickAvailable: false,
     selectedTunnelId: null,
+    filter: '',
 
     // Sidebar inline panels: 'import_file' | 'import_macos' | null
     sidebarPanel: null,
@@ -444,21 +448,39 @@ export function createVpnController({
   function getSidebarHeaderActionsHtml() {
     return `
       <button type="button" class="icon-btn" id="actVpnAdd" title="Add VPN Profile" aria-label="Add VPN Profile">${ICONS.plus}</button>
-      <button type="button" class="icon-btn" id="actVpnImportFile" title="Import VPN (.conf / .ovpn / .zip)" aria-label="Import VPN from File">${VPN_ICONS.importFile}</button>
-      <button type="button" class="icon-btn" id="actVpnImportMac" title="Import Existing macOS VPN (IKEv2 / L2TP / IPSec / etc.)" aria-label="Import from macOS VPN">${VPN_ICONS.importMac}</button>
       <button type="button" class="icon-btn" id="actVpnRefresh" title="Refresh VPN Status" aria-label="Refresh VPN Status">${ICONS.refresh}</button>
+      <button type="button" class="icon-btn" id="actVpnMore" title="VPN Import &amp; Options..." aria-label="VPN Import and Options">${ICONS.ellipsis}</button>
     `;
   }
 
   function bindSidebarHeaderActions() {
     const btnAdd = document.getElementById('actVpnAdd');
     if (btnAdd) btnAdd.onclick = () => openNewTunnelEditor();
-    const btnImpFile = document.getElementById('actVpnImportFile');
-    if (btnImpFile) btnImpFile.onclick = () => openFileImportPanel();
-    const btnImpMac = document.getElementById('actVpnImportMac');
-    if (btnImpMac) btnImpMac.onclick = () => openSystemImportPanel();
     const btnRef = document.getElementById('actVpnRefresh');
     if (btnRef) btnRef.onclick = () => refresh({ silent: false });
+    const btnMore = document.getElementById('actVpnMore');
+    if (btnMore) {
+      btnMore.onclick = (e) => {
+        e.stopPropagation();
+        if (!openContextMenu) {
+          openFileImportPanel();
+          return;
+        }
+        const items = [
+          { label: 'Import .conf / .ovpn / .zip…', onClick: () => openFileImportPanel() },
+          { label: 'Import from macOS VPN…', onClick: () => openSystemImportPanel() },
+        ];
+        if (vpnState.menuBar?.supported) {
+          items.push({ sep: true });
+          items.push({
+            label: vpnState.menuBar.visible ? '✓ macOS Menu Bar Icon' : '   macOS Menu Bar Icon',
+            onClick: () => toggleMenuBarIcon(),
+          });
+          items.push({ label: 'Open macOS VPN Settings…', onClick: () => openMacOsSettings() });
+        }
+        openContextMenu(btnMore, items);
+      };
+    }
   }
 
   function renderSidebarImportFileHtml() {
@@ -548,18 +570,19 @@ export function createVpnController({
       queueMicrotask(() => refresh({ silent: false, ensureMenuBar: true }));
     }
 
-    const menuBarHtml = vpnState.menuBar?.supported
-      ? `
-      <div class="vpn-menubar-strip">
-        <span class="vpn-menubar-label" title="Show or hide the VPN status icon in the top-right macOS Menu Bar">macOS Menu Bar Icon</span>
+    const menuBarHtml =
+      vpnState.menuBar?.supported && vpnState.tunnels.length > 0
+        ? `
+      <div class="ops-sub-footer">
+        <span class="ops-sub-footer-title" title="Show or hide the VPN status icon in the top-right macOS Menu Bar">macOS Menu Bar</span>
         <div class="vpn-menubar-controls">
           <button type="button" id="btnVpnMenuBarToggle" class="btn-sm ${vpnState.menuBar.visible ? 'primary' : 'secondary'}" ${vpnState.menuBarBusy ? 'disabled' : ''} aria-pressed="${vpnState.menuBar.visible ? 'true' : 'false'}" title="Toggle VPN icon in top-right macOS Menu Bar">
-            ${vpnState.menuBarBusy ? 'Updating…' : vpnState.menuBar.visible ? 'On' : 'Off'}
+            ${vpnState.menuBarBusy ? '…' : vpnState.menuBar.visible ? 'On' : 'Off'}
           </button>
           <button type="button" id="btnVpnMacSettings" class="icon-btn" title="Open macOS VPN Settings" aria-label="Open macOS VPN Settings">${VPN_ICONS.settings}</button>
         </div>
       </div>`
-      : '';
+        : '';
 
     const inlinePanelHtml =
       vpnState.sidebarPanel === 'import_file'
@@ -568,42 +591,74 @@ export function createVpnController({
           ? renderSidebarImportMacHtml()
           : '';
 
+    const q = vpnState.filter.trim().toLowerCase();
+    const shownTunnels = q
+      ? vpnState.tunnels.filter(
+          (t) =>
+            String(t.name || '').toLowerCase().includes(q) ||
+            String(t.protocolLabel || protocolShortTag(t)).toLowerCase().includes(q) ||
+            String(t.interface || '').toLowerCase().includes(q),
+        )
+      : vpnState.tunnels;
+
+    const filterHtml =
+      vpnState.tunnels.length > 5
+        ? `
+      <div class="ops-filter-bar">
+        <div class="input-wrap"><input id="vpnFilterInput" type="text" placeholder="Filter tunnels…" value="${esc(vpnState.filter)}" autocomplete="off" spellcheck="false" aria-label="Filter VPN tunnels" /></div>
+      </div>`
+        : '';
+
     let listHtml = '';
     if (vpnState.loading && !vpnState.loaded) {
       listHtml = '<div class="sidebar-empty">Loading VPN profiles…</div>';
     } else if (vpnState.error) {
       listHtml = `
-        <div class="sidebar-empty">
-          <div style="color:var(--sk-git-deleted);margin-bottom:8px">${esc(vpnState.error)}</div>
-          <button type="button" class="btn-sm secondary" id="btnVpnRetry">Retry</button>
+        <div class="ops-empty-card">
+          <div style="color:var(--sk-git-deleted)">${esc(vpnState.error)}</div>
+          <div class="ops-empty-actions"><button type="button" class="btn-sm secondary" id="btnVpnRetry">Retry</button></div>
         </div>`;
     } else if (vpnState.tunnels.length === 0) {
       listHtml = `
-        <div class="sidebar-empty vpn-empty-state">
-          <div class="vpn-empty-title">No VPN profiles</div>
-          <div>Import WireGuard (.conf) or OpenVPN (.ovpn / .zip) configs, create a new VPN profile, or link any macOS VPN (IKEv2, IPSec, L2TP, WireGuard, OpenVPN).</div>
-          <div class="vpn-empty-actions">
-            <button type="button" class="btn-sm primary" id="btnVpnEmptyImportFile">Import .conf / .ovpn / .zip</button>
-            <button type="button" class="btn-sm secondary" id="btnVpnEmptyAdd">Add VPN Profile</button>
-            <button type="button" class="btn-sm secondary" id="btnVpnEmptyImportMac">Import from macOS VPN</button>
+        <div class="ops-empty-card">
+          <div class="ops-empty-title">No VPN profiles</div>
+          <div>Import WireGuard (.conf) or OpenVPN (.ovpn) files, or link an existing macOS VPN.</div>
+          <div class="ops-empty-actions">
+            <button type="button" class="btn-sm primary" id="btnVpnEmptyImportFile">Import Profile</button>
+            <button type="button" class="btn-sm secondary" id="btnVpnEmptyAdd">New</button>
+            <button type="button" class="btn-sm secondary" id="btnVpnEmptyImportMac">macOS VPN</button>
           </div>
         </div>`;
+    } else if (shownTunnels.length === 0) {
+      listHtml = '<div class="sidebar-empty">No VPN profiles match this filter.</div>';
     } else {
-      listHtml = vpnState.tunnels
+      listHtml = shownTunnels
         .map((t) => {
           const isSelected = t.id === vpnState.selectedTunnelId;
+          const isConnected = t.state === 'connected';
           const failed = vpnState.busyId !== t.id && t.state === 'disconnected' && Boolean(t.lastError);
           const st = vpnState.busyId === t.id ? 'connecting' : failed ? 'failed' : t.state;
           const tag = protocolShortTag(t);
+          const sub = [t.address || t.interface || t.protocolLabel || '', t.status && t.status !== 'disconnected' ? t.status : ''].filter(Boolean).join(' · ');
           const toggleHint = vpnState.supported
-            ? ` · Double-click to ${t.state === 'connected' ? 'disconnect' : 'connect'}`
+            ? ` · Double-click to ${isConnected ? 'disconnect' : 'connect'}`
             : '';
           return `
-            <button type="button" class="vpn-tunnel-row ${isSelected ? 'selected' : ''}" data-vpn-select="${esc(t.id)}" title="${esc(t.name)} · ${esc(t.protocolLabel || tag)} (${esc(t.status)})${esc(toggleHint)}">
+            <div class="vpn-tunnel-row ${isSelected ? 'selected' : ''} ${isConnected ? 'is-connected' : ''} ${failed ? 'is-failed' : ''}" data-vpn-select="${esc(t.id)}" title="${esc(t.name)} · ${esc(t.protocolLabel || tag)} (${esc(t.status)})${esc(toggleHint)}">
               <span class="vpn-dot ${esc(st)}" aria-hidden="true"></span>
-              <span class="tree-name">${esc(t.name)}</span>
-              <span class="host-meta-tag">${esc(tag)}</span>
-            </button>
+              <button type="button" class="vpn-tunnel-main">
+                <span class="tree-name">${esc(t.name)}</span>
+                ${sub ? `<span class="vpn-tunnel-sub sk-sensitive">${esc(sub)}</span>` : ''}
+              </button>
+              <span class="host-meta-tag${isConnected ? ' is-on' : ''}">${esc(tag)}</span>
+              ${
+                vpnState.supported
+                  ? `<span class="row-actions">
+                      <button type="button" class="row-action-btn${isConnected ? ' danger' : ''}" data-vpn-toggle-row="${esc(t.id)}" title="${isConnected ? 'Disconnect' : 'Connect'}" aria-label="${isConnected ? 'Disconnect' : 'Connect'} ${esc(t.name)}" ${vpnState.busyId === t.id ? 'disabled' : ''}>${isConnected ? VPN_ICONS.stop : VPN_ICONS.play}</button>
+                    </span>`
+                  : ''
+              }
+            </div>
           `;
         })
         .join('');
@@ -626,10 +681,25 @@ export function createVpnController({
     container.innerHTML = `
       ${unsupportedHtml}
       ${staleDnsHtml}
-      ${menuBarHtml}
+      ${filterHtml}
       ${inlinePanelHtml}
       <div id="vpnTunnelList" class="tree-list scroller">${listHtml}</div>
+      ${menuBarHtml}
     `;
+
+    const vpnFilter = document.getElementById('vpnFilterInput');
+    if (vpnFilter) {
+      vpnFilter.oninput = () => {
+        vpnState.filter = vpnFilter.value;
+        const caret = vpnFilter.selectionStart;
+        rerenderSidebar();
+        const refreshed = document.getElementById('vpnFilterInput');
+        if (refreshed) {
+          refreshed.focus();
+          refreshed.setSelectionRange(caret, caret);
+        }
+      };
+    }
 
     const mbBtn = document.getElementById('btnVpnMenuBarToggle');
     if (mbBtn) mbBtn.onclick = () => toggleMenuBarIcon();
@@ -752,6 +822,13 @@ export function createVpnController({
         if (vpnState.supported) toggleTunnel(id, 'toggle');
       };
       listEl.onclick = (e) => {
+        const toggleBtn = e.target.closest('[data-vpn-toggle-row]');
+        if (toggleBtn) {
+          e.stopPropagation();
+          clearPendingSelect();
+          if (vpnState.supported) toggleTunnel(toggleBtn.dataset.vpnToggleRow, 'toggle');
+          return;
+        }
         const row = e.target.closest('[data-vpn-select]');
         if (!row) return;
         const id = row.dataset.vpnSelect;

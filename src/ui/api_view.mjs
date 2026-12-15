@@ -545,13 +545,13 @@ export function createApiController({
       `);
     } else if (apiState.requests.length === 0) {
       parts.push(`
-        <div class="sidebar-empty vpn-empty-state">
-          <div class="vpn-empty-title">No API collections yet</div>
-          <div>Open a local Bruno / OpenCollection folder, or save .bru requests in .sidekick/api/.</div>
-          <div class="vpn-empty-actions">
+        <div class="ops-empty-card">
+          <div class="ops-empty-title">No API collections</div>
+          <div>Open a local Bruno / OpenCollection folder or save requests inside .sidekick/api/.</div>
+          <div class="ops-empty-actions">
             <button type="button" class="btn-sm primary" id="btnApiEmptyNew">New Request</button>
-            <button type="button" class="btn-sm secondary" id="btnApiEmptyNewWs">New WebSocket</button>
-            <button type="button" class="btn-sm secondary" id="btnApiEmptyImport">Open / Import Collection</button>
+            <button type="button" class="btn-sm secondary" id="btnApiEmptyNewWs">WebSocket</button>
+            <button type="button" class="btn-sm secondary" id="btnApiEmptyImport">Import</button>
           </div>
         </div>
       `);
@@ -713,22 +713,16 @@ export function createApiController({
             ? `<button type="button" id="btnApiToggleVars" class="btn-sm ${apiState.showEnvVars ? 'primary' : 'secondary'}" title="Inspect active environment variables">Vars</button>`
             : ''
         }
-        ${
-          activeEnv?.source === 'bru' || activeEnv?.source === 'opencollection'
-            ? `<button type="button" id="btnApiEditEnv" class="btn-sm secondary" title="Edit Environment">Edit</button>`
-            : ''
-        }
-        <button type="button" id="btnApiNewEnv" class="btn-sm secondary" title="Create .bru Environment">+ Env</button>
-        <button type="button" id="btnApiGlobalEnv" class="btn-sm secondary" title="Variables shared by every project">Global</button>
+        <button type="button" id="btnApiEnvMore" class="icon-btn api-env-more-btn" title="Environment Options (Edit, + Env, Global)" aria-label="Environment Options">${ICONS.ellipsis}</button>
       </div>
       ${envVarsHtml}
       ${envEditorHtml}
       ${
         apiState.requests.length > 0
           ? `
-      <div class="hosts-controls" style="padding:6px 8px">
+      <div class="ops-filter-bar">
         <div class="input-wrap">
-          <input id="apiFilterInput" type="text" placeholder="Filter requests..." value="${esc(apiState.filter)}" autocomplete="off" spellcheck="false" aria-label="Filter saved requests" />
+          <input id="apiFilterInput" type="text" placeholder="Filter requests…" value="${esc(apiState.filter)}" autocomplete="off" spellcheck="false" aria-label="Filter saved requests" />
         </div>
       </div>`
           : ''

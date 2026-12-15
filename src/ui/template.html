@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" style="background:#111214;color-scheme:dark">
+<html lang="en" data-theme="dark" data-layout="classic" data-sidebar-side="right" data-terminal-dock="bottom" style="background:#111214;color-scheme:dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="color-scheme" content="dark" />
@@ -143,6 +143,9 @@
       <!-- Draggable Resize Sash -->
       <div id="resizeSash" class="sash" role="separator" aria-orientation="vertical" aria-label="Resize sidebar"></div>
 
+      <!-- Focus Drawer Backdrop (overlay layout only) -->
+      <div id="focusBackdrop" class="focus-backdrop" hidden></div>
+
       <!-- Right: Sidebar (Explorer / Search / Source Control) -->
       <aside id="sidebar" class="sidebar" aria-label="Project Sidebar">
         <div class="sidebar-header">
@@ -184,7 +187,19 @@
           <span id="servicesBadge" class="activity-badge" hidden>0</span>
         </button>
 
+        <div class="activity-spacer activity-spacer-top" aria-hidden="true"></div>
+
+        <button type="button" id="btnQuickOpenTop" class="top-quickopen-btn" title="Quick Open File (⌘P)" aria-label="Quick Open File">
+          <span class="codicon codicon-search" aria-hidden="true"></span>
+          <span class="top-quickopen-label">Quick Open…</span>
+          <kbd class="top-quickopen-kbd">⌘P</kbd>
+        </button>
+
         <div class="activity-spacer"></div>
+
+        <button type="button" id="btnLayoutSwitch" class="activity-btn" title="Switch Workbench Layout (Classic IDE)" aria-label="Switch Workbench Layout">
+          <span class="codicon codicon-split-horizontal" aria-hidden="true"></span>
+        </button>
 
         <button type="button" id="btnReloadPlugin" class="activity-btn" title="Reload Sidekick Plugin (⌥⇧⌘R)" aria-label="Reload Sidekick Plugin" hidden>
           <span class="codicon codicon-refresh" aria-hidden="true"></span>

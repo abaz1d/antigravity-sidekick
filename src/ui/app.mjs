@@ -787,6 +787,7 @@ const vpnCtrl = createVpnController({
   callTool,
   ICONS,
   showToast,
+  openContextMenu,
   openVpnTabInWorkbench,
   closeVpnTabById,
   rerenderSidebar: () => {

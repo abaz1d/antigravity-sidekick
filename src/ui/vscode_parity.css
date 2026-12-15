@@ -54,9 +54,15 @@ body {
   scrollbar-width: auto;
 }
 
+/* One scrollbar size for the whole UI. Monaco (scrollbar.*ScrollbarSize) and xterm (overviewRuler.width)
+   use the same number: keep SK_SCROLLBAR_SIZE in src/ui/scrollbar_size.mjs in sync. */
+:root {
+  --sk-scrollbar-size: 10px;
+}
+
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: var(--sk-scrollbar-size);
+  height: var(--sk-scrollbar-size);
 }
 
 ::-webkit-scrollbar-track,
@@ -64,14 +70,12 @@ body {
   background: transparent;
 }
 
+/* The thumb is always visible (like VS Code's scrollbarSlider.background) so every scrollable area shows
+   that it scrolls; hover/active only strengthen it. Never make the resting thumb transparent again:
+   per-container fixes were needed for PDF, tables and every new view. Opt out with scrollbar-width: none. */
 ::-webkit-scrollbar-thumb {
-  background: transparent;
-  border-radius: 999px;
-}
-
-*:hover::-webkit-scrollbar-thumb,
-.scroller:hover::-webkit-scrollbar-thumb {
   background: var(--sk-scrollbar-thumb);
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
@@ -1327,5 +1331,537 @@ select {
   flex: 1 1 0;
   height: 100%;
   min-height: 0;
+}
+
+/* ---- Configurable Workbench Layouts (Compact Top-Rail, Focus Drawer, Classic IDE) ---- */
+.top-quickopen-btn,
+.activity-spacer-top {
+  display: none;
+}
+
+.focus-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 24;
+  background: rgba(0, 0, 0, 0.24);
+}
+
+.focus-backdrop[hidden] {
+  display: none;
+}
+
+:root[data-theme="light"] .focus-backdrop,
+:root[data-theme-mode="light"] .focus-backdrop {
+  background: rgba(15, 23, 42, 0.14);
+}
+
+:root[data-layout="compact"] .workbench,
+:root[data-layout="focus"] .workbench {
+  flex-direction: column;
+}
+
+:root[data-layout="compact"] .workbench-content,
+:root[data-layout="focus"] .workbench-content {
+  position: relative;
+}
+
+:root[data-layout="compact"] .activity-bar,
+:root[data-layout="focus"] .activity-bar {
+  order: -1;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  height: 34px;
+  padding: 0 8px;
+  gap: 2px;
+  background: var(--sk-tabbar-bg);
+  border-left: none;
+  border-bottom: 1px solid var(--sk-border);
+}
+
+:root[data-layout="compact"] .activity-btn,
+:root[data-layout="focus"] .activity-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 5px;
+}
+
+:root[data-layout="compact"] .activity-btn .codicon,
+:root[data-layout="focus"] .activity-btn .codicon {
+  width: 15px;
+  height: 15px;
+  font-size: 15px;
+}
+
+:root[data-layout="compact"] .activity-btn.active::after,
+:root[data-layout="focus"] .activity-btn.active::after {
+  left: 5px;
+  right: 5px;
+  top: auto;
+  bottom: -3px;
+  width: auto;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+}
+
+:root[data-layout="compact"] .activity-badge,
+:root[data-layout="focus"] .activity-badge {
+  top: 1px;
+  right: 1px;
+  bottom: auto;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  font-size: 9px;
+  line-height: 13px;
+}
+
+:root[data-layout="compact"] .activity-vpn-dot,
+:root[data-layout="focus"] .activity-vpn-dot {
+  top: 3px;
+  right: 3px;
+  bottom: auto;
+  width: 6px;
+  height: 6px;
+}
+
+:root[data-layout="compact"] .activity-spacer-top,
+:root[data-layout="focus"] .activity-spacer-top {
+  display: block;
+}
+
+:root[data-layout="compact"] .top-quickopen-btn,
+:root[data-layout="focus"] .top-quickopen-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  min-width: 148px;
+  max-width: 260px;
+  flex: 0 1 220px;
+  margin: 0 8px;
+  padding: 0 9px;
+  border-radius: 5px;
+  border: 1px solid var(--sk-border);
+  background: var(--sk-input-bg);
+  color: var(--sk-text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 130ms ease, color 130ms ease, background-color 130ms ease;
+}
+
+:root[data-layout="compact"] .top-quickopen-btn .codicon,
+:root[data-layout="focus"] .top-quickopen-btn .codicon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+:root[data-layout="compact"] .top-quickopen-label,
+:root[data-layout="focus"] .top-quickopen-label {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.2;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root[data-layout="compact"] .top-quickopen-kbd,
+:root[data-layout="focus"] .top-quickopen-kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 1;
+  color: var(--sk-text-muted);
+  opacity: 0.75;
+  border: none;
+  background: transparent;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+:root[data-layout="compact"] .top-quickopen-btn:hover,
+:root[data-layout="compact"] .top-quickopen-btn:focus-visible,
+:root[data-layout="focus"] .top-quickopen-btn:hover,
+:root[data-layout="focus"] .top-quickopen-btn:focus-visible {
+  border-color: var(--sk-border-strong);
+  color: var(--sk-text-bright);
+  background: var(--sk-hover);
+  outline: none;
+}
+
+@media (max-width: 620px) {
+  :root[data-layout="compact"] .top-quickopen-btn,
+  :root[data-layout="focus"] .top-quickopen-btn,
+  :root[data-layout="compact"] .activity-spacer-top,
+  :root[data-layout="focus"] .activity-spacer-top {
+    display: none;
+  }
+}
+
+@media (max-width: 400px) {
+  :root[data-layout="compact"] .activity-bar,
+  :root[data-layout="focus"] .activity-bar {
+    padding: 0 4px;
+    gap: 1px;
+  }
+  :root[data-layout="compact"] .activity-btn,
+  :root[data-layout="focus"] .activity-btn {
+    width: 25px;
+    height: 25px;
+  }
+}
+
+:root[data-layout="classic"][data-sidebar-side="left"] .activity-bar {
+  order: -1;
+  border-left: none;
+  border-right: 1px solid var(--sk-border);
+}
+
+:root[data-layout="classic"][data-sidebar-side="left"] .activity-btn.active::after {
+  right: auto;
+  left: -5px;
+  border-radius: 0 2px 2px 0;
+}
+
+@keyframes sk-focus-drawer-r {
+  from { opacity: 0; transform: translateX(12px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes sk-focus-drawer-l {
+  from { opacity: 0; transform: translateX(-12px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@media (min-width: 561px) {
+  :root[data-sidebar-side="left"] .app-shell:not(.is-narrow) .sidebar {
+    order: -2;
+  }
+  :root[data-sidebar-side="left"] .app-shell:not(.is-narrow) .sash {
+    order: -1;
+  }
+  :root[data-sidebar-side="left"] .app-shell:not(.is-narrow) .editor-pane {
+    order: 0;
+  }
+
+  :root[data-layout="focus"] .app-shell:not(.is-narrow) .sidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    z-index: 25;
+    border-left: 1px solid var(--sk-border-strong);
+    box-shadow: -8px 0 28px var(--sk-widget-shadow);
+    animation: sk-focus-drawer-r 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  :root[data-layout="focus"][data-sidebar-side="left"] .app-shell:not(.is-narrow) .sidebar {
+    right: auto;
+    left: 0;
+    border-left: none;
+    border-right: 1px solid var(--sk-border-strong);
+    box-shadow: 8px 0 28px var(--sk-widget-shadow);
+    animation: sk-focus-drawer-l 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+}
+
+@media (min-width: 640px) {
+  :root[data-terminal-dock="right"] .app-shell:not(.is-narrow) .editor-pane {
+    flex-direction: row;
+  }
+  :root[data-terminal-dock="right"] .app-shell:not(.is-narrow) .editor-main {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+  }
+  :root[data-terminal-dock="right"] .app-shell:not(.is-narrow) .sash-h {
+    width: 5px;
+    height: auto;
+    margin: 0 -2px;
+    cursor: col-resize;
+  }
+  :root[data-terminal-dock="right"] .app-shell:not(.is-narrow) .sash-h::after {
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    right: auto;
+    width: 1px;
+    height: auto;
+  }
+  :root[data-terminal-dock="right"] .app-shell:not(.is-narrow) .sash-h:hover::after,
+  :root[data-terminal-dock="right"] .app-shell:not(.is-narrow) .sash-h.dragging::after {
+    width: 2px;
+    height: auto;
+    margin-left: -0.5px;
+    margin-top: 0;
+  }
+  :root[data-terminal-dock="right"] .app-shell:not(.is-narrow) .terminal-drawer {
+    width: 340px;
+    min-width: 240px;
+    max-width: 72%;
+    height: auto !important;
+    min-height: 0;
+    max-height: none;
+    border-top: none;
+    border-left: 1px solid var(--sk-border);
+  }
+  :root[data-terminal-dock="right"] .app-shell:not(.is-narrow) .terminal-drawer.maximized {
+    width: 72% !important;
+    height: auto !important;
+  }
+  :root[data-terminal-dock="right"] .app-shell:not(.is-narrow) .term-header {
+    height: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-layout="focus"] .app-shell:not(.is-narrow) .sidebar {
+    animation: none;
+  }
+}
+
+/* ---- Liner-Note Signal Matrix: Unified Ops Modules (VPN -> Services) ---- */
+.ops-filter-bar {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--sk-border);
+  background: var(--sk-sidebar-bg);
+  flex-shrink: 0;
+}
+
+.ops-filter-bar .input-wrap {
+  height: 26px;
+}
+
+.ops-sub-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  border-top: 1px solid var(--sk-border);
+  background: var(--sk-statusbar-bg);
+  font-size: 11.5px;
+  color: var(--sk-text-muted);
+  flex-shrink: 0;
+}
+
+.ops-sub-footer-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ops-empty-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 12px;
+  text-align: left;
+  color: var(--sk-text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ops-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sk-text-bright);
+}
+
+.ops-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+/* Unified horizontal strip bar for API Env selector + single action row */
+.api-env-bar {
+  flex-wrap: nowrap;
+  padding: 6px 8px;
+  gap: 4px;
+}
+
+.api-env-bar .btn-sm {
+  height: 26px;
+  padding: 0 7px;
+  flex-shrink: 0;
+}
+
+.api-env-more-btn {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+}
+
+/* Fixed-width monospace method tag column in API Client */
+.api-method-tag {
+  min-width: 34px;
+  width: 34px;
+  text-align: left;
+  font-family: var(--sk-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.api-req-row {
+  position: relative;
+  border-bottom: 1px solid var(--sk-border);
+}
+
+/* Shared Liner-Note 3px leading signal-strip indicator on active / connected / expanded ops rows */
+.vpn-tunnel-row,
+.host-card,
+.snippet-card,
+.db-conn-row,
+.svc-row {
+  position: relative;
+  border-bottom: 1px solid var(--sk-border);
+}
+
+.vpn-tunnel-row {
+  height: auto;
+  min-height: 36px;
+  padding: 6px 10px 6px 13px;
+}
+
+.vpn-tunnel-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 1px;
+}
+
+.vpn-tunnel-row .tree-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--sk-text-bright);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vpn-tunnel-sub {
+  font-family: var(--sk-font-mono);
+  font-size: 11px;
+  color: var(--sk-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vpn-tunnel-row .row-actions {
+  display: none;
+  flex-shrink: 0;
+}
+
+.vpn-tunnel-row:hover .row-actions,
+.vpn-tunnel-row:focus-within .row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.vpn-tunnel-row.is-connected::before,
+.host-card.has-live-tunnel::before,
+.db-conn-row.is-connected::before,
+.svc-row.is-running::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 14px;
+  border-radius: 1.5px;
+  background: var(--sk-git-added);
+}
+
+.vpn-tunnel-row.is-failed::before,
+.db-conn-row.is-error::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 14px;
+  border-radius: 1.5px;
+  background: var(--sk-git-deleted);
+}
+
+.db-conn-row.expanded::before,
+.api-req-row.selected::before,
+.vpn-tunnel-row.selected:not(.is-connected):not(.is-failed)::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 14px;
+  border-radius: 1.5px;
+  background: var(--sk-focus);
+}
+
+.db-conn-row {
+  padding: 6px 8px 6px 11px;
+}
+
+.db-conn-title .tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.svc-row {
+  border-top: none;
+  padding: 7px 10px 7px 13px;
+}
+
+.svc-row.svc-hover-acts {
+  padding-right: 10px;
+}
+
+.svc-row.svc-hover-acts:hover,
+.svc-row.svc-hover-acts:focus-within {
+  padding-right: var(--svc-acts, 64px);
+}
+
+.svc-port-badge {
+  min-width: 46px;
+}
+
+.host-card,
+.snippet-card {
+  padding: 7px 10px 7px 13px;
+}
+
+.hosts-controls {
+  padding: 6px 8px;
+}
+
+.hosts-quick-row .btn-sm {
+  height: 26px;
+  padding: 0 8px;
 }
 

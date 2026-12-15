@@ -946,7 +946,7 @@ export function createHostsAndSftpController({
             .join('')
         : '';
       return `
-              <div class="host-card hosts-nested-card${tunnelsOpen ? ' has-tunnels' : ''}" style="--depth:${depth}" data-host-id="${esc(h.id)}">
+              <div class="host-card hosts-nested-card${tunnelsOpen ? ' has-tunnels' : ''}${activeCount > 0 ? ' has-live-tunnel' : ''}" style="--depth:${depth}" data-host-id="${esc(h.id)}">
                 ${hostsGuidesHtml(depth + 1)}
                 <button type="button" class="host-card-main" data-host-ssh="${esc(h.id)}" title="Open ${esc(PROTOCOL_LABELS[h.protocol || 'ssh'])} Terminal: ${esc(target)}">
                   <span class="host-card-title">
@@ -959,24 +959,13 @@ export function createHostsAndSftpController({
                   <span class="host-card-meta sk-sensitive">${esc(target)}${h.proxyJump ? ` via ${esc(h.proxyJump)}` : ''}${h.lastUsedAt ? ` · last used ${esc(formatRelativeTime(h.lastUsedAt))}` : ''}</span>
                 </button>
                 <div class="host-card-actions">
-                  <button type="button" class="row-action-btn" data-host-ssh="${esc(h.id)}" title="Open Terminal" aria-label="Connect ${esc(h.label)}">${HOST_ICONS.terminal}</button>
                   ${
                     (h.protocol || 'ssh') === 'ssh'
                       ? `<button type="button" class="row-action-btn" data-host-sftp="${esc(h.id)}" title="Open SFTP Dual-Pane" aria-label="SFTP ${esc(h.label)}">${HOST_ICONS.sftp}</button>`
                       : ''
                   }
-                  ${
-                    rules.length && h.source === 'local' && !inRecent
-                      ? `<button type="button" class="row-action-btn" data-host-tunnels="${esc(h.id)}" title="Port Forwarding (${rules.length})" aria-label="Port forwarding for ${esc(h.label)}" aria-expanded="${tunnelsOpen}">${HOST_ICONS.tunnel}</button>`
-                      : ''
-                  }
                   <button type="button" class="row-action-btn" data-host-copy="${esc(h.id)}" title="Copy SSH Config" aria-label="Copy config ${esc(h.label)}">${HOST_ICONS.copy}</button>
-                  <button type="button" class="row-action-btn" data-host-edit="${esc(h.id)}" title="${h.source === 'local' ? 'Edit Host' : 'Save Local Copy'}" aria-label="Edit ${esc(h.label)}">${HOST_ICONS.edit}</button>
-                  ${
-                    h.source === 'local' && !inRecent
-                      ? `<button type="button" class="row-action-btn" data-host-del="${esc(h.id)}" title="Delete Host" aria-label="Delete ${esc(h.label)}">${HOST_ICONS.trash}</button>`
-                      : ''
-                  }
+                  <button type="button" class="row-action-btn" data-host-more="${esc(h.id)}" data-host-recent="${inRecent ? '1' : '0'}" title="More Host Actions" aria-label="More actions for ${esc(h.label)}">${ICONS.ellipsis}</button>
                 </div>
                 ${tunnelRows ? `<div class="pf-tunnel-list">${tunnelRows}</div>` : ''}
               </div>`;
@@ -1092,15 +1081,8 @@ export function createHostsAndSftpController({
               </button>
               <div class="snippet-card-actions">
                 <button type="button" class="row-action-btn" data-snip-run="${esc(sn.id)}" title="Run in Active Terminal" aria-label="Run ${esc(sn.title)}">${HOST_ICONS.play}</button>
-                <button type="button" class="row-action-btn" data-snip-paste="${esc(sn.id)}" title="Paste Without Enter" aria-label="Paste ${esc(sn.title)}">${HOST_ICONS.pasteCmd}</button>
                 <button type="button" class="row-action-btn" data-snip-copy="${esc(sn.id)}" title="Copy Command" aria-label="Copy ${esc(sn.title)}">${HOST_ICONS.copy}</button>
-                ${
-                  liveCount > 1
-                    ? `<button type="button" class="row-action-btn" data-snip-run-all="${esc(sn.id)}" title="Run in All ${liveCount} Live Terminals" aria-label="Run ${esc(sn.title)} in all terminals">${HOST_ICONS.broadcast}</button>`
-                    : ''
-                }
-                <button type="button" class="row-action-btn" data-snip-edit="${esc(sn.id)}" title="Edit Snippet" aria-label="Edit ${esc(sn.title)}">${HOST_ICONS.edit}</button>
-                <button type="button" class="row-action-btn" data-snip-del="${esc(sn.id)}" title="Delete Snippet" aria-label="Delete ${esc(sn.title)}">${HOST_ICONS.trash}</button>
+                <button type="button" class="row-action-btn" data-snip-more="${esc(sn.id)}" title="More Snippet Actions" aria-label="More actions for ${esc(sn.title)}">${ICONS.ellipsis}</button>
               </div>
             </div>
           `;
@@ -1174,13 +1156,14 @@ export function createHostsAndSftpController({
                 ? renderExportHtml()
                 : '';
 
+    const looksLikeSshTarget = /[@:]|\./.test(hostState.query.trim());
     container.innerHTML = `
       <div class="hosts-controls">
         <div class="hosts-quick-row">
           <div class="input-wrap">
-            <input id="hostQuickInput" type="text" placeholder="Filter or ssh user@host..." value="${esc(hostState.query)}" autocomplete="off" spellcheck="false" aria-label="Find a host, snippet, or quick connect" />
+            <input id="hostQuickInput" type="text" placeholder="Filter or ssh user@host…" value="${esc(hostState.query)}" autocomplete="off" spellcheck="false" aria-label="Find a host, snippet, or quick connect" />
           </div>
-          <button type="button" id="btnHostQuickConnect" class="btn-sm primary" title="Connect via SSH">Connect</button>
+          <button type="button" id="btnHostQuickConnect" class="btn-sm ${looksLikeSshTarget ? 'primary' : 'secondary'}" title="Connect via SSH">Connect</button>
         </div>
       </div>
       ${inlinePanelHtml}
@@ -1556,6 +1539,83 @@ export function createHostsAndSftpController({
     const listEl = document.getElementById('hostsList');
     if (listEl) {
       listEl.onclick = async (e) => {
+        const hostMoreBtn = e.target.closest('[data-host-more]');
+        if (hostMoreBtn && openContextMenu) {
+          e.stopPropagation();
+          const h = hostState.hosts.find((x) => x.id === hostMoreBtn.dataset.hostMore);
+          if (!h) return;
+          const inRec = hostMoreBtn.dataset.hostRecent === '1';
+          const rules = h.portForwards || [];
+          const items = [
+            { label: `Open ${PROTOCOL_LABELS[h.protocol || 'ssh']} Terminal`, onClick: () => openSshTerminal(h) },
+          ];
+          if (rules.length && h.source === 'local' && !inRec) {
+            items.push({
+              label: hostState.expandedTunnels.has(h.id) ? `Hide Port Forwarding (${rules.length})` : `Port Forwarding (${rules.length})`,
+              onClick: () => {
+                if (hostState.expandedTunnels.has(h.id)) hostState.expandedTunnels.delete(h.id);
+                else hostState.expandedTunnels.add(h.id);
+                renderHostsBody(container);
+              },
+            });
+          }
+          items.push({
+            label: h.source === 'local' ? 'Edit Host…' : 'Save Local Copy…',
+            onClick: () => openAddHostForm(h),
+          });
+          if (h.source === 'local' && !inRec) {
+            items.push({ sep: true });
+            items.push({
+              label: 'Delete Host',
+              onClick: () => {
+                hostState.confirmDeleteHost = { id: h.id, label: h.label };
+                hostState.confirmDeleteSnippet = null;
+                hostState.panelMode = null;
+                renderHostsBody(container);
+              },
+            });
+          }
+          openContextMenu(hostMoreBtn, items);
+          return;
+        }
+        const snipMoreBtn = e.target.closest('[data-snip-more]');
+        if (snipMoreBtn && openContextMenu) {
+          e.stopPropagation();
+          const sn = hostState.snippets.find((x) => x.id === snipMoreBtn.dataset.snipMore);
+          if (!sn) return;
+          const lc = getLiveTerminalCount?.() || 0;
+          const items = [
+            {
+              label: 'Paste Without Enter',
+              onClick: async () => {
+                await sendSnippetToTerminal?.(sn.command, { run: false, all: false });
+                showToast(`Pasted "${sn.title}" to terminal`);
+              },
+            },
+          ];
+          if (lc > 1) {
+            items.push({
+              label: `Run in All ${lc} Terminals`,
+              onClick: async () => {
+                const count = await sendSnippetToTerminal?.(sn.command, { run: true, all: true });
+                showToast(`Ran "${sn.title}" in ${count || 0} terminal(s)`);
+              },
+            });
+          }
+          items.push({ label: 'Edit Snippet…', onClick: () => openSnippetForm(sn) });
+          items.push({ sep: true });
+          items.push({
+            label: 'Delete Snippet',
+            onClick: () => {
+              hostState.confirmDeleteSnippet = { id: sn.id, title: sn.title };
+              hostState.confirmDeleteHost = null;
+              hostState.panelMode = null;
+              renderHostsBody(container);
+            },
+          });
+          openContextMenu(snipMoreBtn, items);
+          return;
+        }
         const hostInlineAdd = e.target.closest('[data-host-add-inline]');
         if (hostInlineAdd) {
           e.stopPropagation();

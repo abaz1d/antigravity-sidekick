@@ -10791,6 +10791,13 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   background: var(--sk-sidebar-bg);
 }
 
+/* One separator line between connections: the group draws it below the last table; the row only needs its
+   own line when expanded (to split the header from its tables). The shared ops-row rule in vscode_parity.css
+   gave every row a line too, which doubled up with the group's. */
+.db-conn-row:not(.expanded) {
+  border-bottom: 0;
+}
+
 .db-conn-row.expanded {
   border-bottom: 1px solid var(--sk-border);
 }
