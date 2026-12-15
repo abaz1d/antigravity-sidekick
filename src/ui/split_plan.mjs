@@ -22,6 +22,11 @@ export function createPlanState(ws, res) {
       const splitIds = Array.isArray(f.hunkIds) && f.hunkIds.length ? f.hunkIds : null;
       const existing = fileByPath.get(f.relPath);
       if (existing) {
+        // Each group brings the text of its own hunks
+        for (const h of fullHunks || []) {
+          const known = h.text && existing.hunks?.find((x) => x.id === h.id);
+          if (known) known.text = h.text;
+        }
         if (existing.hunkGroups && splitIds) {
           for (const id of splitIds) existing.hunkGroups[id] = key;
           existing.add += f.add || 0;
@@ -40,7 +45,8 @@ export function createPlanState(ws, res) {
         origPath: f.origPath || null,
         add: f.add || 0,
         del: f.del || 0,
-        hunks: fullHunks,
+        hunks: fullHunks ? fullHunks.map((h) => ({ ...h })) : null,
+        diff: f.diff || '',
         group: hunkGroups ? null : key,
         hunkGroups,
       };
@@ -176,6 +182,42 @@ export function buildCommitPayload(plan) {
   });
 }
 
+/** The changed lines of a diff, without the git header above the first hunk. */
+function diffBody(text) {
+  const lines = String(text || '').replace(/\n$/, '').split('\n');
+  const first = lines.findIndex((l) => l.startsWith('@@'));
+  if (first >= 0) return lines.slice(first);
+  return lines.filter((l) => l && !l.startsWith('diff --git'));
+}
+
+function diffHtml(lines, key) {
+  const rows = lines
+    .map((l) => {
+      const cls = l.startsWith('@@') ? 'hunk' : l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : '';
+      return `<span class="${cls}">${esc(l) || ' '}</span>`;
+    })
+    .join('');
+  return `<pre class="scm-plan-diff" data-plan-scroll="${esc(key)}">${rows}</pre>`;
+}
+
+/** One patch with exactly what a commit of the plan holds, for reading in the viewer. */
+export function groupPatch(plan, key) {
+  const { relPaths, hunks } = groupContents(plan, key);
+  const wanted = new Map([...relPaths.map((p) => [p, null]), ...hunks.map((h) => [h.relPath, h.ids])]);
+  const out = [];
+  for (const f of plan.files) {
+    if (!wanted.has(f.relPath)) continue;
+    const ids = wanted.get(f.relPath);
+    out.push(`diff --git a/${f.origPath || f.relPath} b/${f.relPath}`);
+    const parts = f.hunks
+      ? f.hunks.filter((h) => !ids || ids.includes(h.id)).map((h) => diffBody(h.text || [h.header, ...h.preview].join('\n')))
+      : [diffBody(f.diff)];
+    const lines = parts.flat();
+    out.push(...(lines.length ? lines : [f.code === 'D' ? '(file deleted)' : '(no text preview — click the file name to open it)']));
+  }
+  return out.join('\n');
+}
+
 function groupLabel(plan, g) {
   const idx = plan.groups.indexOf(g) + 1;
   return `${idx} · ${g.scope || 'commit'}`;
@@ -198,9 +240,10 @@ function fileRowHtml(plan, f, groupKey) {
   const expanded = plan.expanded.has(expandKey);
   const partHunks = f.hunkGroups ? f.hunks.filter((h) => f.hunkGroups[h.id] === groupKey) : [];
   const hunkNote = f.hunkGroups ? `<span class="scm-plan-hunknote">${partHunks.length}/${f.hunks.length} hunks</span>` : '';
+  const toggle = `data-plan-hunks="${esc(f.relPath)}" data-plan-group="${esc(groupKey || OUT)}" aria-expanded="${expanded}"`;
   const hunkBtn = f.hunks
-    ? `<button type="button" class="row-action-btn" data-plan-hunks="${esc(f.relPath)}" data-plan-group="${esc(groupKey || OUT)}" title="${expanded ? 'Hide hunks' : 'Split this file by hunk'}" aria-expanded="${expanded}" aria-label="Hunks of ${esc(f.name)}">${ci('list-tree')}</button>`
-    : '';
+    ? `<button type="button" class="row-action-btn" ${toggle} title="${expanded ? 'Hide changes' : 'Show changes and split this file by hunk'}" aria-label="Hunks of ${esc(f.name)}">${ci('list-tree')}</button>`
+    : `<button type="button" class="row-action-btn" ${toggle} title="${expanded ? 'Hide changes' : 'Show changes'}" aria-label="Changes in ${esc(f.name)}">${ci(expanded ? 'chevron-down' : 'chevron-right')}</button>`;
   const head = `
     <div class="scm-plan-file" draggable="true" data-plan-drag="${esc(f.relPath)}">
       <span class="scm-plan-code code-${esc(f.code)}" title="${esc(f.code)}">${esc(f.code)}</span>
@@ -212,17 +255,22 @@ function fileRowHtml(plan, f, groupKey) {
       ${hunkBtn}
       ${f.hunkGroups ? '' : moveSelect(plan, f.group, `data-plan-move="${esc(f.relPath)}"`)}
     </div>`;
-  if (!expanded || !f.hunks) return head;
+  if (!expanded) return head;
+  if (!f.hunks) {
+    const lines = diffBody(f.diff);
+    const empty = f.code === 'D' ? 'File deleted' : 'No text preview for this file';
+    return `${head}<div class="scm-plan-hunks">${lines.length ? diffHtml(lines, expandKey) : `<div class="scm-plan-empty">${empty}</div>`}</div>`;
+  }
   const list = (f.hunkGroups ? partHunks : f.hunks)
     .map(
       (h) => `
-      <div class="scm-plan-hunk" draggable="true" data-plan-drag="${esc(f.relPath)}" data-plan-drag-hunk="${esc(h.id)}">
-        <div class="scm-plan-hunk-head" title="${esc(h.header)}">
+      <div class="scm-plan-hunk">
+        <div class="scm-plan-hunk-head" draggable="true" data-plan-drag="${esc(f.relPath)}" data-plan-drag-hunk="${esc(h.id)}" title="${esc(h.header)}">
           <code>${esc(h.header.replace(/^(@@[^@]*@@).*/, '$1'))}</code>
           <span class="scm-plan-stat"><span class="add">+${h.add}</span><span class="del">−${h.del}</span></span>
           ${moveSelect(plan, f.hunkGroups ? f.hunkGroups[h.id] : f.group, `data-plan-move-hunk="${esc(h.id)}" data-plan-file="${esc(f.relPath)}"`)}
         </div>
-        <pre class="scm-plan-hunk-preview">${h.preview.map((l) => `<span class="${l.startsWith('+') ? 'add' : 'del'}">${esc(l)}</span>`).join('\n')}</pre>
+        ${diffHtml(h.text ? diffBody(h.text).filter((l) => !l.startsWith('@@')) : h.preview, `${expandKey}\u0000${h.id}`)}
       </div>`,
     )
     .join('');
@@ -260,6 +308,7 @@ export function renderPlanHtml(plan, { isBusy = false, regenerating = new Set() 
             <span class="scm-plan-count">${files.length} file${files.length === 1 ? '' : 's'}</span>
           </label>
           <span class="scm-plan-tools">
+            <button type="button" class="row-action-btn" data-plan-view="${esc(g.key)}" title="View all changes in this commit" aria-label="View changes of commit ${idx + 1}" ${files.length ? '' : 'disabled'}>${ci('diff')}</button>
             <button type="button" class="row-action-btn" data-plan-regen="${esc(g.key)}" title="Regenerate message from these files" aria-label="Regenerate message for commit ${idx + 1}" ${busy || !files.length ? 'disabled' : ''}>${ci('sparkle', busy ? 'codicon-modifier-spin' : '')}</button>
             <button type="button" class="row-action-btn" data-plan-up="${esc(g.key)}" title="Commit earlier" aria-label="Move commit ${idx + 1} up" ${idx === 0 ? 'disabled' : ''}>${ci('arrow-up')}</button>
             <button type="button" class="row-action-btn" data-plan-down="${esc(g.key)}" title="Commit later" aria-label="Move commit ${idx + 1} down" ${idx === plan.groups.length - 1 ? 'disabled' : ''}>${ci('arrow-down')}</button>
@@ -306,16 +355,22 @@ export function renderPlanHtml(plan, { isBusy = false, regenerating = new Set() 
     </div>`;
 }
 
-/** Wires the rendered plan. handlers: { rerender, submit, cancel, regenerate(key), openDiff(relPath) } */
+/** Wires the rendered plan. handlers: { rerender, submit, cancel, regenerate(key), openDiff(relPath), openGroupDiff(key) } */
 export function bindPlan(container, plan, handlers) {
   const card = container.querySelector('.scm-plan-card');
   if (!card) return;
   const rerender = () => {
     const list = card.querySelector('.scm-plan-list');
     const scroll = list ? list.scrollTop : 0;
+    const open = new Map(
+      [...card.querySelectorAll('[data-plan-scroll]')].map((el) => [el.dataset.planScroll, [el.scrollTop, el.scrollLeft]]),
+    );
     handlers.rerender();
     const next = container.querySelector('.scm-plan-card .scm-plan-list');
     if (next) next.scrollTop = scroll;
+    container.querySelectorAll('.scm-plan-card [data-plan-scroll]').forEach((el) => {
+      [el.scrollTop, el.scrollLeft] = open.get(el.dataset.planScroll) || [0, 0];
+    });
   };
 
   card.querySelectorAll('[data-plan-msg]').forEach((ta) => {
@@ -345,7 +400,7 @@ export function bindPlan(container, plan, handlers) {
   });
 
   card.onclick = (e) => {
-    const btn = e.target.closest('[data-plan-hunks],[data-plan-up],[data-plan-down],[data-plan-merge],[data-plan-remove],[data-plan-regen],[data-plan-open]');
+    const btn = e.target.closest('[data-plan-hunks],[data-plan-up],[data-plan-down],[data-plan-merge],[data-plan-remove],[data-plan-regen],[data-plan-open],[data-plan-view]');
     if (!btn || btn.disabled) return;
     e.preventDefault();
     const d = btn.dataset;
@@ -361,6 +416,7 @@ export function bindPlan(container, plan, handlers) {
     } else if (d.planRemove) removeGroup(plan, d.planRemove);
     else if (d.planRegen) return handlers.regenerate(d.planRegen);
     else if (d.planOpen) return handlers.openDiff(d.planOpen);
+    else if (d.planView) return handlers.openGroupDiff?.(d.planView);
     rerender();
   };
 

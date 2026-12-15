@@ -4,6 +4,7 @@ import {
   addGroup,
   buildCommitPayload,
   createPlanState,
+  groupPatch,
   mergeGroup,
   moveFile,
   moveGroup,
@@ -141,4 +142,46 @@ test('createPlanState merges server-split hunks across groups and renders Regene
   const html = renderPlanHtml(plan);
   assert.match(html, /id="commitPlanRegenStale"/);
   assert.match(html, /Regenerate Stale \(2\)/);
+});
+
+test('each file shows its change and a commit can be read as one patch', () => {
+  const withText = [
+    { ...hunks[0], text: '@@ -1,3 +1,3 @@\n-x\n+y <top>\n' },
+    { ...hunks[1], text: '@@ -30,3 +30,3 @@\n-p\n+q\n' },
+  ];
+  const plan = createPlanState('/ws', {
+    batchId: 'B3',
+    groups: [
+      {
+        scope: 'a',
+        message: 'a',
+        files: [
+          { relPath: 'src/shared.mjs', code: 'M', add: 1, del: 1, hunkIds: ['0:a'], hunks: [withText[0], hunks[1]] },
+          { relPath: 'src/new.mjs', code: 'A', add: 1, del: 0, diff: 'diff --git a/src/new.mjs b/src/new.mjs\n--- /dev/null\n+++ b/src/new.mjs\n@@ -0,0 +1 @@\n+fresh' },
+        ],
+      },
+      {
+        scope: 'b',
+        message: 'b',
+        files: [{ relPath: 'src/shared.mjs', code: 'M', add: 1, del: 1, hunkIds: ['1:b'], hunks: [hunks[0], withText[1]] }],
+      },
+    ],
+  });
+  const [g1, g2] = plan.groups.map((g) => g.key);
+  assert.equal(groupPatch(plan, g1), [
+    'diff --git a/src/shared.mjs b/src/shared.mjs',
+    '@@ -1,3 +1,3 @@', '-x', '+y <top>',
+    'diff --git a/src/new.mjs b/src/new.mjs',
+    '@@ -0,0 +1 @@', '+fresh',
+  ].join('\n'));
+  assert.match(groupPatch(plan, g2), /\+q$/);
+  assert.doesNotMatch(groupPatch(plan, g2), /\+y/);
+
+  plan.expanded.add(`${g1}\u0000src/shared.mjs`);
+  plan.expanded.add(`${g1}\u0000src/new.mjs`);
+  const html = renderPlanHtml(plan);
+  assert.match(html, /data-plan-view="g1"/);
+  assert.match(html, /\+y &lt;top&gt;/);
+  assert.match(html, /<span class="add">\+fresh<\/span>/);
+  assert.ok(!html.includes('<top>'));
 });

@@ -2337,7 +2337,8 @@ export function createSidekickServer(
     ) => {
       try {
         if (uiSession && currentWorkspace) {
-          stateStore.saveUiSession(currentWorkspace, uiSession);
+          const expectedRev = typeof knownRev === 'number' && Number.isFinite(knownRev) ? knownRev : null;
+          stateStore.saveUiSession(currentWorkspace, uiSession, { writer: instanceId, expectedRev });
         }
         if (saveOnly) {
           return okResult('Session saved', { saved: true });
@@ -2463,12 +2464,15 @@ export function createSidekickServer(
     currentWorkspace,
     currentWorkspaces,
     uiSession,
+    instanceId = null,
+    knownRev,
     rebuild = true,
     restartServer = false,
     preferProcessRestart = false,
   } = {}, extra) {
     if (uiSession && currentWorkspace) {
-      stateStore.saveUiSession(currentWorkspace, uiSession);
+      const expectedRev = typeof knownRev === 'number' && Number.isFinite(knownRev) ? knownRev : null;
+      stateStore.saveUiSession(currentWorkspace, uiSession, { writer: instanceId, expectedRev });
     }
     const pluginRoot = resolve(__dirname, '..');
     const buildRes = rebuild
@@ -2550,6 +2554,8 @@ export function createSidekickServer(
         currentWorkspace: z.string().optional(),
         currentWorkspaces: z.array(z.string()).optional(),
         uiSession: z.any().optional(),
+        instanceId: z.string().optional(),
+        knownRev: z.number().int().optional(),
         rebuild: z.boolean().optional(),
         restartServer: z.boolean().optional(),
       },
@@ -2601,10 +2607,12 @@ export function createSidekickServer(
         currentWorkspace: z.string().optional(),
         currentWorkspaces: z.array(z.string()).optional(),
         uiSession: z.any().optional(),
+        instanceId: z.string().optional(),
+        knownRev: z.number().int().optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ currentWorkspace, currentWorkspaces, uiSession } = {}, extra) => {
+    async ({ currentWorkspace, currentWorkspaces, uiSession, instanceId = null, knownRev } = {}, extra) => {
       try {
         const pluginRoot = resolve(__dirname, '..');
         const updateRes = await applyPluginUpdate(pluginRoot);
@@ -2613,6 +2621,8 @@ export function createSidekickServer(
             currentWorkspace,
             currentWorkspaces,
             uiSession,
+            instanceId,
+            knownRev,
             rebuild: true,
             restartServer: true,
             preferProcessRestart: Boolean(updateRes.depsInstalled),
