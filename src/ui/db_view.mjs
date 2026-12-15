@@ -24,6 +24,7 @@ const DB_ICONS = {
   table: ci('table'),
   view: ci('eye'),
   sql: ci('terminal'),
+  erd: ci('symbol-structure'),
   edit: ci('edit'),
   trash: ci('trash'),
   play: ci('play'),
@@ -3195,7 +3196,10 @@ export function createDbController({
       q.erd = await callTool('sidekick_db', {
         action: 'schema_diagram',
         connId: q.connId,
-        database: q.driver === 'postgres' ? q.database || undefined : undefined,
+        database: q.database || undefined,
+        schema: q.schema || undefined,
+        maxTables: q.maxTables || undefined,
+        inferRelations: q.inferRelations || undefined,
         workspaces: getWorkspaceList(),
       });
     } catch (err) {
@@ -3790,6 +3794,7 @@ export function createDbController({
                       : ''
                   }
                   ${c.driver === 'redis' ? `<button type="button" class="row-action-btn" data-db-redis-info="${esc(c.id)}" title="Server Info" aria-label="Redis server info for ${esc(c.label)}">${DB_ICONS.info}</button>` : ''}
+                  ${c.driver !== 'redis' && c.driver !== 'mongodb' ? `<button type="button" class="row-action-btn" data-db-erd="${esc(c.id)}" title="Open ER Diagram" aria-label="Open ER Diagram for ${esc(c.label)}">${DB_ICONS.erd}</button>` : ''}
                   <button type="button" class="row-action-btn" data-db-sql="${esc(c.id)}" title="${c.driver === 'redis' ? 'Open Redis CLI' : c.driver === 'mongodb' ? 'Open Mongo Shell' : 'Open SQL Query Runner'}" aria-label="${c.driver === 'redis' ? 'Open Redis CLI' : c.driver === 'mongodb' ? 'Open Mongo Shell' : 'Open SQL Runner'} for ${esc(c.label)}">${DB_ICONS.sql}</button>
                   ${
                     c.source === 'saved'

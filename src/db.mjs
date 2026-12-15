@@ -1558,6 +1558,7 @@ export class CliSqliteDatabaseSync {
     this.filePath = filePath;
     this.readOnly = Boolean(readOnly);
     this.sqliteBin = findSqliteCli() || (process.platform === 'win32' ? 'sqlite3.exe' : 'sqlite3');
+    this._batchAls = new AsyncLocalStorage();
     if (!this.readOnly && filePath && filePath !== ':memory:' && !existsSync(filePath)) {
       writeFileSync(filePath, '');
     }
@@ -1844,6 +1845,8 @@ export class DbManager {
     this.envCache = new Map(); // id -> full discovered connection (with sourceFile)
     this.activeClients = new Map(); // id -> { driver, client, timer, connectedAt }
     this._connecting = new Map(); // id -> in-flight connect promise
+    this._txnLocks = new Map(); // lockKey -> { tail, waitPromise, waitResolve, inFlight, drainResolve }
+    this._txnAls = new AsyncLocalStorage();
     this._redisMonitors = new Map(); // sessionId -> monitor session
     this._monitorSeq = 1;
     this._redisDbOverride = new Map(); // connId -> db index chosen in the UI (Redis SELECT)
@@ -2508,6 +2511,7 @@ export class DbManager {
         try {
           session.tunnel?.close();
         } catch {}
+        this._scheduleMonitorPrune(session);
       }, 60_000);
       session.idleTimer.unref?.();
     };
@@ -2517,6 +2521,7 @@ export class DbManager {
       if (session.status === 'running') {
         session.status = 'stopped';
         session.error = err?.message || 'Redis monitor connection closed.';
+        this._scheduleMonitorPrune(session);
       }
       try {
         session.tunnel?.close();
@@ -2544,9 +2549,37 @@ export class DbManager {
       throw err;
     }
 
+    this._pruneStoppedMonitors();
     this._redisMonitors.set(sessionId, session);
     resetIdle();
     return { sessionId, connId: conn.id, status: session.status, cursor: 0 };
+  }
+
+  _scheduleMonitorPrune(session, delayMs = 60_000) {
+    if (session.pruneTimer) clearTimeout(session.pruneTimer);
+    session.pruneTimer = setTimeout(() => {
+      session.pruneTimer = null;
+      if (this._redisMonitors.get(session.id) === session && session.status === 'stopped') {
+        session.events = [];
+        this._redisMonitors.delete(session.id);
+      }
+    }, delayMs);
+    session.pruneTimer.unref?.();
+    this._pruneStoppedMonitors(8);
+  }
+
+  _pruneStoppedMonitors(maxStopped = 0) {
+    const stopped = [];
+    for (const s of this._redisMonitors.values()) {
+      if (s.status === 'stopped') stopped.push(s);
+    }
+    const excess = stopped.length - maxStopped;
+    for (let i = 0; i < excess; i++) {
+      const old = stopped[i];
+      if (old.pruneTimer) clearTimeout(old.pruneTimer);
+      old.events = [];
+      this._redisMonitors.delete(old.id);
+    }
   }
 
   pollRedisMonitor(sessionId, since = 0) {
@@ -2570,7 +2603,9 @@ export class DbManager {
     const session = this._redisMonitors.get(sessionId);
     if (!session) return { sessionId, status: 'stopped' };
     if (session.idleTimer) clearTimeout(session.idleTimer);
+    if (session.pruneTimer) clearTimeout(session.pruneTimer);
     session.status = 'stopped';
+    session.events = [];
     try {
       session.client?.close();
     } catch {}

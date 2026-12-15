@@ -5188,14 +5188,14 @@ textarea:focus-visible,
 .db-conn-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
+  margin-left: 6px;
   flex-shrink: 0;
-  opacity: 0.72;
 }
 
-.db-conn-row:hover .db-conn-actions,
-.db-conn-row:focus-within .db-conn-actions {
-  opacity: 1;
+/* Like VS Code tree rows: actions appear on hover/focus, so names get the full width otherwise */
+.db-conn-row:not(:hover):not(:focus-within) .db-conn-actions {
+  display: none;
 }
 
 .db-table-filter-wrap {
