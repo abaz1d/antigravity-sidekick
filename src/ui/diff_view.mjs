@@ -3,6 +3,7 @@
 // Revert per block straight from the diff (built with git apply on patches made from line_diff.mjs).
 // The previous hand-built renderer stays as a fallback for when the editor runtime cannot load.
 import { highlightLine } from '../highlight.mjs';
+import { MONACO_SCROLLBAR } from './scrollbar_size.mjs';
 import { currentThemeKey, currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import { diffLines, inlineRows, intraLineRange, selectedChangesPatch, sideBySideRows, splitLines } from './line_diff.mjs';
 import { wrapRangesInHtml } from './code_editor.mjs';
@@ -386,6 +387,7 @@ export function createDiffView(deps) {
       fontLigatures: false,
       automaticLayout: true,
       fixedOverflowWidgets: true,
+      scrollbar: { ...MONACO_SCROLLBAR },
       readOnly: true,
       originalEditable: false,
       renderSideBySide: viewMode === 'side',

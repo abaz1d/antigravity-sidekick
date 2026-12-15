@@ -1,4 +1,5 @@
 import { esc } from '../highlight.mjs';
+import { MONACO_SCROLLBAR } from './scrollbar_size.mjs';
 import { currentThemeKey, currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import { isSensitiveFilePath } from './settings_view.mjs';
 import { outlineSymbols } from './explorer_model.mjs';
@@ -631,8 +632,10 @@ export function createCodeEditorController({
       ...editorFontOptions(),
       automaticLayout: true,
       fixedOverflowWidgets: true,
-      // Compact gutter: 3-digit line numbers + 12px decorations (folding + git quick-diff)
-      glyphMargin: false,
+      scrollbar: { ...MONACO_SCROLLBAR },
+      // Gutter as VS Code ships it: an 18px glyph margin gives the line numbers room from the left
+      // edge, then 3-digit numbers + 12px decorations (folding + git quick-diff)
+      glyphMargin: true,
       lineNumbers: 'on',
       lineNumbersMinChars: 3,
       lineDecorationsWidth: 12,

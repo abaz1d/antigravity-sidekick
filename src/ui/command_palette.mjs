@@ -1,4 +1,4 @@
-import { UI_THEME_CHOICES } from './settings_view.mjs';
+import { SIDEBAR_SIDE_CHOICES, TERMINAL_POSITION_CHOICES, UI_THEME_CHOICES, WORKBENCH_LAYOUT_CHOICES } from './settings_view.mjs';
 
 const THEME_CMD_IDS = {
   dark: 'prefs.themeDark',
@@ -125,6 +125,27 @@ export function buildCommandPaletteItems(ctx) {
 
     // Preferences & Developer
     { id: 'prefs.settings', category: 'Preferences', label: 'Open Settings', shortcut: k('⌘,', 'Ctrl+,'), run: () => actions.openSettings?.() },
+    ...WORKBENCH_LAYOUT_CHOICES.map((l) => ({
+      id: `prefs.layout.${l.value}`,
+      category: 'View',
+      label: `Workbench Layout: ${l.label}`,
+      keywords: 'layout top rail focus drawer classic compact',
+      run: () => actions.setLayout?.(l.value),
+    })),
+    ...SIDEBAR_SIDE_CHOICES.map((s) => ({
+      id: `prefs.sidebarSide.${s.value}`,
+      category: 'View',
+      label: `Move Sidebar to ${s.label}`,
+      keywords: 'sidebar position dock left right',
+      run: () => actions.setSidebarSide?.(s.value),
+    })),
+    ...TERMINAL_POSITION_CHOICES.map((p) => ({
+      id: `prefs.termDock.${p.value}`,
+      category: 'Terminal',
+      label: `Dock Terminal: ${p.label}`,
+      keywords: 'terminal position bottom right split',
+      run: () => actions.setTerminalPosition?.(p.value),
+    })),
     ...UI_THEME_CHOICES.map((t) => ({
       id: THEME_CMD_IDS[t.value] || `prefs.theme.${t.value}`,
       category: 'Preferences',

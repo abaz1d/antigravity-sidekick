@@ -28,7 +28,7 @@ const SSH_ICONS = {
 };
 
 function currentXtermTheme(themeId) {
-  return resolveXtermTheme(themeId, document.documentElement.dataset.theme);
+  return { ...resolveXtermTheme(themeId, document.documentElement.dataset.theme), overviewRulerBorder: 'rgba(0, 0, 0, 0)' };
 }
 
 function hostKeyOf(host) {

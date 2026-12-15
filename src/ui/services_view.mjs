@@ -658,6 +658,7 @@ export function createServicesController({
 
   function renderProjectSection() {
     const entries = projectEntries();
+    if (!entries.length && !taskEntries().length) return '';
     const multiRoot = svcState.taskGroups.length > 1;
     const runningN = entries.filter((e) => (e.kind === 'task' ? isRunning(e.key) : composeContainers(e.cf).some((c) => c.running))).length;
     const pinnedN = entries.filter((e) => isPinned(e.ws, e.id)).length;
@@ -711,7 +712,7 @@ export function createServicesController({
     let nameWidth = 0;
     if (!collapsed) {
       if (allTasks === 0) {
-        body = '<div class="svc-empty">No scripts found in <code>package.json</code>, <code>Makefile</code>, <code>go.mod</code>, <code>pubspec.yaml</code>, <code>mise.toml</code>, <code>pyproject.toml</code>, <code>Cargo.toml</code>, <code>Justfile</code>, <code>Taskfile.yml</code>, or <code>composer.json</code> (project root and two folder levels below it).</div>';
+        body = '<div class="svc-empty">No scripts found in package.json, Makefile, Cargo.toml, go.mod, or task manifests.</div>';
       } else {
         const multiRoot = svcState.taskGroups.length > 1;
         // One shared name column, so commands line up across every folder
@@ -1248,7 +1249,7 @@ export function createServicesController({
     const multiRoot = svcState.taskGroups.length > 1;
     return taskEntries()
       .map((e) => ({
-        label: `${isRunning(e.key) ? '● ' : isPinned(e.ws, e.id) ? '📌 ' : ''}${e.task.name}`,
+        label: `${isRunning(e.key) ? '● ' : isPinned(e.ws, e.id) ? '[pinned] ' : ''}${e.task.name}`,
         description: [multiRoot ? e.wsName : '', e.task.dir ? `${e.task.dir}/` : '', e.task.source, e.task.command].filter(Boolean).join(' · '),
         value: e.key,
         running: isRunning(e.key),

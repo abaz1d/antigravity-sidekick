@@ -884,8 +884,8 @@ textarea {
 
 @supports not (scrollbar-color: auto) {
   .scroller::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    width: var(--sk-scrollbar-size, 10px);
+    height: var(--sk-scrollbar-size, 10px);
   }
   .scroller::-webkit-scrollbar-thumb {
     background: var(--sk-scrollbar-thumb);
@@ -4668,6 +4668,7 @@ textarea {
 }
 
 .api-folder-row {
+  position: relative; /* anchors the .tree-guide indent lines */
   display: flex;
   align-items: center;
   gap: 5px;
