@@ -4,9 +4,11 @@
 import { esc } from '../highlight.mjs';
 import { ci } from './codicons.mjs';
 import { getPreviewKind, renderRichPreviewBody, shouldDefaultToPreview } from './rich_preview.mjs';
-import { focusGroup, groupOf, moveTab, tabsInGroup } from './editor_groups.mjs';
+import { focusGroup, groupOf, moveTab, relayoutWithTab, splitWithTab, tabsInGroup } from './editor_groups.mjs';
 
 const DRAG_TYPE = 'application/x-sidekick-tab';
+const CROSS_EDGE = 0.2; // same for a tab dragged across an existing split
+const SPLIT_EDGE = 0.3; // this close to a side of the editor, a dropped tab opens a group there
 
 export function createGroupView({
   state,
@@ -26,6 +28,7 @@ export function createGroupView({
   let bar = null;
   let body = null;
   let dragKey = null;
+  let hint = null;
 
   const main = () => document.getElementById('editorMain');
 
@@ -200,7 +203,7 @@ export function createGroupView({
     };
   }
 
-  /** Reorder within a tab bar, or move to the other group. Works for both bars. */
+  /** Reorder within a tab bar, move to the other group, or drop on an edge to split. */
   function bindDrop() {
     wrap.addEventListener('dragstart', (e) => {
       const item = e.target.closest?.('.tab-item[data-tab-key]');
@@ -211,28 +214,65 @@ export function createGroupView({
       dragKey = null;
       mark(null);
     });
-    wrap.addEventListener('dragover', (e) => {
-      const zone = dropZone(e);
-      mark(zone);
-      if (!zone) return;
-      e.preventDefault();
-      e.stopPropagation();
+    // Capture phase: the code editor must not take a dragged tab as text to insert
+    wrap.addEventListener(
+      'dragover',
+      (e) => {
+        const zone = dropZone(e);
+        mark(zone);
+        if (!zone) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (zone.none && e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+      },
+      true,
+    );
+    wrap.addEventListener(
+      'drop',
+      (e) => {
+        const zone = dropZone(e);
+        mark(null);
+        if (!zone) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const key = dragKey;
+        dragKey = null;
+        if (zone.none) return;
+        codeEditorCtrl.saveViewState();
+        codeEditorCtrl.releaseMirror();
+        const changed = zone.side
+          ? (state.groups.open ? relayoutWithTab : splitWithTab)(state, key, zone.side)
+          : moveTab(state, key, zone.group, zone.before);
+        if (changed) {
+          renderAll();
+          onLayoutChange();
+        }
+      },
+      true,
+    );
+    wrap.addEventListener('dragleave', (e) => {
+      if (!wrap.contains(e.relatedTarget)) mark(null);
     });
-    wrap.addEventListener('drop', (e) => {
-      const zone = dropZone(e);
-      mark(null);
-      if (!zone) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const key = dragKey;
-      dragKey = null;
-      codeEditorCtrl.saveViewState();
-      codeEditorCtrl.releaseMirror();
-      if (moveTab(state, key, zone.group, zone.before)) {
-        renderAll();
-        onLayoutChange();
-      }
-    });
+  }
+
+  /** The edge of the whole editor area that lies across the current split, when the pointer is near it. */
+  function crossEdge(e) {
+    const r = wrap.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    const column = state.groups.dir === 'column';
+    const at = column ? (e.clientX - r.left) / r.width : (e.clientY - r.top) / r.height;
+    if (at < CROSS_EDGE) return column ? 'left' : 'top';
+    if (at > 1 - CROSS_EDGE) return column ? 'right' : 'bottom';
+    return null;
+  }
+
+  function edgeSide(e) {
+    const r = main().getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    const x = (e.clientX - r.left) / r.width;
+    const y = (e.clientY - r.top) / r.height;
+    const [side, distance] = Object.entries({ left: x, right: 1 - x, top: y, bottom: 1 - y }).sort((a, b) => a[1] - b[1])[0];
+    return distance < SPLIT_EDGE ? side : null;
   }
 
   function dropZone(e) {
@@ -246,14 +286,27 @@ export function createGroupView({
       const over = e.target.closest('.tab-item[data-tab-key]');
       return { group, before: over?.dataset.tabKey || null, el: over || tabsBar };
     }
-    // Editor area: only dropping into the *other* group means something
-    if (state.groups.open && group !== groupOf(tab)) return { group, before: null, el: inPane ? pane : main() };
-    return null;
+    // Editor area of a split: an outer edge across the split re-arranges it, the other group takes the tab
+    if (state.groups.open) {
+      const across = crossEdge(e);
+      if (across) return { side: across };
+      return group !== groupOf(tab) ? { group, before: null, el: inPane ? pane : main() } : { none: true };
+    }
+    const side = state.tabs.length > 1 ? edgeSide(e) : null;
+    return side ? { side } : { none: true };
   }
 
   function mark(zone) {
     wrap.querySelectorAll('.sk-drop-target').forEach((el) => el.classList.remove('sk-drop-target'));
-    zone?.el.classList.add('sk-drop-target');
+    zone?.el?.classList.add('sk-drop-target');
+    // Shows the half the new group will take
+    if (!zone?.side) {
+      hint?.remove();
+      return;
+    }
+    hint ||= document.createElement('div');
+    hint.className = `sk-split-hint side-${zone.side}`;
+    if (hint.parentElement !== wrap) wrap.appendChild(hint);
   }
 
   return { render, activate };

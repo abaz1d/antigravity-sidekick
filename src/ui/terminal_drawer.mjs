@@ -1,6 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { esc } from '../highlight.mjs';
+import { SK_SCROLLBAR_SIZE } from './scrollbar_size.mjs';
 import { resolveXtermTheme } from './settings_view.mjs';
 import {
   buildTerminalContextMenuItems,
@@ -32,6 +33,7 @@ export function vscodeXtermOptions(settings = {}, { mac = IS_MAC } = {}) {
     fontWeightBold: 'bold',
     lineHeight: 1,
     letterSpacing: 0,
+    overviewRuler: { width: SK_SCROLLBAR_SIZE }, // xterm's scrollbar thickness (FitAddon also reads it)
     cursorBlink: Boolean(settings.terminalCursorBlink),
     cursorStyle: 'block',
     cursorInactiveStyle: 'outline',
@@ -113,7 +115,8 @@ export function terminalKeybindingFor(ev, mac = IS_MAC) {
 }
 
 function currentXtermTheme(themeId) {
-  return resolveXtermTheme(themeId, document.documentElement.dataset.theme);
+  // overviewRuler.width (see vscodeXtermOptions) sizes xterm's scrollbar; its separator line is not wanted
+  return { ...resolveXtermTheme(themeId, document.documentElement.dataset.theme), overviewRulerBorder: 'rgba(0, 0, 0, 0)' };
 }
 
 function shortPathName(p) {
@@ -203,11 +206,20 @@ export function createTerminalController({
     maximized: false,
     sidebarVisible: true,
     height: 260,
+    width: 340,
     groups: [], // [{ id, panes: [session, ...] }]
     activeGroupId: null,
     activeSessionId: null,
     opening: false,
   };
+
+  function isRightDocked() {
+    return (
+      document.documentElement?.dataset?.terminalDock === 'right' &&
+      window.innerWidth >= 640 &&
+      !$('app')?.classList?.contains('is-narrow')
+    );
+  }
 
   let resizeObserver = null;
   let fitFrame = null;
@@ -341,12 +353,22 @@ export function createTerminalController({
     const viewport = $('termViewport');
     if (!drawer || !viewport) return;
 
+    const rightDock = isRightDocked();
     drawer.hidden = !termState.open;
-    if (sash) sash.hidden = !termState.open || termState.maximized;
+    if (sash) {
+      sash.hidden = !termState.open || termState.maximized;
+      sash.setAttribute('aria-orientation', rightDock ? 'vertical' : 'horizontal');
+    }
     drawer.classList.toggle('maximized', termState.maximized);
     drawer.classList.toggle('sidebar-hidden', !termState.sidebarVisible);
     if (!termState.maximized) {
-      drawer.style.height = `${termState.height}px`;
+      if (rightDock) {
+        drawer.style.height = '';
+        drawer.style.width = `${termState.width}px`;
+      } else {
+        drawer.style.width = '';
+        drawer.style.height = `${termState.height}px`;
+      }
     }
 
     const maxBtn = $('btnTermMax');
@@ -2250,7 +2272,7 @@ export function createTerminalController({
       };
     }
 
-    // Horizontal resize sash for terminal drawer
+    // Resize sash for terminal drawer (vertical split when right-docked, horizontal when bottom-docked)
     const sash = $('termSash');
     if (sash) {
       wireSashDrag(sash, {
@@ -2262,10 +2284,17 @@ export function createTerminalController({
           if (rect.height === 0 && pane.parentElement) {
             rect = pane.parentElement.getBoundingClientRect();
           }
-          const maxH = Math.max(160, Math.floor(rect.height * 0.8));
-          const nextH = Math.max(120, Math.min(maxH, Math.floor(rect.bottom - e.clientY)));
-          termState.height = nextH;
-          $('terminalDrawer').style.height = `${nextH}px`;
+          if (isRightDocked()) {
+            const maxW = Math.max(260, Math.floor(rect.width * 0.72));
+            const nextW = Math.max(240, Math.min(maxW, Math.floor(rect.right - e.clientX)));
+            termState.width = nextW;
+            $('terminalDrawer').style.width = `${nextW}px`;
+          } else {
+            const maxH = Math.max(160, Math.floor(rect.height * 0.8));
+            const nextH = Math.max(120, Math.min(maxH, Math.floor(rect.bottom - e.clientY)));
+            termState.height = nextH;
+            $('terminalDrawer').style.height = `${nextH}px`;
+          }
           scheduleFitActive();
         },
         end: () => {
@@ -2326,6 +2355,10 @@ export function createTerminalController({
     toggleDrawer,
     sendToActive,
     syncTheme,
+    syncLayout: () => {
+      renderDrawerChrome();
+      scheduleFitActive();
+    },
     applySettings,
     syncWithServer,
     applyAgentEvents,

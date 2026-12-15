@@ -5,6 +5,9 @@ export const WORD_WRAP_STORAGE_KEY = 'sidekick:wordWrap';
 
 export const DEFAULT_SETTINGS = Object.freeze({
   theme: 'auto',
+  workbenchLayout: 'classic',
+  sidebarSide: 'right',
+  terminalPosition: 'bottom',
   privacyMode: true,
   // VS Code / Antigravity IDE default on macOS (Menlo 12px, 18px lines)
   editorFontSize: 12,
@@ -411,6 +414,25 @@ export const UI_THEME_CHOICES = Object.freeze([
   { value: 'warm-ivory', label: 'Warm Ivory (Paper Studio)' },
 ]);
 
+export const WORKBENCH_LAYOUT_CHOICES = Object.freeze([
+  { value: 'classic', label: 'Classic IDE (Side Activity Rail)' },
+  { value: 'compact', label: 'Compact Top-Rail (Space Saving)' },
+  { value: 'focus', label: 'Focus Drawer (100% Canvas + Overlay)' },
+]);
+
+export const SIDEBAR_SIDE_CHOICES = Object.freeze([
+  { value: 'right', label: 'Right' },
+  { value: 'left', label: 'Left' },
+]);
+
+export const TERMINAL_POSITION_CHOICES = Object.freeze([
+  { value: 'bottom', label: 'Bottom' },
+  { value: 'right', label: 'Right (Beside Editor)' },
+]);
+
+const WORKBENCH_LAYOUT_OPTIONS = new Set(WORKBENCH_LAYOUT_CHOICES.map((x) => x.value));
+const SIDEBAR_SIDE_OPTIONS = new Set(SIDEBAR_SIDE_CHOICES.map((x) => x.value));
+const TERMINAL_POSITION_OPTIONS = new Set(TERMINAL_POSITION_CHOICES.map((x) => x.value));
 const THEME_OPTIONS = new Set(UI_THEME_CHOICES.map((t) => t.value));
 const TERMINAL_THEME_OPTIONS = new Set(['auto', ...Object.keys(TERMINAL_THEMES)]);
 const EDITOR_FONT_SIZES = new Set([12, 13, 13.5, 14, 15, 16]);
@@ -431,6 +453,15 @@ export function sanitizeSettings(raw) {
 
   return {
     theme: THEME_OPTIONS.has(src.theme) ? src.theme : DEFAULT_SETTINGS.theme,
+    workbenchLayout: WORKBENCH_LAYOUT_OPTIONS.has(src.workbenchLayout)
+      ? src.workbenchLayout
+      : DEFAULT_SETTINGS.workbenchLayout,
+    sidebarSide: SIDEBAR_SIDE_OPTIONS.has(src.sidebarSide)
+      ? src.sidebarSide
+      : DEFAULT_SETTINGS.sidebarSide,
+    terminalPosition: TERMINAL_POSITION_OPTIONS.has(src.terminalPosition)
+      ? src.terminalPosition
+      : DEFAULT_SETTINGS.terminalPosition,
     privacyMode: typeof src.privacyMode === 'boolean' ? src.privacyMode : DEFAULT_SETTINGS.privacyMode,
     editorFontSize: EDITOR_FONT_SIZES.has(editorFontSize)
       ? editorFontSize
@@ -553,6 +584,27 @@ const SETTINGS_SCHEMA = [
         description: 'Follow Antigravity host theme automatically or choose a dark or light workbench palette.',
         type: 'select',
         options: UI_THEME_CHOICES,
+      },
+      {
+        key: 'workbenchLayout',
+        label: 'Workbench Layout',
+        description: 'Compact moves the navigation rail to a 34px top bar; Focus gives full-width canvas with slide-over sidebar.',
+        type: 'select',
+        options: WORKBENCH_LAYOUT_CHOICES,
+      },
+      {
+        key: 'sidebarSide',
+        label: 'Sidebar Position',
+        description: 'Dock the primary sidebar and activity rail on the right or left edge of the workbench.',
+        type: 'select',
+        options: SIDEBAR_SIDE_CHOICES,
+      },
+      {
+        key: 'terminalPosition',
+        label: 'Terminal Position',
+        description: 'Dock the integrated terminal drawer below the editor or beside it on wide viewports.',
+        type: 'select',
+        options: TERMINAL_POSITION_CHOICES,
       },
       {
         key: 'privacyMode',

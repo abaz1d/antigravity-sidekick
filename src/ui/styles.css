@@ -5830,6 +5830,7 @@ textarea {
   display: flex;
   align-items: center;
   gap: 2px;
+  padding-left: 10px; /* the toolbar has no left padding of its own: when it wraps, this group would touch the edge */
 }
 
 .db-pager .db-select {
@@ -10986,3 +10987,18 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   position: relative;
 }
 
+/* Where a tab dragged to an editor edge will open its new group */
+.sk-groups { position: relative; }
+.sk-split-hint {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--sk-focus) 18%, transparent);
+  outline: 1px solid var(--sk-focus);
+  outline-offset: -1px;
+}
+.sk-split-hint.side-left { right: 50%; }
+.sk-split-hint.side-right { left: 50%; }
+.sk-split-hint.side-top { bottom: 50%; }
+.sk-split-hint.side-bottom { top: 50%; }

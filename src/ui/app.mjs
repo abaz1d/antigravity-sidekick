@@ -41,6 +41,7 @@ import {
 } from './tab_actions.mjs';
 import {
   SETTINGS_STORAGE_KEY,
+  WORKBENCH_LAYOUT_CHOICES,
   computeCodeLineHeight,
   createSettingsController,
   resolveXtermTheme,
@@ -503,7 +504,23 @@ function openSftpTabInWorkbench(host, sftpState) {
   return tab;
 }
 
+function applyLayoutToDocument(s) {
+  const layout = s?.workbenchLayout || 'classic';
+  const sidebarSide = s?.sidebarSide || 'right';
+  const terminalDock = s?.terminalPosition || 'bottom';
+  const rootEl = document.documentElement;
+  rootEl.dataset.layout = layout;
+  rootEl.dataset.sidebarSide = sidebarSide;
+  rootEl.dataset.terminalDock = terminalDock;
+  const layoutBtn = $('btnLayoutSwitch');
+  if (layoutBtn) {
+    const label = WORKBENCH_LAYOUT_CHOICES.find((x) => x.value === layout)?.label || layout;
+    layoutBtn.title = `Switch Workbench Layout (${label})`;
+  }
+}
+
 function applySettingsToUi(s) {
+  applyLayoutToDocument(s);
   const rootStyle = document.documentElement.style;
   rootStyle.setProperty('--sk-code-font-size', `${s.editorFontSize}px`);
   rootStyle.setProperty('--sk-code-line-height', `${computeCodeLineHeight(s.editorFontSize)}px`);
@@ -846,6 +863,7 @@ const apiCtrl = createApiController({
   ICONS,
   getWorkspace: () => state.workspace,
   showToast,
+  openContextMenu,
   openApiTabInWorkbench,
   closeApiTabByKey,
   rerenderSidebar: () => {
@@ -4714,8 +4732,11 @@ function renderActivityBar() {
 
   const sidebar = $('sidebar');
   const sash = $('resizeSash');
+  const focusBackdrop = $('focusBackdrop');
+  const isFocusOverlay = document.documentElement.dataset.layout === 'focus' && !state.isNarrow;
   sidebar.classList.toggle('collapsed', state.sidebarCollapsed && !state.isNarrow);
-  sash.hidden = state.sidebarCollapsed || state.isNarrow;
+  if (focusBackdrop) focusBackdrop.hidden = !(isFocusOverlay && !state.sidebarCollapsed);
+  sash.hidden = state.sidebarCollapsed || state.isNarrow || isFocusOverlay;
   if (!state.isNarrow) {
     sidebar.style.width = `${state.sidebarWidth}px`;
   }
@@ -6823,6 +6844,9 @@ function openCommandPalette(initialQuery = '') {
       openUsage: () => systemMonitor.openTab(),
       openSettings: () => settingsCtrl.openSettingsTab(),
       setTheme: (theme) => settingsCtrl.updateSetting('theme', theme),
+      setLayout: (layout) => settingsCtrl.updateSetting('workbenchLayout', layout),
+      setSidebarSide: (side) => settingsCtrl.updateSetting('sidebarSide', side),
+      setTerminalPosition: (pos) => settingsCtrl.updateSetting('terminalPosition', pos),
       checkUpdates: () => checkForUpdates({ force: true, silent: false }),
       reloadPlugin: () => reloadPlugin({ rebuild: true, restartServer: true }),
     },
@@ -7369,6 +7393,46 @@ function wireEvents() {
   if ($('btnSettings')) {
     $('btnSettings').onclick = () => settingsCtrl.openSettingsTab();
   }
+  if ($('btnQuickOpenTop')) {
+    $('btnQuickOpenTop').onclick = () => openQuickOpen();
+  }
+  if ($('focusBackdrop')) {
+    $('focusBackdrop').onclick = () => {
+      if (document.documentElement.dataset.layout === 'focus' && !state.isNarrow && !state.sidebarCollapsed) {
+        state.sidebarCollapsed = true;
+        renderAll();
+      }
+    };
+  }
+  if ($('btnLayoutSwitch')) {
+    const order = WORKBENCH_LAYOUT_CHOICES.map((x) => x.value);
+    $('btnLayoutSwitch').onclick = () => {
+      const cur = settingsCtrl.getSettings().workbenchLayout || 'classic';
+      const next = order[(order.indexOf(cur) + 1) % order.length];
+      settingsCtrl.updateSetting('workbenchLayout', next);
+      const label = WORKBENCH_LAYOUT_CHOICES.find((x) => x.value === next)?.label || next;
+      showToast(`Layout: ${label}`);
+    };
+    $('btnLayoutSwitch').oncontextmenu = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const s = settingsCtrl.getSettings();
+      const items = WORKBENCH_LAYOUT_CHOICES.map((opt) => ({
+        label: `${s.workbenchLayout === opt.value ? '✓ ' : '   '}${opt.label}`,
+        onClick: () => settingsCtrl.updateSetting('workbenchLayout', opt.value),
+      }));
+      items.push({ sep: true });
+      items.push({
+        label: s.sidebarSide === 'left' ? 'Move Sidebar to Right' : 'Move Sidebar to Left',
+        onClick: () => settingsCtrl.updateSetting('sidebarSide', s.sidebarSide === 'left' ? 'right' : 'left'),
+      });
+      items.push({
+        label: s.terminalPosition === 'right' ? 'Dock Terminal at Bottom' : 'Dock Terminal on Right',
+        onClick: () => settingsCtrl.updateSetting('terminalPosition', s.terminalPosition === 'right' ? 'bottom' : 'right'),
+      });
+      openContextMenu($('btnLayoutSwitch'), items);
+    };
+  }
   if ($('statusUpdate')) {
     $('statusUpdate').onclick = () => updatePlugin();
   }
@@ -7401,8 +7465,11 @@ function wireEvents() {
 
   wireSashDrag($('resizeSash'), {
     move: (e) => {
-      const activityWidth = 48;
-      const nextWidth = Math.max(200, Math.min(560, window.innerWidth - e.clientX - activityWidth));
+      const layout = document.documentElement.dataset.layout || 'classic';
+      const side = document.documentElement.dataset.sidebarSide || 'right';
+      const activityWidth = layout === 'classic' ? 46 : 0;
+      const rawWidth = side === 'left' ? e.clientX - activityWidth : window.innerWidth - e.clientX - activityWidth;
+      const nextWidth = Math.max(200, Math.min(560, rawWidth));
       state.sidebarWidth = nextWidth;
       $('sidebar').style.width = `${nextWidth}px`;
       document.querySelectorAll('.scm-msg-input').forEach(autoGrowTextarea);
@@ -7799,11 +7866,21 @@ function wireEvents() {
       terminalCtrl.toggleDrawer();
     } else if (e.key === 'Escape') {
       closeContextMenu();
-      if (state.paletteMode) closePalette();
+      const hadPalette = Boolean(state.paletteMode);
+      if (hadPalette) closePalette();
       if (hostsCtrl.hasInlinePanel()) hostsCtrl.closeInlinePanel();
       if (vpnCtrl.hasInlinePanel()) vpnCtrl.closeInlinePanel();
       if (apiCtrl.hasInlinePanel()) apiCtrl.closeInlinePanel();
       if (dbCtrl.hasInlinePanel()) dbCtrl.closeInlinePanel();
+      if (
+        !hadPalette &&
+        document.documentElement.dataset.layout === 'focus' &&
+        !state.isNarrow &&
+        !state.sidebarCollapsed
+      ) {
+        state.sidebarCollapsed = true;
+        renderAll();
+      }
     }
   }, { signal: windowAbort.signal });
 
@@ -7814,6 +7891,7 @@ function wireEvents() {
       renderActivityBar();
       if (!state.workspaces.length || (wasNarrow && !state.isNarrow)) renderSidebar();
     }
+    terminalCtrl.syncLayout?.();
     document.querySelectorAll('.scm-msg-input').forEach(autoGrowTextarea);
     codeEditorCtrl.relayout({ forceRedraw: false });
     diffView.relayout();

@@ -87,6 +87,15 @@ test('loadSettings and saveSettings persist values and sync legacy wordWrap key'
   assert.equal(sanitizeSettings({ theme: 'tokyo-night' }).theme, 'tokyo-night');
   assert.equal(sanitizeSettings({ theme: 'warm-ivory' }).theme, 'warm-ivory');
   assert.ok(UI_THEME_CHOICES.length >= 12);
+  assert.equal(DEFAULT_SETTINGS.workbenchLayout, 'classic');
+  assert.equal(sanitizeSettings({ workbenchLayout: 'compact' }).workbenchLayout, 'compact');
+  assert.equal(sanitizeSettings({ workbenchLayout: 'focus' }).workbenchLayout, 'focus');
+  assert.equal(sanitizeSettings({ workbenchLayout: 'classic' }).workbenchLayout, 'classic');
+  assert.equal(sanitizeSettings({ workbenchLayout: 'bogus' }).workbenchLayout, 'classic');
+  assert.equal(sanitizeSettings({ sidebarSide: 'left' }).sidebarSide, 'left');
+  assert.equal(sanitizeSettings({ sidebarSide: 'top' }).sidebarSide, 'right');
+  assert.equal(sanitizeSettings({ terminalPosition: 'right' }).terminalPosition, 'right');
+  assert.equal(sanitizeSettings({ terminalPosition: 'top' }).terminalPosition, 'bottom');
   assert.equal(sanitizeSettings({ terminalTheme: 'invalid-theme' }).terminalTheme, 'auto');
   assert.equal(sanitizeSettings({ terminalTheme: 'tokyo-night' }).terminalTheme, 'tokyo-night');
   assert.equal(sanitizeSettings({ terminalTheme: 'black' }).terminalTheme, 'black');
