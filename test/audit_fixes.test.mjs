@@ -1,6 +1,7 @@
 // Regression tests for the Nov 2026 audit fixes (SVG preview, read-only SQL, SFTP host keys,
 // agent secret exfiltration, VPN toggle errors, stale UI bundle, settings cache, menu bar PID).
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
 import http from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -9,16 +10,20 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { executeApiRequest, saveRequestToWorkspace, workspaceTrustedHosts } from '../src/api_client.mjs';
-import { DbConnectionStore, DbManager, isReadOnlySql } from '../src/db.mjs';
-import { deleteEntriesPermanently, trashEntries } from '../src/file_ops.mjs';
+import { CliSqliteDatabaseSync, DbConnectionStore, DbManager, isReadOnlySql } from '../src/db.mjs';
+import { deleteEntriesPermanently, moveEntries, trashEntries } from '../src/file_ops.mjs';
 import { esc } from '../src/highlight.mjs';
 import { checkHostKey, findKnownHostEntries, knownHostsPattern, sshKeyType } from '../src/known_hosts.mjs';
 import { buildTunnelCommand } from '../src/port_forward.mjs';
 import { parseRespValue } from '../src/redis_client.mjs';
+import { createSidekickServer } from '../src/server.mjs';
 import { formatShellTaskArg, parsePackageScripts } from '../src/services.mjs';
 import { validateHostFields } from '../src/ssh_hosts.mjs';
-import { classifySshChunk } from '../src/terminal.mjs';
+import { TASK_SLOT_PREFIX, parseProcessTable, stopTaskRun, taskRunStatus } from '../src/task_runs.mjs';
+import { classifySshChunk, TerminalManager } from '../src/terminal.mjs';
 import { autolinkCommitMessage } from '../src/ui/git_ui.mjs';
 import { sanitizeSvg, svgToImageUrl } from '../src/ui/rich_preview.mjs';
 import { createTerminalFindController } from '../src/ui/terminal_copy.mjs';
@@ -482,4 +487,220 @@ test('ponytail-audit regressions: SQL bypasses, OpenVPN allowlist/PID, file_ops 
   // #17 Redis RESP parser rejects NaN bulk/array lengths
   assert.throws(() => parseRespValue(Buffer.from('$abc\r\nhello\r\n')), /Invalid RESP/);
   assert.throws(() => parseRespValue(Buffer.from('*xyz\r\n')), /Invalid RESP/);
+});
+
+test('2026-12 audit fixes: agent SSH guard, Linux case collision, DB txn lock & SQLite CLI batch, task fallback, reload cleanup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sk-audit2-'));
+  try {
+    // 1. sidekick_terminal open/run enforces assertAgentAccess even in free mode; disposeSidekick cleans exit listener
+    const dataDir = join(dir, 'data');
+    const ws = join(dir, 'ws');
+    mkdirSync(ws, { recursive: true });
+    new WorkspaceStateStore(dataDir).saveSettings({ terminalAgentMode: 'free' });
+
+    const manualSsh = {
+      id: 't_ssh',
+      sessionId: 't_ssh',
+      kind: 'local',
+      alive: true,
+      createdByAgent: false,
+      cwd: ws,
+      projectRoot: ws,
+      projectRoots: [ws],
+      title: 'ssh',
+      customTitle: false,
+      clients: new Set(),
+      writes: [],
+    };
+    const realTermMgr = new TerminalManager();
+    realTermMgr.sessions.set('t_ssh', manualSsh);
+    const origFg = realTermMgr.foregroundProcess.bind(realTermMgr);
+    realTermMgr.foregroundProcess = (s) => (s?.id === 't_ssh' ? 'ssh' : origFg(s));
+    const origWrite = realTermMgr.writeSession.bind(realTermMgr);
+    realTermMgr.writeSession = (id, data) => (id === 't_ssh' ? manualSsh.writes.push(data) : origWrite(id, data));
+    const origOpen = realTermMgr.openSession.bind(realTermMgr);
+    realTermMgr.openSession = async (opts = {}) => {
+      if (opts.sessionId === 't_ssh') return { ...manualSsh, reused: true };
+      const id = 't_agent_1';
+      const s = {
+        id,
+        sessionId: id,
+        kind: 'local',
+        alive: true,
+        cwd: opts.cwd || ws,
+        projectRoot: opts.projectRoot || ws,
+        projectRoots: opts.projectRoots || [ws],
+        title: opts.title || 'zsh',
+        customTitle: Boolean(opts.customTitle),
+        clients: new Set(),
+      };
+      realTermMgr.sessions.set(id, s);
+      return { ...s, reused: false };
+    };
+
+    const exitBefore = process.listenerCount('exit');
+    const srv = createSidekickServer(dataDir, { terminalManager: realTermMgr });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'audit-test', version: '1.0.0' });
+    await Promise.all([srv.connect(serverTransport), client.connect(clientTransport)]);
+
+    const byId = await client.callTool({
+      name: 'sidekick_terminal',
+      arguments: { action: 'run', workspace_path: ws, sessionId: 't_ssh', command: 'id' },
+    });
+    assert.equal(byId.isError, true);
+    assert.match(byId.structuredContent?.error || '', /remote shell/i);
+    assert.equal(manualSsh.writes.length, 0);
+
+    const byReuse = await client.callTool({
+      name: 'sidekick_terminal',
+      arguments: { action: 'open', workspace_path: ws, forceNew: false },
+    });
+    assert.ok(!byReuse.isError);
+    assert.notEqual(byReuse.structuredContent?.sessionId, 't_ssh');
+    assert.equal(manualSsh.writes.length, 0);
+
+    srv.disposeSidekick();
+    await client.close();
+    assert.equal(process.listenerCount('exit'), exitBefore, 'disposeSidekick removes process exit listener');
+    assert.equal(typeof origOpen, 'function');
+
+    // 2. moveEntries allows case-only rename on the same inode and blocks colliding distinct files
+    const mvWs = join(dir, 'mv');
+    mkdirSync(mvWs, { recursive: true });
+    writeFileSync(join(mvWs, 'Report.md'), 'one');
+    const renamed = moveEntries(mvWs, [{ relPath: 'Report.md', newRelPath: 'report.md' }]);
+    assert.ok(renamed.moved.length <= 1);
+    writeFileSync(join(mvWs, 'other.md'), 'two');
+    assert.throws(() => moveEntries(mvWs, [{ relPath: 'other.md', newRelPath: 'Report.md' }]), /already exists/);
+    // On case-sensitive filesystems (Linux), two distinct files differing only by case must not overwrite
+    writeFileSync(join(mvWs, 'Alpha.md'), 'upper');
+    writeFileSync(join(mvWs, 'alpha.md'), 'lower');
+    if (readFileSync(join(mvWs, 'Alpha.md'), 'utf-8') !== readFileSync(join(mvWs, 'alpha.md'), 'utf-8')) {
+      assert.throws(() => moveEntries(mvWs, [{ relPath: 'Alpha.md', newRelPath: 'alpha.md' }]), /already exists/);
+      assert.equal(readFileSync(join(mvWs, 'alpha.md'), 'utf-8'), 'lower');
+    }
+
+    // 3. DbManager._inTxn serializes concurrent queries on shared clients without deadlocking nested calls
+    const dbStore = new DbConnectionStore(dir);
+    const mgr = new DbManager(dbStore);
+    const { id: pgId } = dbStore.saveConnection({ driver: 'postgres', host: '127.0.0.1', port: 5432, database: 'app', username: 'u' });
+    const trace = [];
+    let releaseInsideTxn;
+    const insideGate = new Promise((r) => {
+      releaseInsideTxn = r;
+    });
+    const fakePgClient = {
+      async query(sql) {
+        trace.push((typeof sql === 'string' ? sql : String(sql?.text || '')).trim());
+        return { rows: [{ ok: 1 }], rowCount: 1, fields: [{ name: 'ok' }] };
+      },
+      on() {},
+      async end() {},
+    };
+    mgr.activeClients.set(pgId, { driver: 'postgres', client: fakePgClient, timer: null, broken: false });
+
+    const connObj = mgr._resolveConnection(pgId, []);
+    const txnPromise = mgr._inTxn(connObj, async () => {
+      const c = await mgr._getPgClient(connObj);
+      await c.query('UPDATE items SET v = 1');
+      await insideGate;
+      await c.query('UPDATE items SET v = 2');
+      return 'done';
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const concurrentPromise = mgr.runQuery(pgId, { sql: 'SELECT 42 AS n', readOnly: false });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(trace, ['BEGIN', 'UPDATE items SET v = 1'], 'concurrent query waits while txn is open');
+    releaseInsideTxn();
+    assert.equal(await txnPromise, 'done');
+    await concurrentPromise;
+    assert.deepEqual(trace.slice(0, 4), ['BEGIN', 'UPDATE items SET v = 1', 'UPDATE items SET v = 2', 'COMMIT']);
+    assert.equal(trace[4].includes('SELECT 42'), true);
+
+    // 4. CliSqliteDatabaseSync batches importTableRows and applyChanges atomically when sqlite3 CLI is present
+    const cliFile = join(dir, 'cli.sqlite');
+    const cliDb = new CliSqliteDatabaseSync(cliFile);
+    if (spawnSync(cliDb.sqliteBin, ['--version'], { stdio: 'ignore' }).status === 0) {
+      const raw = new DatabaseSync(cliFile);
+      raw.exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT);
+        INSERT INTO items VALUES (1, 'A', 'one'), (2, 'B', 'two');`);
+      raw.close();
+      const { id: sqId } = dbStore.saveConnection({ driver: 'sqlite', filePath: cliFile });
+      mgr.activeClients.set(sqId, { driver: 'sqlite', client: cliDb, timer: null, broken: false });
+
+      await assert.rejects(
+        mgr.importTableRows(sqId, {
+          table: 'items',
+          format: 'json',
+          rawText: JSON.stringify([
+            { id: 3, code: 'C', name: 'three' },
+            { id: 4, code: 'A', name: 'dup' },
+          ]),
+        }),
+      );
+      assert.deepEqual(
+        (await mgr.runQuery(sqId, { sql: 'SELECT COUNT(*) FROM items' })).rows,
+        [[2]],
+        'CliSqliteDatabaseSync rolls back failed importTableRows batch',
+      );
+
+      const okApply = await mgr.applyChanges(sqId, {
+        table: 'items',
+        changes: [{ pkFilter: { id: 2 }, values: { name: 'two-updated' } }],
+      });
+      assert.equal(okApply.affected, 1);
+      assert.equal(okApply.rows[0].name, 'two-updated');
+
+      await assert.rejects(
+        mgr.applyChanges(sqId, {
+          table: 'items',
+          changes: [
+            { pkFilter: { id: 1 }, values: { name: 'changed' } },
+            { pkFilter: { id: 999 }, values: { name: 'missing' } },
+          ],
+        }),
+        /exact/,
+      );
+      assert.deepEqual(
+        (await mgr.runQuery(sqId, { sql: 'SELECT name FROM items WHERE id = 1' })).rows,
+        [['one']],
+        'CliSqliteDatabaseSync rolls back applyChanges when any change misses its row',
+      );
+    }
+
+    // 5. taskRunStatus & stopTaskRun infer activity from descendants when fallback PTY lacks pty.process
+    const slotKey = `${TASK_SLOT_PREFIX}${ws}::dev`;
+    const taskSession = { kind: 'local', alive: true, pty: { pid: 100 }, processTitle: '' };
+    const childWrites = [];
+    const fallbackTm = {
+      slots: new Map([[slotKey, 's_fb']]),
+      sessions: new Map([['s_fb', taskSession]]),
+      foregroundProcess: () => '',
+      writeSession: (id, data) => childWrites.push([id, data]),
+    };
+    const tblAlive = parseProcessTable('100 1 zsh\n101 100 node\n');
+    const fbRuns = taskRunStatus(fallbackTm, tblAlive);
+    assert.equal(fbRuns.length, 1);
+    assert.equal(fbRuns[0].running, true);
+    assert.equal(fbRuns[0].process, 'node');
+
+    const stopRes = await stopTaskRun(fallbackTm, 's_fb', {
+      graceMs: 300,
+      readTable: async () => tblAlive,
+    });
+    assert.equal(childWrites[0][1], '\x03');
+    assert.equal(stopRes.forced, true);
+
+    // 6. _pruneStoppedMonitors removes old stopped Redis monitors and clears event buffers
+    const staleMon = { id: 'rmon_old', status: 'stopped', events: [{ seq: 1 }], pruneTimer: null };
+    mgr._redisMonitors.set('rmon_old', staleMon);
+    mgr._pruneStoppedMonitors(0);
+    assert.equal(mgr._redisMonitors.has('rmon_old'), false);
+    assert.equal(staleMon.events.length, 0);
+
+    await mgr.closeAll();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -112,6 +112,26 @@ find_node22() {
   return 1
 }
 
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+verify_release() {
+  local file="$1" sums="$2" name="$3" expected actual
+  expected="$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1; exit }' "$sums")"
+  actual="$(sha256_of "$file" || true)"
+  if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+    echo "Error: SHA256 verification failed for ${name}; nothing was installed." >&2
+    exit 1
+  fi
+}
+
 install_portable_node() {
   local target_dir="$1"
   local platform_arch sums_url line expected_sha tarball_name tarball_url dl_dir sha_actual
@@ -138,15 +158,12 @@ install_portable_node() {
   echo "Downloading portable Node.js (${tarball_name})..." >&2
   curl -fsSL "$tarball_url" -o "${dl_dir}/${tarball_name}"
 
-  if command -v shasum >/dev/null 2>&1; then
-    sha_actual="$(shasum -a 256 "${dl_dir}/${tarball_name}" | awk '{print $1}')"
-  elif command -v sha256sum >/dev/null 2>&1; then
-    sha_actual="$(sha256sum "${dl_dir}/${tarball_name}" | awk '{print $1}')"
-  else
+  if ! command -v shasum >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1; then
     rm -rf "$dl_dir"
     echo "Error: shasum or sha256sum is required to verify portable Node.js download." >&2
     return 1
   fi
+  sha_actual="$(sha256_of "${dl_dir}/${tarball_name}" || true)"
   if [ "$sha_actual" != "$expected_sha" ]; then
     rm -rf "$dl_dir"
     echo "Error: SHA256 checksum mismatch for ${tarball_name}." >&2
@@ -175,16 +192,22 @@ else
   if [ -n "$PLATFORM_ARCH" ] && command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
     RELEASE_URL="${REPO_BASE}/releases/latest/download/sidekick-${PLATFORM_ARCH}.tar.gz"
     if curl -fsSL "$RELEASE_URL" -o "${TMP_WORK}/release.tar.gz" 2>/dev/null; then
-      echo "Installing prebuilt Sidekick bundle (${PLATFORM_ARCH})..." >&2
-      mkdir -p "$INSTALL_DIR"
-      tar -xzf "${TMP_WORK}/release.tar.gz" -C "$INSTALL_DIR"
-      [ -f "${INSTALL_DIR}/dist/app.html" ] && touch "${INSTALL_DIR}/dist/app.html"
-      INSTALLED_FROM_RELEASE=1
+      if curl -fsSL "${REPO_BASE}/releases/latest/download/SHA256SUMS" -o "${TMP_WORK}/SHA256SUMS" 2>/dev/null; then
+        verify_release "${TMP_WORK}/release.tar.gz" "${TMP_WORK}/SHA256SUMS" "sidekick-${PLATFORM_ARCH}.tar.gz"
+        echo "Installing prebuilt Sidekick bundle (${PLATFORM_ARCH})..." >&2
+        mkdir -p "$INSTALL_DIR"
+        tar -xzf "${TMP_WORK}/release.tar.gz" -C "$INSTALL_DIR"
+        [ -f "${INSTALL_DIR}/dist/app.html" ] && touch "${INSTALL_DIR}/dist/app.html"
+        INSTALLED_FROM_RELEASE=1
+      else
+        echo "This release has no SHA256SUMS to verify it; installing from source instead." >&2
+      fi
     fi
   fi
 
   if [ "$INSTALLED_FROM_RELEASE" = "0" ]; then
-    if command -v git >/dev/null 2>&1; then
+    # git clone needs an empty folder, so an earlier bundle install is updated from the source archive instead
+    if command -v git >/dev/null 2>&1 && { [ -d "${INSTALL_DIR}/.git" ] || [ -z "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; }; then
       if [ -d "${INSTALL_DIR}/.git" ]; then
         git -C "$INSTALL_DIR" pull --ff-only
       else

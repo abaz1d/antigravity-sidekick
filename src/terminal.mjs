@@ -394,7 +394,7 @@ async function loadWs() {
   return wsModulePromise;
 }
 
-function safeTokenEqual(a, b) {
+export function safeTokenEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   const ba = Buffer.from(a, 'utf-8');
   const bb = Buffer.from(b, 'utf-8');
@@ -473,6 +473,13 @@ const SSH_INTERACTIVE_PATTERNS = [
   /^\s*root@.*#\s*$/m,
 ];
 
+// Tracks whether a line is half-typed. Terminal replies (focus, cursor position, device attributes) are not typing.
+function noteInput(session, data) {
+  const text = String(data);
+  if (!text || /^\x1b\[(?:[IO]|[?>]?[\d;]*[Rc])$/.test(text)) return;
+  session.lineDirty = !/[\r\n\x03\x15]$/.test(text);
+}
+
 export function stripAnsi(str) {
   return String(str || '').replace(ANSI_STRIP_RE, '');
 }
@@ -512,10 +519,12 @@ export class TerminalManager {
     // (layout restore, recovery after a restart) and get the same session instead of one each.
     this.slots = new Map();
     this.slotChain = new Map();
+    this.cliChain = Promise.resolve();
     // ids closed on purpose, so other views drop their panes instead of recovering them as "lost"
     this.closedIds = new Map();
     this.upgradeHandlers = new Map();
     this.httpHandlers = new Map();
+    this.ownAuthPaths = new Set();
     this.controlClients = new Set();
     this.agentEvents = [];
     this.nextAgentEventSeq = 0;
@@ -532,12 +541,22 @@ export class TerminalManager {
     return MAX_SESSIONS;
   }
 
+  /** Serializes CLI terminal mutations so concurrent --replace / batch / maxSessions checks never race. */
+  runCliSerialized(fn) {
+    const run = this.cliChain.catch(() => {}).then(fn);
+    this.cliChain = run.catch(() => {});
+    return run;
+  }
+
   registerUpgradeHandler(pathname, handler) {
     this.upgradeHandlers.set(pathname, handler);
   }
 
-  registerHttpHandler(pathname, handler) {
+  /** `ownAuth`: the handler checks its own short-lived credential instead of the session token. */
+  registerHttpHandler(pathname, handler, { ownAuth = false } = {}) {
     this.httpHandlers.set(pathname, handler);
+    if (ownAuth) this.ownAuthPaths.add(pathname);
+    else this.ownAuthPaths.delete(pathname);
   }
 
   async ensureWsServer() {
@@ -552,7 +571,7 @@ export class TerminalManager {
         try {
           const url = new URL(req.url || '/', 'http://127.0.0.1');
           const token = url.searchParams.get('token') || '';
-          if (!safeTokenEqual(token, this.wsToken)) {
+          if (!this.ownAuthPaths.has(url.pathname) && !safeTokenEqual(token, this.wsToken)) {
             res.writeHead(401, { 'Content-Type': 'text/plain' });
             res.end('Unauthorized');
             return;
@@ -648,6 +667,7 @@ export class TerminalManager {
           type: 'agent_terminal_sync',
           events: this.listAgentEvents(),
           closedSessionIds: this.recentlyClosed(),
+          approvals: this.approvalSource?.() || [],
         }),
       );
     } catch {
@@ -675,6 +695,34 @@ export class TerminalManager {
       }
     }
     return record;
+  }
+
+  broadcastControl(message) {
+    const payload = JSON.stringify(message);
+    for (const client of this.controlClients) {
+      if (client.readyState !== 1) continue;
+      try {
+        client.send(payload);
+      } catch {
+        // Socket closed mid-write
+      }
+    }
+  }
+
+  /** Lets the agent read and type into one SSH tab until that tab closes. Only the UI calls this. */
+  setAgentAccess(sessionId, allow) {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(this.closedIds.has(sessionId) ? 'Terminal session was closed.' : 'Terminal session not found.');
+    if (session.kind !== 'ssh') throw new Error('Agent access is a setting of SSH sessions only.');
+    session.agentAccess = Boolean(allow);
+    this.broadcastControl({ type: 'agent_access', sessionId, allow: session.agentAccess });
+    return { sessionId, agentAccess: session.agentAccess };
+  }
+
+  /** Name of the program in the foreground of a local tab, read fresh from the PTY. */
+  foregroundProcess(session) {
+    this._checkTitle(session);
+    return session.processTitle || '';
   }
 
   listAgentEvents(sinceSeq = 0) {
@@ -747,6 +795,7 @@ export class TerminalManager {
       try {
         const msg = JSON.parse(raw.toString('utf-8'));
         if (msg.type === 'input' && typeof msg.data === 'string' && session.alive) {
+          noteInput(session, msg.data);
           session.pty.write(msg.data);
           this._scheduleTitleCheck(session);
         } else if (msg.type === 'resize' && session.alive) {
@@ -1239,6 +1288,9 @@ export class TerminalManager {
       processTitle: kind === 'local' ? basename(command) : '',
       titleTimer: null,
       titlePoll: null,
+      createdByAgent: false,
+      agentAccess: false,
+      lineDirty: false,
     };
     if (hostSessionOpts?.sessionLog) {
       try {
@@ -1336,6 +1388,7 @@ export class TerminalManager {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error(this.closedIds.has(sessionId) ? 'Terminal session was closed.' : 'Terminal session not found.');
     if (!session.alive) throw new Error('Terminal session has exited.');
+    noteInput(session, String(data));
     session.pty.write(String(data));
     this._scheduleTitleCheck(session);
     return { ok: true };
@@ -1413,6 +1466,16 @@ export class TerminalManager {
     };
   }
 
+  renameSession(sessionId, title) {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error('Terminal session not found.');
+    const clean = String(title || '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 60);
+    if (!clean) throw new Error('Terminal name is required.');
+    session.title = clean;
+    session.customTitle = true;
+    return { sessionId, title: clean, customTitle: true };
+  }
+
   closeSession(sessionId) {
     const session = this.sessions.get(sessionId);
     if (!session) return { closed: false };
@@ -1479,7 +1542,7 @@ export class TerminalManager {
       cursor: s.nextSeq,
       pid: s.pty?.pid || null,
       createdAt: s.createdAt || null,
-      ...(s.kind === 'ssh' ? { sshState: s.sshState } : {}),
+      ...(s.kind === 'ssh' ? { sshState: s.sshState, agentAccess: Boolean(s.agentAccess) } : {}),
     }));
   }
 

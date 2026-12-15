@@ -45,6 +45,7 @@ import {
   resolveWorkspaceRoot,
   searchWorkspace,
 } from './workspace.mjs';
+import { formatContent } from './format.mjs';
 
 const SIDEKICK_VERSION = (() => {
   try {
@@ -93,9 +94,11 @@ import { HostStore, SnippetStore, exportHosts, getHostPassword, listLocalSshKeys
 import { PortForwardManager } from './port_forward.mjs';
 import { convertOfficeToPdf, isOfficeConvertible } from './office_pdf.mjs';
 import { PublicFileShare } from './public_share.mjs';
+import { AllowRules, ApprovalBroker, evaluateAgentInput, isIdleShell, visibleCommand } from './agent_policy.mjs';
 import { defaultKnownHostsFile, listKnownHosts, removeKnownHostLine } from './known_hosts.mjs';
 import { generateSshKey, importSshKey } from './ssh_keys.mjs';
-import { TerminalManager, detectDestructiveCommand, resolveTerminalDefaultCwd } from './terminal.mjs';
+import { TerminalManager, detectDestructiveCommand, resolveTerminalDefaultCwd, safeTokenEqual } from './terminal.mjs';
+import { removeIpcEndpoint, writeIpcEndpoint } from './terminal_ipc.mjs';
 import { SftpManager } from './sftp.mjs';
 import { ReplaceUndoStore, SearchJobs } from './search_engine.mjs';
 import {
@@ -150,6 +153,7 @@ import {
   saveWorkspaceEnvironment,
   toCurl,
 } from './api_client.mjs';
+import { GlobalEnvStore } from './env_store.mjs';
 import {
   IMAGE_MIME_BY_EXT,
   MEDIA_MIME_BY_EXT,
@@ -171,6 +175,7 @@ import {
   listListeningPorts,
   listWorkspaceTasks,
 } from './services.mjs';
+import { TaskPinStore, classifyPorts, readProcessTable, sendTaskKey, stopTaskRun, taskRunStatus } from './task_runs.mjs';
 import { quotaSnapshot } from './ai_quota.mjs';
 import { aiUsageSnapshot } from './ai_usage.mjs';
 import { systemSnapshot } from './sysinfo.mjs';
@@ -919,9 +924,28 @@ export function createSidekickServer(
   const dbManager = new DbManager(dbStore, { hostStore });
   const dbHistory = new DbHistoryStore(dataDir);
   const termManager = extTermManager || new TerminalManager();
+  const taskPins = new TaskPinStore(dataDir);
+  // Containers from the last full snapshot: lets the quick task_status poll keep Compose ports in "project"
+  let lastContainers = [];
+  async function servicesSnapshot(workspaces = []) {
+    const ws = Array.isArray(workspaces) ? workspaces.filter(Boolean) : [];
+    const tasks = listWorkspaceTasks(ws);
+    const compose = listComposeFiles(ws);
+    const [ports, docker, table] = await Promise.all([listListeningPorts(), listDockerContainers(), readProcessTable()]);
+    lastContainers = docker.containers || [];
+    ports.ports = await classifyPorts(ports.ports, { workspaces: ws, termManager, table, containers: lastContainers });
+    return { tasks, ports, docker, compose, runs: taskRunStatus(termManager, table), pins: taskPins.getMany(ws) };
+  }
+  async function servicesTaskStatus(workspaces = []) {
+    const ws = Array.isArray(workspaces) ? workspaces.filter(Boolean) : [];
+    const [ports, table] = await Promise.all([listListeningPorts(), readProcessTable()]);
+    ports.ports = await classifyPorts(ports.ports, { workspaces: ws, termManager, table, containers: lastContainers });
+    return { runs: taskRunStatus(termManager, table), ports };
+  }
   const wsApiManager = new WsClientManager();
   const apiHistory = new ApiHistoryStore(dataDir);
   const apiCollections = new ApiCollectionStore(dataDir);
+  const globalEnv = new GlobalEnvStore(dataDir);
   termManager.registerUpgradeHandler('/ws-api', (url, wss, req, socket, head) => {
     const sessionId = url.searchParams.get('sessionId') || '';
     const since = Number(url.searchParams.get('since') || 0);
@@ -934,7 +958,19 @@ export function createSidekickServer(
       wsApiManager.attachBridgeClient(sessionId, ws, Number.isFinite(since) ? since : 0);
     });
   });
-  // Plain file download for dragging Explorer files out to Finder / the desktop (DownloadURL)
+  // Plain file download for dragging Explorer files out to Finder / the desktop (DownloadURL). The URL travels in
+  // the drag data, where any drop target can read it, so it carries a one-file ticket and never the session token.
+  const DOWNLOAD_TICKET_MS = 5 * 60 * 1000;
+  const downloadTickets = new Map(); // ticket -> { path, expires }
+  function addDownloadTicket(ticket, workspace, relPath) {
+    if (!/^[0-9a-f]{32}$/.test(ticket)) throw new Error('Invalid download ticket.');
+    const path = resolveInsideWorkspace(resolveWorkspaceRoot(workspace), relPath);
+    const now = Date.now();
+    for (const [key, entry] of downloadTickets) {
+      if (entry.expires < now || downloadTickets.size >= 200) downloadTickets.delete(key);
+    }
+    downloadTickets.set(ticket, { path, expires: now + DOWNLOAD_TICKET_MS });
+  }
   termManager.registerHttpHandler('/download', (url, req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405);
@@ -942,8 +978,13 @@ export function createSidekickServer(
       return;
     }
     try {
-      const ws = resolveWorkspaceRoot(url.searchParams.get('workspace') || '');
-      const target = resolveInsideWorkspace(ws, url.searchParams.get('relPath') || '');
+      const entry = downloadTickets.get(url.searchParams.get('ticket') || '');
+      if (!entry || entry.expires < Date.now()) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      const target = entry.path;
       const st = statSync(target);
       if (!st.isFile()) {
         res.writeHead(404);
@@ -1088,8 +1129,103 @@ export function createSidekickServer(
     }
   });
   // Opt-in: temporary public link (Cloudflare tunnel) so Microsoft's online viewer can fetch one Office file
+  // Agent terminal input waits here for the user's answer (see agent_policy.mjs)
+  let lastTerminalPollAt = 0;
+  const allowRules = new AllowRules(join(dataDir, 'agent-terminal-rules.json'));
+  const approvals = new ApprovalBroker({
+    timeoutMs: Number(process.env.SIDEKICK_APPROVAL_TIMEOUT_MS) || 50_000,
+    hasViewer: () => (termManager.controlClients?.size || 0) > 0 || Date.now() - lastTerminalPollAt < 15_000,
+    onChange: (pending) => termManager.broadcastControl?.({ type: 'agent_approvals', approvals: pending }),
+  });
+  termManager.approvalSource = () => approvals.list();
+
+  function assertAgentAccess(session) {
+    if (session.kind === 'ssh') {
+      if (session.agentAccess) return;
+      throw new Error('The agent has no access to this SSH session. The user can turn on "Allow Agent Access" for that tab in Sidekick.');
+    }
+    if (!session.createdByAgent && /^(?:ssh|mosh|mosh-client|telnet)(?:\.exe)?$/i.test(termManager.foregroundProcess(session))) {
+      throw new Error('This terminal has a remote shell that the user started by hand; the agent has no access to it.');
+    }
+  }
+
+  /** Resolves when the input may be typed. `session` is null for a command that starts a new terminal. */
+  async function authorizeAgentInput({ session = null, cwd, project, title, command, complete = true, signal }) {
+    const kind = session?.kind || 'local';
+    const dir = session?.cwd || cwd || '';
+    const root = session?.projectKey || project || dir;
+    let clean = true;
+    if (session) {
+      clean =
+        !session.lineDirty &&
+        (kind === 'ssh'
+          ? session.sshState === 'connected'
+          : session.createdByAgent && isIdleShell(termManager.foregroundProcess(session)));
+    }
+    const destructive = detectDestructiveCommand(command)?.reason || '';
+    const verdict = evaluateAgentInput({
+      mode: stateStore.getSettings()?.agentTerminalMode,
+      kind,
+      command,
+      complete,
+      clean,
+      // A running shell may have changed directory, so remembered commands only start new terminals
+      remembered: !session && allowRules.has(root, dir, command),
+    });
+    if (verdict.allow) return;
+    const decision = await approvals.request(
+      {
+        command: visibleCommand(command),
+        cwd: dir,
+        project: root,
+        kind,
+        title: session?.title || title || '',
+        submit: complete || /[\r\n]$/.test(command),
+        destructive,
+        canRemember: verdict.canRemember && !session && !destructive,
+      },
+      { signal },
+    );
+    if (decision === 'always') allowRules.add(root, dir, command);
+  }
+
+  /** Docker and process actions from the agent follow the same Agent Commands setting as terminal input. */
+  async function authorizeAgentServiceAction({ action, containerId, pid, signal }, abortSignal) {
+    const isKill = action === 'kill_port';
+    if (isKill && !(Number.isInteger(pid) && pid > 1 && pid !== process.pid)) throw new Error('Invalid PID.');
+    if (!isKill && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(containerId || '')) throw new Error('Invalid Docker container ID.');
+    if (stateStore.getSettings()?.agentTerminalMode === 'free') return;
+    // What the PID or container id stands for, so the user can decide; best effort only
+    let detail = '';
+    try {
+      if (isKill) {
+        const mine = (await listListeningPorts()).ports.filter((p) => p.pid === pid);
+        detail = mine.length ? `${mine[0].command}, listening on port ${mine.map((p) => p.port).join(', ')}` : 'Not a process that is listening on a port';
+      } else {
+        const found = (await listDockerContainers()).containers.find((c) => c.name === containerId || c.id.startsWith(containerId));
+        if (found) detail = `${found.name} (${found.image}) · ${found.status}`;
+      }
+    } catch {
+      // the dialog still shows the exact action
+    }
+    const force = isKill && signal === 'SIGKILL';
+    await approvals.request(
+      {
+        kind: 'service',
+        heading: isKill ? 'Agent wants to terminate a process' : 'Agent wants to change a Docker container',
+        command: isKill ? `kill -${force ? 'KILL' : 'TERM'} ${pid}` : `docker ${action.slice('docker_'.length)} ${containerId}`,
+        cwd: visibleCommand(detail),
+        submit: true,
+        destructive: force ? 'the process is stopped at once, without cleanup' : '',
+        canRemember: false,
+      },
+      { signal: abortSignal },
+    );
+  }
+
   const publicShare = new PublicFileShare();
-  process.once('exit', () => publicShare.stop());
+  const stopPublicShare = () => publicShare.stop();
+  process.once('exit', stopPublicShare);
   termManager.registerHttpHandler('/office-share', async (url, req, res) => {
     if (req.method !== 'GET') {
       res.writeHead(405);
@@ -1486,6 +1622,26 @@ export function createSidekickServer(
 
   // The app iframe is usually not allowed to write the clipboard; copy through the OS instead
   server.registerTool(
+    'sidekick_format',
+    {
+      title: 'Format Document',
+      description: 'Format editor content with the project or system formatter (UI internal helper).',
+      inputSchema: { workspace: z.string(), relPath: z.string(), content: z.string() },
+      _meta: APP_ONLY_META,
+    },
+    async ({ workspace, relPath, content }) => {
+      try {
+        const root = resolveWorkspaceRoot(workspace);
+        const file = resolveInsideWorkspace(root, relPath, { allowMissing: true });
+        const res = await formatContent({ root, file, content });
+        return okResult(res.formatter ? `Formatted with ${res.formatter}` : res.reason, res);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     'sidekick_clipboard',
     {
       title: 'Copy Text to Clipboard',
@@ -1523,7 +1679,9 @@ export function createSidekickServer(
           'timeline_diff',
           'compare',
           'file_server',
+          'download_ticket',
         ]),
+        ticket: z.string().optional(),
         workspace: z.string().optional(),
         targetWorkspace: z.string().optional(),
         relPaths: z.array(z.string()).optional(),
@@ -1611,8 +1769,11 @@ export function createSidekickServer(
             const info = await termManager.ensureWsServer();
             return okResult('File server', {
               origin: info?.origin ? info.origin.replace(/^ws:/, 'http:') : null,
-              token: info?.token || null,
             });
+          }
+          case 'download_ticket': {
+            addDownloadTicket(args.ticket || '', ws, args.relPaths?.[0] || '');
+            return okResult('Download ticket ready', {});
           }
           default:
             throw new Error(`Unsupported explorer action: ${args.action}`);
@@ -2316,6 +2477,8 @@ export function createSidekickServer(
         currentWorkspaces: z.array(z.string()).optional(),
         currentSignature: z.string().optional(),
         uiSession: z.any().optional(),
+        instanceId: z.string().optional(),
+        knownRev: z.number().int().optional(),
         saveOnly: z.boolean().optional(),
         force: z.boolean().optional(),
         allowFallback: z.boolean().optional(),
@@ -2329,6 +2492,8 @@ export function createSidekickServer(
         currentWorkspaces,
         currentSignature,
         uiSession,
+        instanceId = null,
+        knownRev,
         saveOnly = false,
         force = false,
         allowFallback = false,
@@ -3150,7 +3315,8 @@ export function createSidekickServer(
       title: 'Terminal Session IO',
       description: 'List, poll, write, resize, or close terminal sessions (UI internal helper + IPC fallback).',
       inputSchema: {
-        action: z.enum(['list', 'poll', 'write', 'resize', 'close', 'inject_host_password']),
+        action: z.enum(['list', 'poll', 'write', 'resize', 'close', 'inject_host_password', 'agent_access', 'rename']),
+        allow: z.boolean().optional(),
         sessionId: z.string().optional(),
         hostId: z.string().optional(),
         cursor: z.number().int().optional(),
@@ -3160,12 +3326,14 @@ export function createSidekickServer(
       },
       _meta: APP_ONLY_META,
     },
-    async ({ action, sessionId, hostId, cursor = 0, data = '', cols, rows }) => {
+    async ({ action, sessionId, hostId, cursor = 0, data = '', cols, rows, allow }) => {
       try {
         if (action === 'list') {
           const sessions = termManager.listSessions();
+          lastTerminalPollAt = Date.now();
           return okResult(`Active terminals: ${sessions.length}`, {
             sessions,
+            approvals: approvals.list(),
             closedSessionIds: termManager.recentlyClosed?.() || [],
             agentEvents: termManager.listAgentEvents?.() || [],
             controlWsUrl: termManager.getControlWsUrl?.() || null,
@@ -3173,6 +3341,14 @@ export function createSidekickServer(
           });
         }
         if (!sessionId) throw new Error('sessionId is required.');
+        if (action === 'rename') {
+          const res = termManager.renameSession(sessionId, data);
+          return okResult(`Renamed terminal to ${res.title}`, res);
+        }
+        if (action === 'agent_access') {
+          const res = termManager.setAgentAccess(sessionId, allow);
+          return okResult(res.agentAccess ? 'Agent access allowed' : 'Agent access revoked', res);
+        }
         if (action === 'poll') {
           const res = termManager.pollSession(sessionId, cursor);
           return okResult('Polled terminal', res);
@@ -3199,6 +3375,37 @@ export function createSidekickServer(
           return okResult('Closed terminal', res);
         }
         throw new Error(`Unsupported terminal action: ${action}`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_term_approval',
+    {
+      title: 'Answer Agent Terminal Approval',
+      description: 'Approve or reject agent terminal input, or clear always-allowed commands (UI internal helper).',
+      inputSchema: {
+        action: z.enum(['list', 'decide', 'clear_rules']),
+        id: z.string().optional(),
+        decision: z.enum(['once', 'always', 'reject']).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ action, id, decision }) => {
+      try {
+        if (action === 'decide') {
+          if (!id || !decision) throw new Error('id and decision are required.');
+          const applied = approvals.decide(id, decision);
+          return okResult(applied ? 'Answered' : 'That request is no longer waiting', { applied, approvals: approvals.list() });
+        }
+        if (action === 'clear_rules') {
+          const cleared = allowRules.count();
+          allowRules.clear();
+          return okResult(`Cleared ${cleared} always-allowed command(s)`, { cleared });
+        }
+        return okResult('Waiting approvals', { approvals: approvals.list(), rules: allowRules.count() });
       } catch (err) {
         return errorResult(err);
       }
@@ -3784,7 +3991,11 @@ export function createSidekickServer(
           if (!args.workspace) throw new Error('Workspace path is required.');
           const data = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
           const { history } = apiHistory.list(args.workspace);
-          return okResult(`Loaded ${data.requests.length} API request(s)`, { ...data, history });
+          return okResult(`Loaded ${data.requests.length} API request(s)`, {
+            ...data,
+            history,
+            globalEnv: globalEnv.preview(),
+          });
         }
         if (args.action === 'get') {
           if (!args.workspace || !args.relPath) throw new Error('workspace and relPath are required.');
@@ -3867,6 +4078,7 @@ export function createSidekickServer(
             envId: args.envId || '',
             timeoutMs: args.timeoutMs,
             linkedCollections: linked,
+            globalEnv: globalEnv.get(),
           });
           return okResult(`${res.status} ${res.statusText} (${res.durationMs} ms)`, res);
         }
@@ -3876,6 +4088,7 @@ export function createSidekickServer(
             envId: args.envId || '',
             rejectUnauthorized: args.rejectUnauthorized,
             linkedCollections: linked,
+            globalEnv: globalEnv.get(),
           });
           let wsUrl = null;
           try {
@@ -3902,6 +4115,13 @@ export function createSidekickServer(
           if (!args.sessionId) throw new Error('sessionId is required.');
           const res = wsApiManager.poll(args.sessionId, args.since || 0);
           return okResult(`Polled ${res.events.length} event(s)`, res);
+        }
+        if (args.action === 'global_env_get') {
+          return okResult('Loaded global environment', globalEnv.get());
+        }
+        if (args.action === 'global_env_save') {
+          const preview = globalEnv.save({ vars: args.vars || {}, secretKeys: args.secretKeys || [] });
+          return okResult('Saved global environment', { globalEnv: preview });
         }
         if (args.action === 'env_get') {
           if (!args.workspace || !args.envId) throw new Error('workspace and envId are required.');
@@ -4335,7 +4555,11 @@ export function createSidekickServer(
           return okResult(`Imported ${res.inserted} row(s) into ${res.table}`, res);
         }
         if (args.action === 'schema_diagram') {
-          const res = await dbManager.getSchemaDiagram(args.connId || '', { database: args.database || '', schema: args.schema || '' }, ws);
+          const res = await dbManager.getSchemaDiagram(
+            args.connId || '',
+            { database: args.database || '', schema: args.schema || '', maxTables: args.maxTables, inferRelations: args.inferRelations },
+            ws,
+          );
           return okResult(`Generated ER diagram (${res.tableCount} tables)`, res);
         }
         if (args.action === 'disconnect') {
@@ -4366,10 +4590,18 @@ export function createSidekickServer(
           'system',
           'ai_usage',
           'ai_quota',
+          'task_status',
+          'task_stop',
+          'task_key',
+          'pins_set',
         ]),
+        key: z.enum(['r', 'R']).optional(),
         detail: z.boolean().optional(),
         root: z.string().optional(),
         workspaces: z.array(z.string()).optional(),
+        workspace: z.string().optional(),
+        sessionId: z.string().optional(),
+        pins: z.array(z.string()).optional(),
         pid: z.number().int().optional(),
         signal: z.enum(['SIGTERM', 'SIGKILL']).optional(),
         containerId: z.string().optional(),
@@ -4380,13 +4612,27 @@ export function createSidekickServer(
     async (args) => {
       try {
         if (args.action === 'snapshot') {
-          const tasks = listWorkspaceTasks(args.workspaces || []);
-          const compose = listComposeFiles(args.workspaces || []);
-          const [ports, docker] = await Promise.all([listListeningPorts(), listDockerContainers()]);
+          const snap = await servicesSnapshot(args.workspaces || []);
           return okResult(
-            `Tasks: ${tasks.groups.reduce((s, g) => s + g.tasks.length, 0)}, Ports: ${ports.ports.length}, Docker: ${docker.containers.length}`,
-            { tasks, ports, docker, compose },
+            `Tasks: ${snap.tasks.groups.reduce((s, g) => s + g.tasks.length, 0)}, Ports: ${snap.ports.ports.length}, Docker: ${snap.docker.containers.length}`,
+            snap,
           );
+        }
+        if (args.action === 'task_status') {
+          const res = await servicesTaskStatus(args.workspaces || []);
+          return okResult(`${res.runs.filter((r) => r.running).length} task(s) running`, res);
+        }
+        if (args.action === 'task_stop') {
+          const res = await stopTaskRun(termManager, args.sessionId || '');
+          return okResult(res.stopped ? 'Task stopped' : 'Task did not stop', res);
+        }
+        if (args.action === 'task_key') {
+          const res = sendTaskKey(termManager, args.sessionId || '', args.key || '');
+          return okResult(args.key === 'R' ? 'Hot restart sent' : 'Hot reload sent', res);
+        }
+        if (args.action === 'pins_set') {
+          const pins = taskPins.set(args.workspace || '', args.pins || []);
+          return okResult(`${pins.length} pinned task(s)`, { workspace: args.workspace, pins });
         }
         if (args.action === 'ai_quota') {
           const snap = await quotaSnapshot({ force: Boolean(args.detail) });
@@ -4742,6 +4988,7 @@ export function createSidekickServer(
             timeoutMs: args.timeoutMs,
             restrictSecretsToKnownHosts: true,
             linkedCollections: linked,
+            globalEnv: globalEnv.get(),
           });
           return modelResult(`${res.status} ${res.statusText} (${res.durationMs} ms)`, res);
         }
@@ -4756,6 +5003,7 @@ export function createSidekickServer(
             rejectUnauthorized: args.rejectUnauthorized,
             restrictSecretsToKnownHosts: true,
             linkedCollections: linked,
+            globalEnv: globalEnv.get(),
           });
           return modelResult(`Connecting WebSocket to ${res.url}`, res);
         }
@@ -5003,13 +5251,11 @@ export function createSidekickServer(
             ? [args.workspace_path]
             : [];
         if (action === 'snapshot') {
-          const tasks = listWorkspaceTasks(ws);
-          const compose = listComposeFiles(ws);
-          const [ports, docker] = await Promise.all([listListeningPorts(), listDockerContainers()]);
+          const { tasks, ports, docker, compose, runs, pins } = await servicesSnapshot(ws);
           const taskCount = tasks.groups.reduce((s, g) => s + g.tasks.length, 0);
           return modelResult(
-            `Tasks: ${taskCount}, Ports: ${ports.ports.length}, Docker: ${docker.containers.length}`,
-            { tasks, ports, docker, compose },
+            `Tasks: ${taskCount}, Ports: ${ports.ports.length} (${ports.ports.filter((p) => p.scope === 'project').length} from this project), Docker: ${docker.containers.length}`,
+            { tasks, ports, docker, compose, runningTasks: runs.filter((r) => r.running).map((r) => ({ sessionId: r.sessionId, process: r.process })), pinnedTaskIds: pins },
           );
         }
         if (action === 'list_tasks') {
@@ -5053,21 +5299,17 @@ export function createSidekickServer(
     {
       title: 'Docker Container & Port Process Actions',
       description:
-        'Start, stop, or restart a Docker container or terminate a listening port PID. Always ask for explicit user confirmation first and pass confirmed: true.',
+        'Start, stop, or restart a Docker container or terminate a listening port PID. The call may wait for the user to approve it in the Sidekick panel; if it is rejected, do not work around it.',
       inputSchema: {
         action: z.enum(['docker_start', 'docker_stop', 'docker_restart', 'kill_port']),
         containerId: z.string().optional().describe('Docker container ID or name (for docker_* actions).'),
         pid: z.number().int().optional().describe('Target PID (for kill_port).'),
         signal: z.enum(['SIGTERM', 'SIGKILL']).optional().describe('Signal for kill_port (defaults to SIGTERM).'),
-        confirmed: z.boolean().optional().describe('Set true only after explicit user confirmation.'),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        if (!args.confirmed) {
-          const target = args.action === 'kill_port' ? `PID ${args.pid ?? '?'} (${args.signal || 'SIGTERM'})` : `${args.action} ${args.containerId || '?'}`;
-          throw new Error(`Confirmation required before running ${target}. Ask the user to confirm first, then retry with confirmed: true.`);
-        }
+        await authorizeAgentServiceAction(args, extra?.signal);
         if (args.action === 'kill_port') {
           const res = killPortProcess(args.pid, args.signal || 'SIGTERM');
           return modelResult(`Sent ${res.signal} to PID ${res.pid}`, res);
@@ -5155,7 +5397,7 @@ export function createSidekickServer(
     {
       title: 'Sidekick Integrated Terminal',
       description:
-        'Open or focus a tab in Sidekick Terminal Drawer, run commands or workspace tasks (package.json, Makefile, mise.toml), list sessions, send input, read logs, or close a specific session.',
+        'Open or focus a tab in Sidekick Terminal Drawer, run commands or workspace tasks (package.json, Makefile, mise.toml), list sessions, send input, read logs, or close a specific session. Commands may wait for the user to approve them in the Sidekick panel; if one is rejected, do not work around it.',
       inputSchema: {
         action: z
           .enum(['open', 'run', 'list', 'send_input', 'logs', 'close'])
@@ -5216,10 +5458,6 @@ export function createSidekickServer(
           .max(2000)
           .optional()
           .describe('Maximum number of recent output lines to return for logs (default 120).'),
-        confirmed: z
-          .boolean()
-          .optional()
-          .describe('Set true only after explicit user confirmation for potentially destructive commands.'),
       },
     },
     async (args = {}, extra) => {
@@ -5240,6 +5478,8 @@ export function createSidekickServer(
         if (action === 'logs') {
           const sid = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
           if (!sid) throw new Error('sessionId is required for action "logs".');
+          const logSession = termManager.sessions.get(sid);
+          if (logSession) assertAgentAccess(logSession);
           const res = termManager.readSessionLogs(sid, args.tail);
           return modelResult(`Logs for ${res.title} (${sid}, ${res.status})`, res);
         }
@@ -5249,16 +5489,18 @@ export function createSidekickServer(
           if (!sid) throw new Error('sessionId is required for action "send_input".');
           if (typeof args.input !== 'string') throw new Error('input string is required for action "send_input".');
           if (args.input.includes('\0')) throw new Error('NUL byte is not allowed in terminal input.');
-          const willExecute = Boolean(args.submit) || /[\r\n]/.test(args.input);
-          if (willExecute && !args.confirmed) {
-            const risky = detectDestructiveCommand(args.input);
-            if (risky) {
-              throw new Error(
-                `Confirmation required for potentially destructive command (${risky.reason}). Ask the user to confirm first, then retry with confirmed: true.`,
-              );
-            }
-          }
+          const target = termManager.sessions.get(sid);
+          if (!target) throw new Error(termManager.closedIds?.has(sid) ? 'Terminal session was closed.' : 'Terminal session not found.');
+          if (!target.alive) throw new Error('Terminal session has exited.');
+          assertAgentAccess(target);
           const payload = args.submit && !/[\r\n]$/.test(args.input) ? `${args.input}\r` : args.input;
+          const willExecute = /[\r\n]/.test(payload);
+          const line = payload.replace(/[\r\n]+$/, '');
+          const complete = /[\r\n]$/.test(payload) && line.length > 0 && !/[\r\n]/.test(line);
+          if (payload) {
+            await authorizeAgentInput({ session: target, command: complete ? line : payload, complete, signal: extra?.signal });
+            assertAgentAccess(target);
+          }
           termManager.writeSession(sid, payload);
           const session = termManager.sessions.get(sid);
           return modelResult(`Sent input to terminal ${session?.title || sid}`, {
@@ -5275,6 +5517,7 @@ export function createSidekickServer(
           if (!termManager.sessions.has(sid)) {
             throw new Error(termManager.closedIds?.has(sid) ? 'Terminal session was already closed.' : 'Terminal session not found.');
           }
+          assertAgentAccess(termManager.sessions.get(sid));
           const res = termManager.closeSession(sid);
           termManager.emitAgentEvent?.({ action: 'close', sessionId: sid });
           return modelResult(`Closed terminal session ${sid}`, { ...res, id: sid });
@@ -5312,19 +5555,20 @@ export function createSidekickServer(
             if (!target.alive) {
               throw new Error('Terminal session has exited.');
             }
+            assertAgentAccess(target);
             if (rawTask) {
               const taskDirs = [target.cwd, target.projectKey, ...(target.projectRoots || [])];
               matchedTask = findMatchingTask(rawTask, taskDirs);
               if (!matchedTask) throw new Error(`Workspace task "${rawTask}" not found in ${target.cwd}.`);
               resolvedCommand = matchedTask.command;
             }
-            if (resolvedCommand && !args.confirmed) {
-              const risky = detectDestructiveCommand(resolvedCommand);
-              if (risky) {
-                throw new Error(
-                  `Confirmation required for potentially destructive command (${risky.reason}). Ask the user to confirm first, then retry with confirmed: true.`,
-                );
-              }
+            if (resolvedCommand) {
+              await authorizeAgentInput({
+                session: target,
+                command: resolvedCommand,
+                complete: !/[\r\n]/.test(resolvedCommand),
+                signal: extra?.signal,
+              });
             }
             const nextTitle = rawTitle || (!target.customTitle && matchedTask ? matchedTask.name : '');
             if (nextTitle) {
@@ -5382,15 +5626,6 @@ export function createSidekickServer(
             }
             resolvedCommand = matchedTask.command;
           }
-          if (resolvedCommand && !args.confirmed) {
-            const risky = detectDestructiveCommand(resolvedCommand);
-            if (risky) {
-              throw new Error(
-                `Confirmation required for potentially destructive command (${risky.reason}). Ask the user to confirm first, then retry with confirmed: true.`,
-              );
-            }
-          }
-
           const finalTitle = rawTitle || matchedTask?.name || '';
           let forceNew = typeof args.forceNew === 'boolean'
             ? args.forceNew
@@ -5402,10 +5637,30 @@ export function createSidekickServer(
               if (s.kind !== 'local' || !s.alive) return false;
               if (target.explicitCwd && s.cwd !== target.cwd) return false;
               if (finalTitle && s.title !== finalTitle) return false;
-              return s.cwd === target.cwd || s.projectRoot === target.projectRoot;
+              if (!(s.cwd === target.cwd || s.projectRoot === target.projectRoot)) return false;
+              const full = termManager.sessions.get(s.sessionId);
+              if (!full) return false;
+              try {
+                assertAgentAccess(full);
+                return true;
+              } catch {
+                return false;
+              }
             });
             if (liveMatching) matchedExistingId = liveMatching.sessionId;
             else forceNew = true;
+          }
+
+          if (resolvedCommand) {
+            await authorizeAgentInput({
+              session: matchedExistingId ? termManager.sessions.get(matchedExistingId) : null,
+              cwd: target.cwd,
+              project: target.projectRoot,
+              title: finalTitle,
+              command: resolvedCommand,
+              complete: !/[\r\n]/.test(resolvedCommand),
+              signal: extra?.signal,
+            });
           }
 
           const data = await termManager.openSession({
@@ -5419,6 +5674,10 @@ export function createSidekickServer(
             customTitle: Boolean(finalTitle),
             startupCommand: matchedExistingId ? '' : resolvedCommand,
           });
+          if (!data.reused) {
+            const created = termManager.sessions.get(data.sessionId);
+            if (created) created.createdByAgent = true;
+          }
           if (matchedExistingId && resolvedCommand) {
             termManager.writeSession(matchedExistingId, `${resolvedCommand}\r`);
           }
@@ -5462,14 +5721,385 @@ export function createSidekickServer(
     },
   );
 
+  // Local CLI IPC endpoint for `sidekick terminal ...` (authenticated via 0600 per-user token file)
+  const MAX_CLI_BODY_BYTES = 1024 * 1024;
+  function readCliJsonBody(req) {
+    return new Promise((resolvePromise, reject) => {
+      const chunks = [];
+      let total = 0;
+      let settled = false;
+      req.on('data', (chunk) => {
+        if (settled) return;
+        total += chunk.length;
+        if (total > MAX_CLI_BODY_BYTES) {
+          settled = true;
+          reject(Object.assign(new Error('CLI request body too large.'), { statusCode: 413 }));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (settled) return;
+        settled = true;
+        const raw = Buffer.concat(chunks).toString('utf-8').trim();
+        if (!raw) {
+          resolvePromise({});
+          return;
+        }
+        try {
+          resolvePromise(JSON.parse(raw));
+        } catch {
+          reject(Object.assign(new Error('Invalid JSON in CLI request body.'), { statusCode: 400 }));
+        }
+      });
+      req.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+    });
+  }
+
+  function sessionMatchesWorkspace(session, normWorkspace) {
+    if (!session || !normWorkspace) return false;
+    if (session.projectRoot === normWorkspace || session.projectKey === normWorkspace) return true;
+    if (Array.isArray(session.projectRoots) && session.projectRoots.includes(normWorkspace)) return true;
+    const cwd = typeof session.cwd === 'string' ? session.cwd : '';
+    return cwd === normWorkspace || cwd.startsWith(`${normWorkspace}${sep}`);
+  }
+
+  async function prepareCliTabSpec(item, fallbackWorkspace = '', { defaultReplace = false, defaultFocus = true } = {}) {
+    const rawWs = typeof item?.workspace === 'string' && item.workspace.trim() ? item.workspace.trim() : fallbackWorkspace;
+    if (!rawWs) throw Object.assign(new Error('--workspace is required.'), { statusCode: 400 });
+    const workspaceRoot = resolveWorkspaceRoot(rawWs);
+
+    const rawTitle = typeof item?.title === 'string' ? item.title.trim() : '';
+    if (rawTitle.length > 80) throw Object.assign(new Error('Title must be at most 80 characters.'), { statusCode: 400 });
+    if (/[\r\n\0]/.test(rawTitle)) throw Object.assign(new Error('Invalid characters in title.'), { statusCode: 400 });
+
+    const rawCmd =
+      typeof item?.command === 'string'
+        ? item.command.trim()
+        : typeof item?.cmd === 'string'
+          ? item.cmd.trim()
+          : '';
+    const rawTask = typeof item?.task === 'string' ? item.task.trim() : '';
+    if (rawCmd.length > 4000) throw Object.assign(new Error('Command must be at most 4000 characters.'), { statusCode: 400 });
+    if (rawCmd.includes('\0')) throw Object.assign(new Error('NUL byte is not allowed in command.'), { statusCode: 400 });
+    if (rawTask.length > 200 || /[\r\n\0]/.test(rawTask)) {
+      throw Object.assign(new Error('Invalid task name.'), { statusCode: 400 });
+    }
+    if (rawCmd && rawTask) throw Object.assign(new Error('Provide either --cmd or --task, not both.'), { statusCode: 400 });
+    if (!rawCmd && !rawTask) throw Object.assign(new Error('Either --cmd or --task is required.'), { statusCode: 400 });
+
+    const target = await resolveValidatedTerminalTarget({
+      cwd: item?.cwd,
+      explicitWs: workspaceRoot,
+      server,
+      stateStore,
+    });
+
+    let resolvedCommand = rawCmd;
+    let matchedTask = null;
+    if (rawTask) {
+      matchedTask = findMatchingTask(rawTask, [target.cwd, ...target.projectRoots]);
+      if (!matchedTask) {
+        throw Object.assign(new Error(`Workspace task "${rawTask}" not found in ${target.cwd}.`), { statusCode: 404 });
+      }
+      resolvedCommand = matchedTask.command;
+    }
+
+    const finalTitle = rawTitle || matchedTask?.name || '';
+    const replace = typeof item?.replace === 'boolean' ? item.replace : defaultReplace;
+    if (replace && !finalTitle) {
+      throw Object.assign(new Error('--replace requires --title or --task.'), { statusCode: 400 });
+    }
+    const focusDrawer =
+      typeof item?.focusDrawer === 'boolean'
+        ? item.focusDrawer
+        : typeof item?.focus === 'boolean'
+          ? item.focus
+          : defaultFocus;
+
+    return {
+      workspaceRoot,
+      target,
+      finalTitle,
+      resolvedCommand,
+      matchedTask,
+      replace,
+      focusDrawer,
+    };
+  }
+
+  function closeMatchingCliSessions(predicate) {
+    const closedSessionIds = [];
+    for (const s of [...termManager.sessions.values()]) {
+      if (!predicate(s)) continue;
+      const res = termManager.closeSession(s.id);
+      if (res.closed) {
+        termManager.emitAgentEvent?.({ action: 'close', sessionId: s.id });
+        closedSessionIds.push(s.id);
+      }
+    }
+    return closedSessionIds;
+  }
+
+  async function executeCliTabSpec(spec) {
+    const replacedSessionIds = spec.replace
+      ? closeMatchingCliSessions(
+          (s) => s.kind === 'local' && s.title === spec.finalTitle && sessionMatchesWorkspace(s, spec.workspaceRoot),
+        )
+      : [];
+
+    const data = await termManager.openSession({
+      kind: 'local',
+      cwd: spec.target.cwd,
+      projectRoot: spec.target.projectRoot,
+      projectRoots: spec.target.projectRoots,
+      forceNew: true,
+      title: spec.finalTitle || undefined,
+      customTitle: Boolean(spec.finalTitle),
+      startupCommand: spec.resolvedCommand,
+    });
+
+    termManager.emitAgentEvent?.({
+      action: 'open',
+      sessionId: data.sessionId,
+      title: data.title,
+      customTitle: Boolean(data.customTitle),
+      cwd: data.cwd,
+      projectRoot: data.projectRoot,
+      projectRoots: data.projectRoots,
+      containerKey: data.containerKey,
+      focusDrawer: spec.focusDrawer,
+      alive: data.alive,
+    });
+
+    return {
+      sessionId: data.sessionId,
+      id: data.sessionId,
+      title: data.title,
+      customTitle: Boolean(data.customTitle),
+      cwd: data.cwd,
+      projectRoot: data.projectRoot,
+      alive: data.alive,
+      status: data.alive ? 'running' : 'exited',
+      replacedSessionIds,
+      focusDrawer: spec.focusDrawer,
+      commandExecuted: spec.resolvedCommand || null,
+      task: spec.matchedTask?.name || null,
+    };
+  }
+
+  termManager.registerHttpHandler(
+    '/cli/terminal',
+    async (_url, req, res) => {
+      const sendJson = (status, obj) => {
+        if (res.headersSent) return;
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(obj));
+      };
+
+      const authHeader = String(req.headers.authorization || '');
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!safeTokenEqual(token, termManager.wsToken)) {
+        sendJson(401, { ok: false, error: 'Unauthorized' });
+        return;
+      }
+      if (req.method !== 'POST') {
+        sendJson(405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+
+      try {
+        const body = await readCliJsonBody(req);
+        const action = typeof body?.action === 'string' ? body.action.trim() : '';
+
+        if (action === 'list') {
+          const normWs =
+            typeof body.workspace === 'string' && body.workspace.trim()
+              ? resolveWorkspaceRoot(body.workspace.trim())
+              : '';
+          const sessions = termManager
+            .listSessions()
+            .filter((s) => !normWs || sessionMatchesWorkspace(s, normWs))
+            .map((s) => ({
+              sessionId: s.sessionId,
+              id: s.sessionId,
+              title: s.title,
+              customTitle: Boolean(s.customTitle),
+              processTitle: s.processTitle || '',
+              kind: s.kind,
+              cwd: s.cwd,
+              projectRoot: s.projectRoot,
+              alive: s.alive,
+              status: s.alive ? 'running' : 'exited',
+              pid: s.pid,
+              createdAt: s.createdAt,
+            }));
+          sendJson(200, {
+            ok: true,
+            sessions,
+            count: sessions.length,
+            maxSessions: termManager.maxSessions ?? 12,
+            ...(normWs ? { workspace: normWs } : {}),
+          });
+          return;
+        }
+
+        if (action === 'run') {
+          const spec = await prepareCliTabSpec(body);
+          const result = await termManager.runCliSerialized(() => executeCliTabSpec(spec));
+          sendJson(200, { ok: true, ...result });
+          return;
+        }
+
+        if (action === 'batch') {
+          const rawWs = typeof body?.workspace === 'string' ? body.workspace.trim() : '';
+          if (!rawWs) throw Object.assign(new Error('--workspace is required.'), { statusCode: 400 });
+          const rawTabs = Array.isArray(body?.tabs) ? body.tabs : null;
+          if (!rawTabs || rawTabs.length === 0) {
+            throw Object.assign(new Error('tabs array must contain at least one entry.'), { statusCode: 400 });
+          }
+          const maxSessions = termManager.maxSessions ?? 12;
+          if (rawTabs.length > maxSessions) {
+            throw Object.assign(
+              new Error(`Batch requests at most ${maxSessions} tabs (got ${rawTabs.length}).`),
+              { statusCode: 400 },
+            );
+          }
+          const defaultReplace = Boolean(body.replace);
+          const defaultFocus = body.focusDrawer !== false && body.focus !== false;
+          const specs = [];
+          for (let i = 0; i < rawTabs.length; i++) {
+            try {
+              specs.push(await prepareCliTabSpec(rawTabs[i], rawWs, { defaultReplace, defaultFocus }));
+            } catch (err) {
+              throw Object.assign(new Error(`tabs[${i}]: ${err?.message || err}`), { statusCode: err?.statusCode || 400 });
+            }
+          }
+          const tabs = await termManager.runCliSerialized(async () => {
+            const toReplaceIds = new Set();
+            for (const spec of specs) {
+              if (!spec.replace) continue;
+              for (const s of termManager.sessions.values()) {
+                if (s.kind === 'local' && s.title === spec.finalTitle && sessionMatchesWorkspace(s, spec.workspaceRoot)) {
+                  toReplaceIds.add(s.id);
+                }
+              }
+            }
+            const remainingLive = [...termManager.sessions.values()].filter(
+              (s) => s.alive && !toReplaceIds.has(s.id),
+            ).length;
+            if (remainingLive + specs.length > maxSessions) {
+              throw Object.assign(
+                new Error(
+                  `Maximum of ${maxSessions} terminal sessions would be exceeded (${remainingLive} active + ${specs.length} new). Close an existing tab or pass --replace.`,
+                ),
+                { statusCode: 400 },
+              );
+            }
+            const created = [];
+            for (const spec of specs) {
+              created.push(await executeCliTabSpec(spec));
+            }
+            return created;
+          });
+          sendJson(200, {
+            ok: true,
+            workspace: specs[0].workspaceRoot,
+            count: tabs.length,
+            tabs,
+          });
+          return;
+        }
+
+        if (action === 'close') {
+          const sid = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+          const title = typeof body?.title === 'string' ? body.title.trim() : '';
+          const all = Boolean(body?.all);
+          const selectorCount = [Boolean(sid), Boolean(title), all].filter(Boolean).length;
+          if (selectorCount !== 1) {
+            throw Object.assign(
+              new Error('Specify exactly one of sessionId (--session), title (--title), or all (--all).'),
+              { statusCode: 400 },
+            );
+          }
+          if (/[\r\n\0]/.test(title)) {
+            throw Object.assign(new Error('Invalid characters in title.'), { statusCode: 400 });
+          }
+          const normWs =
+            typeof body?.workspace === 'string' && body.workspace.trim()
+              ? resolveWorkspaceRoot(body.workspace.trim())
+              : '';
+
+          const closedSessionIds = await termManager.runCliSerialized(() => {
+            if (sid) {
+              const target = termManager.sessions.get(sid);
+              if (!target) {
+                throw Object.assign(
+                  new Error(termManager.closedIds?.has(sid) ? 'Terminal session was already closed.' : 'Terminal session not found.'),
+                  { statusCode: 404 },
+                );
+              }
+              if (normWs && !sessionMatchesWorkspace(target, normWs)) {
+                throw Object.assign(
+                  new Error(`Terminal session ${sid} does not belong to workspace ${normWs}.`),
+                  { statusCode: 403 },
+                );
+              }
+              return closeMatchingCliSessions((s) => s.id === sid);
+            }
+            if (title) {
+              const ids = closeMatchingCliSessions(
+                (s) => s.title === title && (!normWs || sessionMatchesWorkspace(s, normWs)),
+              );
+              if (ids.length === 0) {
+                throw Object.assign(
+                  new Error(`No terminal session found with title "${title}"${normWs ? ` in ${normWs}` : ''}.`),
+                  { statusCode: 404 },
+                );
+              }
+              return ids;
+            }
+            return closeMatchingCliSessions((s) => !normWs || sessionMatchesWorkspace(s, normWs));
+          });
+
+          sendJson(200, {
+            ok: true,
+            closed: closedSessionIds.length > 0,
+            closedCount: closedSessionIds.length,
+            closedSessionIds,
+            ...(normWs ? { workspace: normWs } : {}),
+          });
+          return;
+        }
+
+        throw Object.assign(new Error(`Unsupported CLI terminal action: ${action || '(missing)'}`), { statusCode: 400 });
+      } catch (err) {
+        sendJson(err?.statusCode || 400, { ok: false, error: err?.message || String(err) });
+      }
+    },
+    { ownAuth: true },
+  );
+
   server.disposeSidekick = ({ keepTerminalManager = false } = {}) => {
     watchPool.dispose();
     if (!keepTerminalManager) {
       stopMenuBarHelperSync(dataDir);
+      if (termManager.ipcPublished) {
+        removeIpcEndpoint({ pid: process.pid, ipcDir: termManager.ipcPublished.ipcDir });
+        termManager.ipcPublished = null;
+      }
       termManager.disposeAll();
     }
+    approvals.disposeAll();
     wsApiManager.disposeAll();
     portForwards.disposeAll();
+    process.removeListener('exit', stopPublicShare);
+    publicShare.stop();
     sftpManager.disposeAll().catch(() => {});
     dbManager.closeAll().catch(() => {});
   };
@@ -5477,7 +6107,7 @@ export function createSidekickServer(
   return server;
 }
 
-export async function startSidekickServer(argv = process.argv.slice(2)) {
+export async function startSidekickServer(argv = process.argv.slice(2), { ipcDir = '' } = {}) {
   const dataDir = parseDataDir(argv);
   let hasBuiltinSqlite = false;
   try {
@@ -5494,6 +6124,24 @@ export async function startSidekickServer(argv = process.argv.slice(2)) {
   const terminalManager = new TerminalManager();
   try {
     await terminalManager.ensureWsServer();
+    if (terminalManager.wsPort) {
+      const saved = new WorkspaceStateStore(dataDir).load();
+      writeIpcEndpoint(
+        {
+          pid: process.pid,
+          port: terminalManager.wsPort,
+          token: terminalManager.wsToken,
+          dataDir,
+          workspaces: saved.activeWorkspaces?.length
+            ? saved.activeWorkspaces
+            : saved.activeWorkspace
+              ? [saved.activeWorkspace]
+              : [],
+        },
+        { ipcDir },
+      );
+      terminalManager.ipcPublished = { ipcDir };
+    }
   } catch {
     // Non-fatal; fallback polling still works
   }

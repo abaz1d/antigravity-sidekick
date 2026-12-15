@@ -186,6 +186,7 @@ export function createTerminalController({
   openExternalUrl,
   openTerminalSettings,
   openTerminalMonitor,
+  onApprovals,
 }) {
   const $ = (id) => document.getElementById(id);
   const activeWsList = () => {
@@ -936,6 +937,8 @@ export function createTerminalController({
         title: displayTitle,
         customTitle: hasCustomTitle,
         processTitle: isSsh ? '' : res.processTitle || '',
+        commandRunning: false,
+        runningCommand: '',
         subLabel,
         kind: res.kind || kind,
         cwd: res.cwd || inheritedCwd || '',
@@ -1762,8 +1765,10 @@ export function createTerminalController({
         const unseen = agentEvents
           .filter((ev) => ev && typeof ev.seq === 'number' && ev.seq > lastAgentEventSeq)
           .sort((a, b) => a.seq - b.seq);
+        if (unseen.length > 0) {
+          lastAgentEventSeq = unseen[unseen.length - 1].seq;
+        }
         for (const ev of unseen) {
-          lastAgentEventSeq = ev.seq;
           if (ev.action === 'close') {
             if (ev.sessionId && findSessionAndGroup(ev.sessionId)) detachClientPane(ev.sessionId);
             continue;
@@ -2069,6 +2074,7 @@ export function createTerminalController({
               title: 'Kill Terminal',
               ariaLabel: `Kill ${label}`,
               danger: true,
+              keepOpen: true,
               onClick: () => closeSession(s.id),
             },
           ],

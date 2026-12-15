@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { installSidekick, linkOrCopyPlugin, parseInstallArgs, resolvePluginTarget } from '../scripts/install.mjs';
+import { installSidekick, linkCliBinary, linkOrCopyPlugin, parseInstallArgs, resolvePluginTarget } from '../scripts/install.mjs';
 
 test('parseInstallArgs and resolvePluginTarget handle custom paths and project scope', () => {
   const parsed = parseInstallArgs(['--source', '/tmp/sk', '--project', '/tmp/app', '--copy', '--force', '--no-build']);
@@ -109,6 +109,18 @@ test('installSidekick dynamically links from any checkout directory and guards n
       { defaultSourceDir: gitCheckout },
     );
     assert.equal(portableAgain.action, 'copied');
+
+    // linkCliBinary creates executable symlink (or wrapper on Windows/portable) in target binDir
+    const cliSrc = join(root, 'cli-src');
+    const cliBinDir = join(root, 'user-bin');
+    mkdirSync(join(cliSrc, 'bin'), { recursive: true });
+    writeFileSync(join(cliSrc, 'plugin.json'), '{"name":"sidekick"}\n');
+    writeFileSync(join(cliSrc, 'bin', 'sidekick-cli.mjs'), '#!/usr/bin/env node\n');
+    const linkedCli = linkCliBinary(cliSrc, { binDir: cliBinDir });
+    assert.ok(linkedCli);
+    assert.equal(existsSync(linkedCli.linkPath), true);
+    const linkedAgain = linkCliBinary(cliSrc, { binDir: cliBinDir });
+    assert.equal(linkedAgain.action, process.platform === 'win32' ? 'wrapped' : 'unchanged');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

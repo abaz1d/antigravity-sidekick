@@ -1056,8 +1056,195 @@ test('SQL CSV/JSON import, ER diagram generation, and SSH tunnel config/guard wo
     const erd = await mgr.getSchemaDiagram(sqliteConn.id);
     assert.equal(erd.tableCount, 2);
     assert.equal(erd.relationCount, 1);
+    assert.deepEqual(erd.schemas, ['main']);
+    assert.equal(erd.truncated, false);
     assert.ok(erd.mermaid.startsWith('erDiagram'));
     assert.ok(erd.mermaid.includes('categories ||--o{ products'));
+    assert.ok(erd.mermaid.includes('INTEGER id PK'), 'SQLite PK columns must be tagged PK');
+    assert.ok(erd.mermaid.includes('INTEGER category_id FK'), 'SQLite FK columns must be tagged FK');
+
+    // Postgres & MySQL bulk metadata queries (3 queries total instead of N+1 per table)
+    const pgConn = store.saveConnection({ driver: 'postgres', host: '127.0.0.1', port: 5432, database: 'app', username: 'u' });
+    let pgQueries = 0;
+    mgr._getPgClient = async () => ({
+      async query(sql) {
+        pgQueries += 1;
+        if (sql.includes('information_schema.tables')) {
+          return {
+            rows: [
+              { schema: 'public', name: 'users', type: 'BASE TABLE', approx_rows: 10 },
+              { schema: 'billing', name: 'invoices', type: 'BASE TABLE', approx_rows: 5 },
+              { schema: 'public', name: 'v_users', type: 'VIEW', approx_rows: 0 },
+            ],
+          };
+        }
+        if (sql.includes('pg_catalog.pg_database')) return { rows: [{ name: 'app', can_connect: true }] };
+        if (sql.includes('format_type(')) {
+          return {
+            rows: [
+              { schema: 'public', table_name: 'users', name: 'id', type: 'integer', is_pk: true },
+              { schema: 'billing', table_name: 'invoices', name: 'id', type: 'integer', is_pk: true },
+              { schema: 'billing', table_name: 'invoices', name: 'user_id', type: 'integer', is_pk: false },
+            ],
+          };
+        }
+        if (sql.includes("con.contype = 'f'")) {
+          return {
+            rows: [
+              { from_schema: 'billing', from_table: 'invoices', to_schema: 'public', to_table: 'users', columns: ['user_id'] },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    });
+    const pgErd = await mgr.getSchemaDiagram(pgConn.id);
+    assert.equal(pgQueries, 4, 'listTables (2) + bulk cols + bulk fks — no per-table N+1');
+    assert.equal(pgErd.tableCount, 2);
+    assert.equal(pgErd.relationCount, 1);
+    assert.deepEqual(pgErd.schemas, ['public', 'billing']);
+    assert.ok(pgErd.mermaid.includes('public.users ||--o{ billing.invoices : "user_id"'));
+    assert.ok(pgErd.mermaid.includes('integer id PK'));
+    assert.ok(pgErd.mermaid.includes('integer user_id FK'));
+
+    const myConn = store.saveConnection({ driver: 'mysql', host: '127.0.0.1', port: 3306, database: 'shop', username: 'u' });
+    let myQueries = 0;
+    mgr._getMysqlClient = async () => ({
+      async query(sql) {
+        myQueries += 1;
+        if (sql.includes('information_schema.tables')) {
+          return [[
+            { schema: 'shop', name: 'users', type: 'BASE TABLE', approx_rows: 10 },
+            { schema: 'shop', name: 'orders', type: 'BASE TABLE', approx_rows: 20 },
+          ]];
+        }
+        if (sql.includes('information_schema.columns')) {
+          return [[
+            { schema: 'shop', table_name: 'users', name: 'id', type: 'int', col_key: 'PRI' },
+            { schema: 'shop', table_name: 'orders', name: 'id', type: 'int', col_key: 'PRI' },
+            { schema: 'shop', table_name: 'orders', name: 'user_id', type: 'int', col_key: 'MUL' },
+          ]];
+        }
+        if (sql.includes('information_schema.KEY_COLUMN_USAGE')) {
+          return [[
+            { from_schema: 'shop', from_table: 'orders', cname: 'fk_user', col: 'user_id', to_schema: 'shop', to_table: 'users' },
+          ]];
+        }
+        return [[]];
+      },
+    });
+    const myErd = await mgr.getSchemaDiagram(myConn.id);
+    assert.equal(myQueries, 3, 'listTables + bulk cols + bulk fks — no per-table N+1');
+    assert.equal(myErd.tableCount, 2);
+    assert.equal(myErd.relationCount, 1);
+    assert.ok(myErd.mermaid.includes('users ||--o{ orders : "user_id"'));
+    assert.ok(myErd.mermaid.includes('int id PK'));
+    assert.ok(myErd.mermaid.includes('int user_id FK'));
+
+    // Inferred FK relationships when DB has 0 explicit foreign key constraints (e.g. Laravel/legacy DBs)
+    const noFkFile = join(tmp, 'nofk.sqlite');
+    const nfDb = new DatabaseSync(noFkFile);
+    nfDb.exec(`
+      CREATE TABLE gis_data_source (data_source_id INTEGER PRIMARY KEY, judul TEXT);
+      CREATE TABLE gis_analisa (analisa_id INTEGER PRIMARY KEY, data_source_id TEXT, nama TEXT);
+      CREATE TABLE gis_analisa_kategori (analisa_kategori_id INTEGER PRIMARY KEY, analisa_id INTEGER);
+      CREATE TABLE gis_atribut (atribut_id INTEGER PRIMARY KEY, grafik_data_source_id TEXT);
+      CREATE TABLE ds_1 (system_app_id INTEGER PRIMARY KEY, nama TEXT);
+      CREATE TABLE ds_2 (system_app_id INTEGER PRIMARY KEY, nama TEXT);
+    `);
+    nfDb.close?.();
+    const noFkConn = store.saveConnection({ driver: 'sqlite', filePath: noFkFile });
+    const infErd = await mgr.getSchemaDiagram(noFkConn.id);
+    assert.equal(infErd.explicitRelationCount, 0);
+    assert.equal(infErd.inferredRelationCount, 3, 'Infers unique PK, module-prefixed, and *_data_source_id links without false ds_* links');
+    assert.ok(infErd.mermaid.includes('gis_data_source ||..o{ gis_analisa : "data_source_id"'));
+    assert.ok(infErd.mermaid.includes('gis_analisa ||..o{ gis_analisa_kategori : "analisa_id"'));
+    assert.ok(infErd.mermaid.includes('gis_data_source ||..o{ gis_atribut : "grafik_data_source_id"'));
+    assert.ok(!infErd.mermaid.includes('ds_1 ||..o{ ds_2'), 'Shared non-unique PK system_app_id must not produce bogus links');
+    const infOff = await mgr.getSchemaDiagram(noFkConn.id, { inferRelations: 'off' });
+    assert.equal(infOff.relationCount, 0);
+
+    // UI controller renders ERD tab, zoom controls, schema filter, and empty state cleanly
+    const { JSDOM } = await import('jsdom');
+    const { createDbController } = await import('../src/ui/db_view.mjs');
+    const dom = new JSDOM('<div id="side"></div><div id="viewer"></div>');
+    const prevDoc = globalThis.document;
+    const prevCss = globalThis.CSS;
+    globalThis.document = dom.window.document;
+    globalThis.CSS = { escape: (s) => String(s).replace(/([^\w-])/g, '\\$1') };
+    try {
+      const sideEl = dom.window.document.getElementById('side');
+      const viewerEl = dom.window.document.getElementById('viewer');
+      const erdCalls = [];
+      let activeErdTab = null;
+      const ctrl = createDbController({
+        callTool: async (_name, args) => {
+          if (args.action === 'list_connections') return { connections: [pgConn], sqliteSupported: true };
+          if (args.action === 'schema_diagram') {
+            erdCalls.push(args);
+            return args.schema === 'billing'
+              ? { connId: pgConn.id, driver: 'postgres', database: 'app', schema: 'billing', schemas: ['public', 'billing'], totalTables: 0, tableCount: 0, relationCount: 0, truncated: false, tables: [], relations: [], mermaid: 'erDiagram', durationMs: 2 }
+              : pgErd;
+          }
+          return {};
+        },
+        ICONS: { chevronDown: 'v', chevronRight: '>', refresh: 'r' },
+        getWorkspaces: () => [tmp],
+        showToast: () => {},
+        openDbTableTabInWorkbench: () => ({}),
+        openDbQueryTabInWorkbench: (_conn, _sql, opts) => {
+          activeErdTab = { key: 'db-query:pg:1', dbQuery: { connId: pgConn.id, connLabel: pgConn.label, driver: 'postgres', mode: opts.mode, database: opts.database || 'app' } };
+          return activeErdTab;
+        },
+        closeDbTabsForConnection: () => {},
+        rerenderSidebar: () => ctrl.renderDbSidebarBody(sideEl),
+        rerenderViewer: () => activeErdTab && ctrl.renderDbQueryTabBody(activeErdTab, viewerEl),
+      });
+      await ctrl.refresh({ silent: false });
+      ctrl.renderDbSidebarBody(sideEl);
+      const erdBtn = sideEl.querySelector('[data-db-erd]');
+      assert.ok(erdBtn, 'SQL connection row exposes direct ER Diagram button');
+      erdBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(erdCalls.length, 1);
+      assert.ok(viewerEl.querySelector('.db-erd-stage svg.mmd-svg'), 'ERD stage renders SVG');
+      assert.ok(viewerEl.innerHTML.includes('selDbErdSchema'), 'Multi-schema selector renders');
+      viewerEl.querySelector('#btnDbErdZoomIn').click();
+      assert.equal(viewerEl.querySelector('#btnDbErdZoomReset').textContent, '115%');
+      // Click table box highlights it and connected edges
+      const stage = viewerEl.querySelector('#dbErdStage');
+      assert.ok(stage.dataset.erdTheme === 'light' || stage.dataset.erdTheme === 'dark');
+      const lightBtn = viewerEl.querySelector('#btnDbErdThemeLight');
+      const darkBtn = viewerEl.querySelector('#btnDbErdThemeDark');
+      assert.ok(lightBtn && darkBtn, 'ERD toolbar renders Light and Dark theme options');
+      lightBtn.click();
+      assert.equal(stage.dataset.erdTheme, 'light');
+      assert.equal(lightBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(darkBtn.getAttribute('aria-pressed'), 'false');
+      darkBtn.click();
+      assert.equal(stage.dataset.erdTheme, 'dark');
+      assert.equal(darkBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(lightBtn.getAttribute('aria-pressed'), 'false');
+      lightBtn.click();
+      const box = stage.querySelector('[data-erd-table="public.users"]');
+      assert.ok(box);
+      stage.onclick({ target: box });
+      assert.ok(stage.querySelector('svg').classList.contains('has-focus'));
+      assert.ok(box.classList.contains('is-focus'));
+      // Toggle Infer FKs triggers reload with inferRelations='on' while keeping erdTheme
+      viewerEl.querySelector('#btnDbErdInfer').click();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(erdCalls[1].inferRelations, 'on');
+      assert.equal(viewerEl.querySelector('#dbErdStage').dataset.erdTheme, 'light');
+      const sel = viewerEl.querySelector('#selDbErdSchema');
+      sel.value = 'billing';
+      sel.onchange();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(viewerEl.innerHTML.includes('No tables found in schema'), 'Empty schema shows friendly empty state instead of unsupported fallback');
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.CSS = prevCss;
+    }
 
     await mgr.closeAll();
   } finally {

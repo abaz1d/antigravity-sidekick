@@ -20,6 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { applyPreserveCase } from './highlight.mjs';
 import { collectFileHunks, commitGroupsViaTempIndex } from './split_commit.mjs';
+import { groupByRelations } from './split_relations.mjs';
 import { isBinaryBuffer, realPath as realpathSync } from './shared.mjs';
 import {
   appendTrailer,
@@ -1695,7 +1696,10 @@ async function buildDynamicGroupsWithHunks(root, ctx) {
     }
   }
 
-  const groups = [...byScope.values()]
+  // Regroup by what calls what; keeps the path groups when the code shows no relation
+  const related = regroupByRelations(root, ctx, [...byScope.values()], hunkMap);
+
+  const groups = (related || [...byScope.values()])
     .filter((g) => g.entries.length > 0)
     .map((g) => {
       let add = 0;
@@ -1731,10 +1735,82 @@ async function buildDynamicGroupsWithHunks(root, ctx) {
         del,
         churn: add + del,
       };
-    })
-    .sort((a, b) => b.churn - a.churn || b.files.length - a.files.length || a.scope.localeCompare(b.scope));
+    });
+  // The relation order already puts shared code before its users; only the path groups need sorting
+  if (!related) groups.sort((a, b) => b.churn - a.churn || b.files.length - a.files.length || a.scope.localeCompare(b.scope));
 
   return { groups, hunkMap };
+}
+
+const FOLLOWER_SCOPES = new Set(['docs', 'ci', 'deps', 'config']);
+const FOLLOWER_PATH_RE = /(^|\/)(tests?|__tests__)\/|[._](test|spec)\.[a-z]+$/i;
+
+/** Every line of a new or unsplittable file, for analysis and preview. Secrets are never read. */
+function fileDiffSection(root, ctx, f) {
+  if (isSecretFile(f.relPath)) return `diff --git a/${f.relPath} b/${f.relPath}\n(contents hidden: secrets file)`;
+  if (f.untracked) {
+    try {
+      const p = readFilePreview(root, f.relPath, { maxBytes: 65536 });
+      if (p.binary) return '';
+      const lines = p.content.replace(/\n$/, '').split(/\r?\n/);
+      return `diff --git a/${f.relPath} b/${f.relPath}\n--- /dev/null\n+++ b/${f.relPath}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}\n`;
+    } catch {
+      return '';
+    }
+  }
+  return ctx.diffByFile.get(f.relPath) || '';
+}
+
+function changedLines(diffText) {
+  const added = [];
+  const removed = [];
+  let inHunk = false;
+  for (const line of String(diffText).split('\n')) {
+    if (line.startsWith('@@')) inHunk = true;
+    else if (!inHunk) continue;
+    else if (line[0] === '+') added.push(line.slice(1));
+    else if (line[0] === '-') removed.push(line.slice(1));
+  }
+  return { added, removed };
+}
+
+function regroupByRelations(root, ctx, pathGroups, hunkMap) {
+  const units = [];
+  for (const g of pathGroups) {
+    for (const { file, hunkIds } of g.entries) {
+      const rel = file.relPath;
+      const follower = FOLLOWER_SCOPES.has(g.scope) || FOLLOWER_PATH_RE.test(rel);
+      const base = { relPath: rel, file, scope: g.scope, follower, isNew: Boolean(file.untracked) || file.code === 'A' };
+      const info = isSecretFile(rel) ? null : hunkMap.get(rel);
+      if (info) {
+        for (const hk of info.hunks) {
+          if (hunkIds && !hunkIds.includes(hk.id)) continue;
+          units.push({ ...base, hunkId: hk.id, churn: hk.add + hk.del, ...changedLines(hk.text) });
+        }
+      } else {
+        const lines = isSecretFile(rel) ? { added: [], removed: [] } : changedLines(fileDiffSection(root, ctx, file));
+        units.push({ ...base, hunkId: null, churn: lines.added.length + lines.removed.length, ...lines });
+      }
+    }
+  }
+  const result = groupByRelations(units);
+  if (!result) return null;
+
+  return result.map((group, index) => {
+    const byFile = new Map();
+    for (const i of group.units) {
+      const u = units[i];
+      if (!byFile.has(u.relPath)) byFile.set(u.relPath, { file: u.file, ids: [] });
+      if (u.hunkId) byFile.get(u.relPath).ids.push(u.hunkId);
+    }
+    const entries = [...byFile].map(([rel, { file, ids }]) => ({
+      file,
+      // All of a file's hunks in one group means the whole file
+      hunkIds: ids.length && ids.length < hunkMap.get(rel).hunks.length ? ids : null,
+    }));
+    const clash = result.findIndex((other) => other.scope === group.scope) !== index;
+    return { id: clash ? `${group.scope}-${index + 1}` : group.scope, scope: group.scope, entries };
+  });
 }
 
 /**
@@ -1847,11 +1923,35 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
-function formatPlanFileEntry(f, numstat, hunkMap, hunkIds = null) {
-  const h = hunkMap.get(f.relPath);
-  const hunks = h && h.hunks.length > 1 && !isSecretFile(f.relPath)
-    ? h.hunks.map((hk) => ({ id: hk.id, header: hk.header, add: hk.add, del: hk.del, preview: hk.preview }))
+const PLAN_DIFF_LINES = 400; // per file or hunk
+const PLAN_DIFF_TOTAL = 8000; // per plan, so a huge change cannot flood the panel
+
+/** Returns a text clipper that keeps the whole plan's previews bounded. */
+function planDiffClipper() {
+  let left = PLAN_DIFF_TOTAL;
+  return (text) => {
+    const lines = String(text || '').replace(/\n$/, '').split('\n');
+    const keep = Math.max(0, Math.min(lines.length, PLAN_DIFF_LINES, left));
+    left -= keep;
+    if (keep === lines.length) return lines.join('\n');
+    return [...lines.slice(0, keep), '… (truncated — open the file to see the rest)'].join('\n');
+  };
+}
+
+function formatPlanFileEntry(f, numstat, hunkMap, hunkIds = null, preview = null) {
+  const h = isSecretFile(f.relPath) ? null : hunkMap.get(f.relPath);
+  const hunks = h && h.hunks.length > 1
+    ? h.hunks.map((hk) => ({
+        id: hk.id,
+        header: hk.header,
+        add: hk.add,
+        del: hk.del,
+        preview: hk.preview,
+        // Only the group that holds a hunk carries its text
+        ...(preview && (!hunkIds || hunkIds.includes(hk.id)) ? { text: preview.clip(hk.text) } : {}),
+      }))
     : undefined;
+  const diff = preview && !hunks ? preview.clip(fileDiffSection(preview.root, preview.ctx, f)) : '';
   return {
     relPath: f.relPath,
     name: f.name,
@@ -1861,6 +1961,7 @@ function formatPlanFileEntry(f, numstat, hunkMap, hunkIds = null) {
     del: numstat[f.relPath]?.del || 0,
     ...(hunkIds ? { hunkIds } : {}),
     ...(hunks ? { hunks } : {}),
+    ...(diff ? { diff } : {}),
   };
 }
 
@@ -1872,6 +1973,7 @@ export async function generateCommitPlan(workspaceRoot, { mcpServer = null, batc
   const resolvedBatchId = batchId || makeBatchId();
   const totalGroups = rawGroups.length;
   let usedAi = false;
+  const preview = { root, ctx, clip: planDiffClipper() };
 
   const plannedGroups = await mapLimit(rawGroups, 3, async (g, i) => {
     const trailer = batchTrailer && totalGroups > 1 ? `Batch: ${resolvedBatchId} (${i + 1}/${totalGroups})` : '';
@@ -1908,7 +2010,7 @@ export async function generateCommitPlan(workspaceRoot, { mcpServer = null, batc
     return {
       id: g.id,
       scope: g.scope,
-      files: g.entries.map((e) => formatPlanFileEntry(e.file, g.numstat, hunkMap, e.hunkIds)),
+      files: g.entries.map((e) => formatPlanFileEntry(e.file, g.numstat, hunkMap, e.hunkIds, preview)),
       relPaths,
       ...(hunks.length ? { hunks } : {}),
       message,
@@ -1941,6 +2043,7 @@ export async function hydrateAgentCommitPlan(workspaceRoot, { groups = [], batch
   const wholeUsed = new Set();
   const hunkUsed = new Set();
   const hydrated = [];
+  const preview = { root, ctx, clip: planDiffClipper() };
 
   for (let i = 0; i < groups.length; i++) {
     const g = groups[i];
@@ -1962,7 +2065,7 @@ export async function hydrateAgentCommitPlan(workspaceRoot, { groups = [], batch
       if (!f) throw new Error(`File "${rel}" has no changes to commit.`);
       if (wholeUsed.has(rel)) throw new Error(`File "${rel}" appears in more than one commit group.`);
       wholeUsed.add(rel);
-      files.push(formatPlanFileEntry(f, ctx.numstat, hunkMap));
+      files.push(formatPlanFileEntry(f, ctx.numstat, hunkMap, null, preview));
     }
     for (const h of hunks) {
       const f = targetByPath.get(h.relPath);
@@ -1983,7 +2086,7 @@ export async function hydrateAgentCommitPlan(workspaceRoot, { groups = [], batch
           del: chosen.reduce((n, hk) => n + hk.del, 0),
         },
       };
-      files.push(formatPlanFileEntry(f, hStat, hunkMap, h.ids));
+      files.push(formatPlanFileEntry(f, hStat, hunkMap, h.ids, preview));
     }
 
     const trailer = batchTrailer && groups.length > 1 ? `Batch: ${resolvedBatchId} (${i + 1}/${groups.length})` : '';
@@ -3006,7 +3109,26 @@ function sanitizeSearchFlags(flags) {
   };
 }
 
+/** Editor group and preview flags shared by every tab kind. */
 function sanitizeUiTab(t) {
+  const clean = sanitizeUiTabEntry(t);
+  if (!clean) return null;
+  return { ...clean, ...(t.group === 1 ? { group: 1 } : {}), ...(t.preview === true ? { preview: true } : {}) };
+}
+
+function sanitizeEditorGroups(raw) {
+  if (!raw || typeof raw !== 'object' || raw.open !== true) return undefined;
+  const ratio = Number(raw.ratio);
+  return {
+    open: true,
+    focus: raw.focus === 1 ? 1 : 0,
+    otherKey: typeof raw.otherKey === 'string' ? raw.otherKey.slice(0, 2400) : null,
+    dir: raw.dir === 'column' ? 'column' : 'row',
+    ratio: ratio >= 0.2 && ratio <= 0.8 ? ratio : 0.5,
+  };
+}
+
+function sanitizeUiTabEntry(t) {
   if (!t || typeof t !== 'object') return null;
   const pinned = Boolean(t.pinned);
   const draft = typeof t.draft === 'string' && t.draft.length <= MAX_SESSION_DRAFT_CHARS ? t.draft : undefined;
@@ -3113,12 +3235,16 @@ function sanitizeUiTab(t) {
   }
   if (t.kind === 'db-query' && typeof t.key === 'string' && t.key && typeof t.connId === 'string' && t.connId) {
     const sql = typeof t.sql === 'string' ? t.sql.slice(0, MAX_SESSION_SQL_CHARS) : '';
+    const mode = t.mode === 'info' || t.mode === 'erd' ? t.mode : '';
     return {
       kind: 'db-query',
       key: t.key.slice(0, 160),
       connId: t.connId.slice(0, 120),
       ...(strOpt(t.connLabel, 120) ? { connLabel: strOpt(t.connLabel, 120) } : {}),
       ...(strOpt(t.driver, 32) ? { driver: strOpt(t.driver, 32) } : {}),
+      ...(strOpt(t.database, 120) ? { database: strOpt(t.database, 120) } : {}),
+      ...(strOpt(t.schema, 120) ? { schema: strOpt(t.schema, 120) } : {}),
+      ...(mode ? { mode } : {}),
       ...(strOpt(t.workspace, 2048) ? { workspace: t.workspace } : {}),
       ...(sql ? { sql } : {}),
       ...(clampSessionInt(t.limit, 10, 1000) ? { limit: clampSessionInt(t.limit, 10, 1000) } : {}),
@@ -3221,6 +3347,7 @@ export function sanitizeUiSession(session) {
           .slice(0, 20);
   const sidebarWidth = clampSessionInt(session.sidebarWidth, 200, 560);
   const terminalHeight = clampSessionInt(session.terminalHeight, 120, 600);
+  const gitGraphHeight = clampSessionInt(session.gitGraphHeight, 110, 800);
   const terminalGroups = [];
   let remainingPanes = 6;
   if (Array.isArray(session.terminalGroups)) {
@@ -3263,6 +3390,7 @@ export function sanitizeUiSession(session) {
     ...(typeof session.sidebarCollapsed === 'boolean' ? { sidebarCollapsed: session.sidebarCollapsed } : {}),
     ...(sidebarWidth !== undefined ? { sidebarWidth } : {}),
     activeTabKey: typeof session.activeTabKey === 'string' ? session.activeTabKey : null,
+    ...(sanitizeEditorGroups(session.editorGroups) ? { editorGroups: sanitizeEditorGroups(session.editorGroups) } : {}),
     terminalOpen: typeof session.terminalOpen === 'boolean' ? session.terminalOpen : undefined,
     ...(terminalHeight !== undefined ? { terminalHeight } : {}),
     ...(typeof session.terminalSidebarVisible === 'boolean' ? { terminalSidebarVisible: session.terminalSidebarVisible } : {}),
@@ -3297,6 +3425,7 @@ export function sanitizeUiSession(session) {
     ...(expandedGitSections.length > 0 ? { expandedGitSections } : {}),
     ...(typeof session.gitGraphOpen === 'boolean' ? { gitGraphOpen: session.gitGraphOpen } : {}),
     ...(strOpt(session.gitGraphWs, 2048) ? { gitGraphWs: strOpt(session.gitGraphWs, 2048) } : {}),
+    ...(gitGraphHeight !== undefined ? { gitGraphHeight } : {}),
     ...(session.diffViewMode === 'inline' || session.diffViewMode === 'side' ? { diffViewMode: session.diffViewMode } : {}),
     ...(search ? { search } : {}),
     openTabs:

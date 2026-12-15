@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import {
+  accessSync,
+  chmodSync,
+  constants,
   cpSync,
   existsSync,
   lstatSync,
@@ -14,7 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findNpmBin, findSupportedNode, isUiBundleStale, nodeExecEnv, parseNodeMajor } from '../bin/sidekick-server.mjs';
 
@@ -166,6 +169,134 @@ function patchInstalledMcpCommand(targetPath, nodeCommand) {
   }
 }
 
+function isWritableDir(dir) {
+  try {
+    accessSync(dir, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasUsableNodeOnPath(pathEnv = '') {
+  const dirs = String(pathEnv || '').split(delimiter).filter(Boolean);
+  const exe = process.platform === 'win32' ? 'node.exe' : 'node';
+  for (const dir of dirs) {
+    const candidate = join(dir, exe);
+    if (existsSync(candidate)) return true;
+  }
+  return false;
+}
+
+function resolveCliBinDir({ binDir = '', home = homedir(), env = process.env, platform = process.platform } = {}) {
+  if (binDir) return resolve(binDir);
+  const pathDirs = new Set(String(env.PATH || '').split(delimiter).filter(Boolean).map((p) => resolve(p)));
+  const npmBin = findNpmBin(dirname(process.execPath), platform === 'win32', env.PATH || '');
+  if (npmBin) {
+    try {
+      const res = spawnSync(npmBin, ['prefix', '-g'], {
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        shell: platform === 'win32' && /\.cmd$/i.test(npmBin),
+        timeout: 4000,
+      });
+      if (res.status === 0) {
+        const prefix = String(res.stdout || '').trim();
+        if (prefix) {
+          const npmBinDir = platform === 'win32' ? resolve(prefix) : resolve(prefix, 'bin');
+          if (existsSync(npmBinDir) && isWritableDir(npmBinDir) && pathDirs.has(npmBinDir)) {
+            return npmBinDir;
+          }
+        }
+      }
+    } catch {
+      // Fall back to user local bin
+    }
+  }
+  if (platform === 'win32') {
+    const localApp = env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+    return join(localApp, 'Programs', 'sidekick', 'bin');
+  }
+  return join(home, '.local', 'bin');
+}
+
+export function linkCliBinary(
+  targetPath,
+  { binDir = '', home = homedir(), env = process.env, platform = process.platform, force = false } = {},
+) {
+  const resolvedTarget = resolve(targetPath);
+  const cliEntry = join(resolvedTarget, 'bin', 'sidekick-cli.mjs');
+  if (!existsSync(cliEntry)) return null;
+
+  if (platform !== 'win32') {
+    try {
+      chmodSync(cliEntry, 0o755);
+    } catch {
+      // Ignore chmod failures on read-only fs
+    }
+  }
+
+  const destDir = resolveCliBinDir({ binDir, home, env, platform });
+  mkdirSync(destDir, { recursive: true });
+  const linkName = platform === 'win32' ? 'sidekick.cmd' : 'sidekick';
+  const linkPath = join(destDir, linkName);
+  const portableNode = findPortableNode(resolvedTarget, platform);
+  const needsWrapper = platform === 'win32' || (Boolean(portableNode) && !hasUsableNodeOnPath(env.PATH));
+
+  let st = null;
+  try {
+    st = lstatSync(linkPath);
+  } catch {
+    st = null;
+  }
+
+  if (st) {
+    if (st.isSymbolicLink()) {
+      const existingTarget = safeRealpath(resolve(destDir, readlinkSync(linkPath)));
+      if (!needsWrapper && existingTarget === safeRealpath(cliEntry)) {
+        return { action: 'unchanged', linkPath, target: cliEntry, binDir: destDir };
+      }
+      if (!force && !/sidekick-cli\.mjs$/i.test(existingTarget)) {
+        return { action: 'skipped', linkPath, binDir: destDir, reason: 'existing symlink is not Sidekick' };
+      }
+      rmSync(linkPath, { force: true });
+    } else if (st.isFile()) {
+      let ownWrapper = false;
+      try {
+        ownWrapper = readFileSync(linkPath, 'utf-8').includes('sidekick-cli.mjs');
+      } catch {
+        ownWrapper = false;
+      }
+      if (!force && !ownWrapper) {
+        return { action: 'skipped', linkPath, binDir: destDir, reason: 'existing file is not Sidekick' };
+      }
+      rmSync(linkPath, { force: true });
+    } else if (!force) {
+      return { action: 'skipped', linkPath, binDir: destDir, reason: 'existing entry is not a file or symlink' };
+    } else {
+      rmSync(linkPath, { recursive: true, force: true });
+    }
+  }
+
+  if (platform === 'win32') {
+    const nodeCmd = portableNode || 'node';
+    writeFileSync(linkPath, `@echo off\r\n"${nodeCmd}" "${cliEntry}" %*\r\n`, 'utf-8');
+    return { action: 'wrapped', linkPath, target: cliEntry, binDir: destDir };
+  }
+
+  if (needsWrapper && portableNode) {
+    writeFileSync(linkPath, `#!/usr/bin/env bash\nexec "${portableNode}" "${cliEntry}" "$@"\n`, {
+      encoding: 'utf-8',
+      mode: 0o755,
+    });
+    chmodSync(linkPath, 0o755);
+    return { action: 'wrapped', linkPath, target: cliEntry, binDir: destDir };
+  }
+
+  symlinkSync(cliEntry, linkPath);
+  return { action: 'linked', linkPath, target: cliEntry, binDir: destDir };
+}
+
 export function installSidekick(opts = {}, { defaultSourceDir = DEFAULT_SOURCE_DIR } = {}) {
   const sourceDir = resolve(opts.source || defaultSourceDir);
   if (!existsSync(join(sourceDir, 'plugin.json'))) {
@@ -205,7 +336,15 @@ export function installSidekick(opts = {}, { defaultSourceDir = DEFAULT_SOURCE_D
   if (targetPortableNode && !existsSync(join(result.targetPath, '.git'))) {
     patchInstalledMcpCommand(result.targetPath, targetPortableNode);
   }
-  return targetPortableNode ? { ...result, nodeCommand: targetPortableNode } : result;
+  let cli = null;
+  if (opts.cliBinDir || opts.linkCli) {
+    cli = linkCliBinary(result.targetPath, { binDir: opts.cliBinDir || '', force: opts.force });
+  }
+  return {
+    ...result,
+    ...(targetPortableNode ? { nodeCommand: targetPortableNode } : {}),
+    ...(cli ? { cli } : {}),
+  };
 }
 
 function printHelp() {
@@ -258,10 +397,23 @@ if (isEntrypoint()) {
   }
 
   try {
-    const result = installSidekick(opts);
+    const linkCli = !opts.project && !process.argv.includes('--no-cli');
+    const result = installSidekick({ ...opts, linkCli });
     spawnSync('agy', ['plugin', 'validate', result.targetPath], { stdio: 'ignore' });
+    let cliNote = '';
+    if (result.cli?.linkPath && result.cli.action !== 'skipped') {
+      cliNote = `CLI (${result.cli.action}): ${result.cli.linkPath}\n`;
+      const onPath = String(process.env.PATH || '')
+        .split(delimiter)
+        .filter(Boolean)
+        .some((d) => resolve(d) === resolve(result.cli.binDir));
+      if (!onPath) {
+        cliNote += `Add ${result.cli.binDir} to your PATH to run "sidekick" from any shell.\n`;
+      }
+    }
     process.stdout.write(
       `Sidekick installed (${result.action}): ${result.sourceDir} -> ${result.targetPath}\n` +
+        cliNote +
         'Open Antigravity Desktop and run /sk to open Sidekick.\n',
     );
   } catch (err) {

@@ -128,18 +128,32 @@ if ((Test-Path (Join-Path $ScriptDir "plugin.json")) -and (Test-Path (Join-Path 
   try {
     $releaseZip = Join-Path $tmpSrc "release.zip"
     $releaseUrl = "$RepoBase/releases/latest/download/sidekick-win32-$Arch.zip"
+    $sumsPath = Join-Path $tmpSrc "SHA256SUMS"
+    $downloaded = $false
     try {
       Invoke-WebRequest -UseBasicParsing -Uri $releaseUrl -OutFile $releaseZip
+      Invoke-WebRequest -UseBasicParsing -Uri "$RepoBase/releases/latest/download/SHA256SUMS" -OutFile $sumsPath
+      $downloaded = $true
+    } catch {
+      Write-Host "No verifiable release found; installing from source instead."
+    }
+    if ($downloaded) {
+      # Outside try/catch on purpose: a bad checksum must stop the install
+      $assetName = "sidekick-win32-$Arch.zip"
+      $expected = Get-Content $sumsPath | ForEach-Object { $p = $_.Trim() -split "\s+"; if ($p.Count -eq 2 -and $p[1].TrimStart("*") -eq $assetName) { $p[0].ToLowerInvariant() } } | Select-Object -First 1
+      $actual = (Get-FileHash -Path $releaseZip -Algorithm SHA256).Hash.ToLowerInvariant()
+      if (-not $expected -or $actual -ne $expected) { throw "SHA256 verification failed for $assetName; nothing was installed." }
       Write-Host "Installing prebuilt Sidekick bundle (win32-$Arch)..."
       New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
       Expand-Archive -Path $releaseZip -DestinationPath $InstallDir -Force
       $builtHtml = Join-Path $InstallDir "dist\app.html"
       if (Test-Path $builtHtml) { (Get-Item $builtHtml).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(2) }
       $InstalledFromRelease = $true
-    } catch {}
+    }
 
     if (-not $InstalledFromRelease) {
-      if (Get-Command git -ErrorAction SilentlyContinue) {
+      $canClone = (Test-Path (Join-Path $InstallDir ".git")) -or -not (Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
+      if ((Get-Command git -ErrorAction SilentlyContinue) -and $canClone) {
         if (Test-Path (Join-Path $InstallDir ".git")) {
           git -C $InstallDir pull --ff-only
         } else {

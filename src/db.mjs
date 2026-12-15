@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -997,6 +998,11 @@ export function discoverWorkspaceConnections(workspaces = []) {
   return discovered;
 }
 
+// Identity of the server/database a .env entry points at. Includes the password, so it never leaves this process.
+function envTargetKey(c) {
+  return JSON.stringify([c.driver, c.host, c.port, c.database, c.username, c.password, c.ssl, c.sslRejectUnauthorized, c.srv, c.options, c.filePath]);
+}
+
 export function sanitizeConnection(conn) {
   return {
     id: conn.id,
@@ -1582,7 +1588,35 @@ export class CliSqliteDatabaseSync {
   }
 
   async exec(sql) {
+    const batch = this._activeBatch();
+    if (batch) {
+      batch.push(String(sql));
+      return;
+    }
     await this._run([this.filePath], `${sql}\n`);
+  }
+
+  _activeBatch() {
+    const store = this._batchAls.getStore();
+    return store && store.db === this ? store.statements : null;
+  }
+
+  async execTxnBatch(statements, { json = false } = {}) {
+    if (!statements.length) return json ? [] : '';
+    const script = `BEGIN IMMEDIATE;\n${statements.map((s) => `${String(s).replace(/;\s*$/, '')};`).join('\n')}\nCOMMIT;\n`;
+    const args = ['-bail', ...(json ? ['-json'] : []), this.filePath];
+    const stdout = await this._run(args, script);
+    if (!json) return stdout;
+    return stdout ? JSON.parse(stdout) : [];
+  }
+
+  async runInTransaction(fn) {
+    const existing = this._activeBatch();
+    if (existing) return fn();
+    const statements = [];
+    const out = await this._batchAls.run({ db: this, statements }, fn);
+    if (statements.length) await this.execTxnBatch(statements);
+    return out;
   }
 
   prepare(sql) {
@@ -1601,6 +1635,11 @@ export class CliSqliteDatabaseSync {
       },
       async run(...params) {
         const bound = bindSqliteParams(sql, params);
+        const batch = db._activeBatch();
+        if (batch) {
+          batch.push(bound);
+          return { changes: 1, lastInsertRowid: 0 };
+        }
         const stdout = await db._run(
           ['-json', db.filePath],
           `${bound};\nSELECT changes() AS changes, last_insert_rowid() AS lastInsertRowid;\n`,
@@ -1694,6 +1733,109 @@ export function splitMongoScript(text) {
   return out;
 }
 
+function inferSchemaRelations(nodes, explicitRelations) {
+  const keyOf = (sch, tbl) => `${sch || ''}.${tbl}`;
+  const explicitColsByTable = new Map();
+  for (const r of explicitRelations) {
+    const fk = keyOf(r.fromSchema, r.from);
+    if (!explicitColsByTable.has(fk)) explicitColsByTable.set(fk, new Set());
+    for (const col of String(r.label || '').split(',').map((s) => s.trim()).filter(Boolean)) {
+      explicitColsByTable.get(fk).add(col.toLowerCase());
+    }
+  }
+
+  // Index tables by schema for fast, collision-safe matching
+  const bySchema = new Map();
+  for (const n of nodes) {
+    const sch = n.schema || '';
+    if (!bySchema.has(sch)) bySchema.set(sch, []);
+    bySchema.get(sch).push(n);
+  }
+
+  const inferred = [];
+  const seenEdge = new Set(explicitRelations.map((r) => `${keyOf(r.fromSchema, r.from)}->${keyOf(r.toSchema, r.to)}:${r.label}`));
+
+  for (const [sch, schNodes] of bySchema.entries()) {
+    // Map unique single-column PK names (excluding generic "id") -> target table
+    const pkOwners = new Map();
+    const tableByName = new Map();
+    for (const n of schNodes) {
+      tableByName.set(n.name.toLowerCase(), n);
+      const pks = (n.columns || []).filter((c) => c.pk);
+      if (pks.length === 1) {
+        const pkName = pks[0].name.toLowerCase();
+        if (pkName && pkName !== 'id') {
+          if (!pkOwners.has(pkName)) pkOwners.set(pkName, []);
+          pkOwners.get(pkName).push(n);
+        }
+      }
+    }
+    const uniquePkTarget = new Map();
+    const suffixPkTargets = [];
+    for (const [pkName, owners] of pkOwners.entries()) {
+      if (owners.length === 1) {
+        uniquePkTarget.set(pkName, owners[0]);
+        if (pkName.length >= 5) suffixPkTargets.push([`_${pkName}`, owners[0]]);
+      }
+    }
+    // Prefer longer PK suffixes first (e.g. _custom_elemen_data_id before _data_id)
+    suffixPkTargets.sort((a, b) => b[0].length - a[0].length);
+
+    const matchTableByBase = (base) => {
+      if (!base || base.length < 2) return null;
+      const cands = [base, `${base}s`, `${base}es`];
+      if (base.endsWith('y')) cands.push(`${base.slice(0, -1)}ies`);
+      for (const c of cands) {
+        if (tableByName.has(c)) return tableByName.get(c);
+      }
+      // Match module-prefixed tables like gis_analisa from base "analisa" if unambiguous
+      const suffixMatches = schNodes.filter((n) => {
+        const ln = n.name.toLowerCase();
+        return cands.some((c) => ln.endsWith(`_${c}`));
+      });
+      return suffixMatches.length === 1 ? suffixMatches[0] : null;
+    };
+
+    for (const src of schNodes) {
+      const explicitCols = explicitColsByTable.get(keyOf(src.schema, src.name));
+      for (const col of src.columns || []) {
+        if (col.pk) continue;
+        const colLow = String(col.name || '').toLowerCase();
+        if (!colLow || explicitCols?.has(colLow)) continue;
+
+        let target = null;
+        if (uniquePkTarget.has(colLow)) {
+          target = uniquePkTarget.get(colLow);
+        } else if (colLow.endsWith('_id') && colLow.length > 3) {
+          const base = colLow.slice(0, -3);
+          target = matchTableByBase(base);
+          if (!target) {
+            for (const [sfx, owner] of suffixPkTargets) {
+              if (colLow.endsWith(sfx) && owner !== src) {
+                target = owner;
+                break;
+              }
+            }
+          }
+        }
+        if (!target || target === src) continue;
+        const edgeKey = `${keyOf(src.schema, src.name)}->${keyOf(target.schema, target.name)}:${col.name}`;
+        if (seenEdge.has(edgeKey)) continue;
+        seenEdge.add(edgeKey);
+        inferred.push({
+          fromSchema: src.schema,
+          from: src.name,
+          toSchema: target.schema,
+          to: target.name,
+          label: col.name,
+          inferred: true,
+        });
+      }
+    }
+  }
+  return inferred;
+}
+
 export class DbManager {
   constructor(store, { hostStore = null, knownHostsFile = null } = {}) {
     this.store = store;
@@ -1773,8 +1915,15 @@ export class DbManager {
         connected: this._isConnConnected(c.id),
       };
     };
+    // Services often share one server/database; targetId lets the sidebar show those .env entries as one row
+    const targetIds = new Map();
+    const targetIdOf = (c) => {
+      const key = envTargetKey(c);
+      if (!targetIds.has(key)) targetIds.set(key, c.id);
+      return targetIds.get(key);
+    };
     const all = [
-      ...discovered.map((c) => withRuntime(sanitizeConnection({ ...c, ...this.store.getPrefs(c.id) }))),
+      ...discovered.map((c) => withRuntime({ ...sanitizeConnection({ ...c, ...this.store.getPrefs(c.id) }), targetId: targetIdOf(c) })),
       ...saved.map(withRuntime),
     ];
     return {
@@ -2013,10 +2162,96 @@ export class DbManager {
     return this._openSshTunnel(conn);
   }
 
+  _lockKey(conn, database = '') {
+    if (conn.driver === 'postgres') {
+      return this._pgClientKey(conn, this._pgDbName(conn, database));
+    }
+    return conn.id;
+  }
+
+  _txnState(lockKey) {
+    let st = this._txnLocks.get(lockKey);
+    if (!st) {
+      st = { tail: Promise.resolve(), waitPromise: null, waitResolve: null, inFlight: 0, drainResolve: null };
+      this._txnLocks.set(lockKey, st);
+    }
+    return st;
+  }
+
+  _isInOwnTxn(lockKey) {
+    const owned = this._txnAls.getStore();
+    return Boolean(owned && owned.has(lockKey));
+  }
+
+  async _waitTxnTurn(lockKey) {
+    if (this._isInOwnTxn(lockKey)) return;
+    while (true) {
+      const st = this._txnLocks.get(lockKey);
+      if (!st || !st.waitPromise) return;
+      await st.waitPromise;
+    }
+  }
+
+  _wrapClientForTxn(client, lockKey) {
+    if (!client || client.__skTxnKey === lockKey || typeof client.query !== 'function') return client;
+    const origQuery = client.query.bind(client);
+    client.__skTxnKey = lockKey;
+    client.query = async (...args) => {
+      await this._waitTxnTurn(lockKey);
+      const st = this._txnState(lockKey);
+      st.inFlight += 1;
+      try {
+        return await origQuery(...args);
+      } finally {
+        st.inFlight -= 1;
+        if (st.inFlight === 0 && st.drainResolve) {
+          const resolve = st.drainResolve;
+          st.drainResolve = null;
+          resolve();
+        }
+      }
+    };
+    return client;
+  }
+
+  async _withTxnLock(lockKey, fn) {
+    const prev = this._txnAls.getStore();
+    if (prev && prev.has(lockKey)) return fn();
+    const st = this._txnState(lockKey);
+    let nextTail;
+    const run = st.tail.then(async () => {
+      st.waitPromise = new Promise((res) => {
+        st.waitResolve = res;
+      });
+      if (st.inFlight > 0) {
+        await new Promise((res) => {
+          st.drainResolve = res;
+        });
+      }
+      const nextStore = new Set(prev || []);
+      nextStore.add(lockKey);
+      try {
+        return await this._txnAls.run(nextStore, fn);
+      } finally {
+        const res = st.waitResolve;
+        st.waitResolve = null;
+        st.waitPromise = null;
+        res?.();
+        if (this._txnLocks.get(lockKey) === st && st.tail === nextTail && st.inFlight === 0) {
+          this._txnLocks.delete(lockKey);
+        }
+      }
+    });
+    nextTail = run.catch(() => {});
+    st.tail = nextTail;
+    return run;
+  }
+
   async _getPgClient(conn, database = '') {
     const dbName = this._pgDbName(conn, database);
     const cacheKey = this._pgClientKey(conn, dbName);
-    return this._connectDedup(cacheKey, 'postgres', (e) => !e.broken, async () => {
+    await this._waitTxnTurn(cacheKey);
+    const client = await this._connectDedup(cacheKey, 'postgres', (e) => !e.broken, async () => {
       const tunnel = await this._acquirePgTunnel(conn);
       let client;
       try {
@@ -2045,9 +2280,11 @@ export class DbManager {
       client.on('end', drop);
       return entry;
     });
+    return this._wrapClientForTxn(client, cacheKey);
   }
 
   async _getSqliteDb(conn) {
+    await this._waitTxnTurn(conn.id);
     return this._connectDedup(conn.id, 'sqlite', () => true, async () => {
       const fp = conn.filePath;
       if (!fp || !existsSync(fp) || !statSync(fp).isFile()) {
@@ -2101,7 +2338,8 @@ export class DbManager {
   }
 
   async _getMysqlClient(conn) {
-    return this._connectDedup(conn.id, 'mysql', (e) => !e.broken, async () => {
+    await this._waitTxnTurn(conn.id);
+    const client = await this._connectDedup(conn.id, 'mysql', (e) => !e.broken, async () => {
       const tunnel = await this._openSshTunnel(conn);
       let client;
       try {
@@ -2125,6 +2363,7 @@ export class DbManager {
       });
       return entry;
     });
+    return this._wrapClientForTxn(client, conn.id);
   }
 
   async _getRedisClient(conn) {
@@ -2471,7 +2710,7 @@ export class DbManager {
 
     if (conn.driver === 'mysql') {
       const client = await this._getMysqlClient(conn);
-      const targetDb = conn.database || '';
+      const targetDb = database || conn.database || '';
       const [rows] = targetDb
         ? await client.query(
             `SELECT TABLE_SCHEMA AS \`schema\`, TABLE_NAME AS name, TABLE_TYPE AS type, TABLE_ROWS AS approx_rows
@@ -4324,33 +4563,37 @@ export class DbManager {
   }
 
   async _inTxn(conn, fn, database = '') {
-    if (conn.driver === 'postgres' || conn.driver === 'mysql') {
-      const client = conn.driver === 'postgres' ? await this._getPgClient(conn, database) : await this._getMysqlClient(conn);
-      await client.query(conn.driver === 'mysql' ? 'START TRANSACTION' : 'BEGIN');
+    const lockKey = this._lockKey(conn, database);
+    return this._withTxnLock(lockKey, async () => {
+      if (conn.driver === 'postgres' || conn.driver === 'mysql') {
+        const client = conn.driver === 'postgres' ? await this._getPgClient(conn, database) : await this._getMysqlClient(conn);
+        this._wrapClientForTxn(client, lockKey);
+        await client.query(conn.driver === 'mysql' ? 'START TRANSACTION' : 'BEGIN');
+        try {
+          const out = await fn();
+          await client.query('COMMIT');
+          return out;
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw err;
+        }
+      }
+      const db = await this._getSqliteDb(conn);
+      if (db instanceof CliSqliteDatabaseSync) return db.runInTransaction(fn);
+      await db.exec('BEGIN');
       try {
         const out = await fn();
-        await client.query('COMMIT');
+        await db.exec('COMMIT');
         return out;
       } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+          await db.exec('ROLLBACK');
+        } catch {
+          // already rolled back
+        }
         throw err;
       }
-    }
-    const db = await this._getSqliteDb(conn);
-    if (db instanceof CliSqliteDatabaseSync) return fn(); // each CLI call is its own process: no shared transaction
-    await db.exec('BEGIN');
-    try {
-      const out = await fn();
-      await db.exec('COMMIT');
-      return out;
-    } catch (err) {
-      try {
-        await db.exec('ROLLBACK');
-      } catch {
-        // already rolled back
-      }
-      throw err;
-    }
+    });
   }
 
   /** Apply staged grid edits (many cells across rows) in one transaction: all of them or none. */
@@ -4364,6 +4607,42 @@ export class DbManager {
     const rows = await this._inTxn(
       conn,
       async () => {
+        if (conn.driver === 'sqlite') {
+          const db = await this._getSqliteDb(conn);
+          if (db instanceof CliSqliteDatabaseSync) {
+            const ctx = { ...(await this._getEditContext(conn, { database, schema, table })), table };
+            const statements = ['CREATE TEMP TABLE __sk_assert(x INTEGER CHECK(x=1))'];
+            const whereClauses = [];
+            for (const ch of changes) {
+              const entries = this._normalizeValues(ctx, conn.driver, ch.values || {});
+              if (!entries.length) throw new Error('No column values to update.');
+              const ph = makePlaceholder(conn.driver);
+              const params = [];
+              const setSql = entries
+                .map(({ col, value }) => {
+                  params.push(value);
+                  return `${ctx.q(col.name)} = ${ph.next()}`;
+                })
+                .join(', ');
+              const where = this._buildPkWhere(ctx, conn.driver, [ch.pkFilter || {}], ph);
+              params.push(...where.params);
+              statements.push(bindSqliteParams(`UPDATE ${ctx.qualified} SET ${setSql} WHERE ${where.sql}`, params));
+              statements.push('INSERT INTO __sk_assert VALUES(changes())');
+              whereClauses.push(`(${bindSqliteParams(where.sql, where.params)})`);
+            }
+            statements.push(`SELECT * FROM ${ctx.qualified} WHERE ${whereClauses.join(' OR ')}`);
+            let updated;
+            try {
+              updated = await db.execTxnBatch(statements, { json: true });
+            } catch (err) {
+              if (/CHECK constraint failed/i.test(err?.message || '')) {
+                throw new Error(`Expected every staged edit to touch exactly 1 row in "${table}".`);
+              }
+              throw err;
+            }
+            return (updated || []).map((r) => serializeRowObject(r));
+          }
+        }
         const out = [];
         for (const ch of changes) {
           const r = await this.updateRow(conn.id, { database, schema, table, values: ch.values || {}, pkFilter: ch.pkFilter || {} }, workspaces);
@@ -4407,7 +4686,15 @@ export class DbManager {
 
   setConnectionPrefs(connId, prefs = {}, workspaces = []) {
     const conn = this._resolveConnectionBase(connId, workspaces);
-    return { connId: conn.id, ...this.store.setPrefs(conn.id, prefs) };
+    const saved = this.store.setPrefs(conn.id, prefs);
+    // A read-only lock or env tag belongs to the whole merged row, not only to one service's .env entry
+    if (conn.source === 'env') {
+      const key = envTargetKey(conn);
+      for (const twin of this.envCache.values()) {
+        if (twin.id !== conn.id && envTargetKey(twin) === key) this.store.setPrefs(twin.id, prefs);
+      }
+    }
+    return { connId: conn.id, ...saved };
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -4586,55 +4873,221 @@ export class DbManager {
     };
   }
 
-  async getSchemaDiagram(connId, { database = '', schema = '', maxTables = 40 } = {}, workspaces = []) {
+  async getSchemaDiagram(connId, { database = '', schema = '', maxTables = 40, inferRelations = 'auto' } = {}, workspaces = []) {
     const conn = this._resolveConnection(connId, workspaces);
     if (conn.driver === 'redis' || conn.driver === 'mongodb') {
       throw new Error('ER Diagram is only supported for SQL databases (PostgreSQL, MySQL, SQLite).');
     }
     const t0 = Date.now();
-    const cap = Math.max(5, Math.min(Number(maxTables) || 40, 80));
+    const cap = Math.max(5, Math.min(Number(maxTables) || 40, 200));
     const listRes = await this.listTables(conn.id, workspaces, { database });
-    let tables = (listRes.tables || []).filter((t) => t.type !== 'view');
-    if (schema) tables = tables.filter((t) => (t.schema || 'public') === schema);
+    const allTables = (listRes.tables || []).filter((t) => t.type !== 'view');
+    const defaultSchema = conn.driver === 'sqlite' ? 'main' : conn.driver === 'mysql' ? conn.database || '' : 'public';
+    const schemas = [...new Set(allTables.map((t) => t.schema || defaultSchema).filter(Boolean))];
+    let tables = schema ? allTables.filter((t) => (t.schema || defaultSchema) === schema) : allTables;
+    const totalTables = tables.length;
     tables = tables.slice(0, cap);
 
     const nodes = [];
-    const relations = [];
+    const rawRelations = [];
     const cleanIdent = (s) => String(s || '').replace(/[^A-Za-z0-9_.-]/g, '_');
+    const selectedSchemas = new Set(tables.map((t) => t.schema || defaultSchema));
+    const nameCounts = new Map();
+    for (const t of tables) nameCounts.set(t.name, (nameCounts.get(t.name) || 0) + 1);
+    const qualifyNames = selectedSchemas.size > 1 || [...nameCounts.values()].some((n) => n > 1);
+    const keyOf = (sch, tbl) => `${sch || defaultSchema}.${tbl}`;
+    const labelOf = (sch, tbl) => (qualifyNames && sch ? `${sch}.${tbl}` : tbl);
 
-    for (const t of tables) {
-      const tblSchema = t.schema || (conn.driver === 'sqlite' ? 'main' : 'public');
-      const [colRes, structRes] = await Promise.all([
-        this.getTableSchema(conn.id, { database, schema: tblSchema, table: t.name }, workspaces),
-        this.getTableStructure(conn.id, { database, schema: tblSchema, table: t.name }, workspaces).catch(() => ({ foreignKeys: [] })),
+    if (tables.length > 0 && conn.driver === 'postgres') {
+      const targetDb = this._pgDbName(conn, database);
+      const client = await this._getPgClient(conn, targetDb);
+      const tableKeys = tables.map((t) => `${t.schema || 'public'}.${t.name}`);
+      const [colRes, fkRes] = await Promise.all([
+        client.query(
+          `SELECT n.nspname AS schema, c.relname AS table_name, a.attname AS name,
+                  format_type(a.atttypid, a.atttypmod) AS type,
+                  EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_index i
+                    WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY (i.indkey)
+                  ) AS is_pk
+           FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+           WHERE (n.nspname || '.' || c.relname) = ANY ($1::text[])
+             AND a.attnum > 0 AND NOT a.attisdropped
+           ORDER BY n.nspname, c.relname, a.attnum`,
+          [tableKeys],
+        ),
+        client.query(
+          `SELECT n.nspname AS from_schema, c.relname AS from_table,
+                  fn.nspname AS to_schema, ft.relname AS to_table,
+                  ARRAY(
+                    SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord)
+                    JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                    ORDER BY k.ord
+                  )::text[] AS columns
+           FROM pg_catalog.pg_constraint con
+           JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_catalog.pg_class ft ON ft.oid = con.confrelid
+           JOIN pg_catalog.pg_namespace fn ON fn.oid = ft.relnamespace
+           WHERE con.contype = 'f'
+             AND (n.nspname || '.' || c.relname) = ANY ($1::text[])
+           ORDER BY n.nspname, c.relname, con.conname`,
+          [tableKeys],
+        ),
       ]);
-      nodes.push({
-        schema: tblSchema,
-        name: t.name,
-        columns: (colRes.columns || []).map((c) => ({ name: c.name, type: c.type, pk: Boolean(c.pk) })),
-      });
-      for (const fk of structRes.foreignKeys || []) {
-        relations.push({
-          from: t.name,
-          to: fk.refTable,
-          label: (fk.columns || []).join(', ') || 'fk',
+      const colsByTable = new Map();
+      for (const r of colRes.rows || []) {
+        const k = keyOf(r.schema, r.table_name);
+        if (!colsByTable.has(k)) colsByTable.set(k, []);
+        colsByTable.get(k).push({ name: String(r.name), type: String(r.type || 'text'), pk: Boolean(r.is_pk) });
+      }
+      for (const t of tables) {
+        const tblSchema = t.schema || 'public';
+        nodes.push({ schema: tblSchema, name: t.name, columns: colsByTable.get(keyOf(tblSchema, t.name)) || [] });
+      }
+      for (const r of fkRes.rows || []) {
+        rawRelations.push({
+          fromSchema: r.from_schema,
+          from: r.from_table,
+          toSchema: r.to_schema,
+          to: r.to_table,
+          label: (r.columns || []).join(', ') || 'fk',
         });
+      }
+    } else if (tables.length > 0 && conn.driver === 'mysql') {
+      const client = await this._getMysqlClient(conn);
+      const schemaList = [...new Set(tables.map((t) => t.schema || conn.database || '').filter(Boolean))];
+      const tableNames = [...new Set(tables.map((t) => t.name))];
+      const selectedSet = new Set(tables.map((t) => keyOf(t.schema || conn.database || '', t.name)));
+      const schPlaceholders = schemaList.map(() => '?').join(', ');
+      const tblPlaceholders = tableNames.map(() => '?').join(', ');
+      const [colRes, fkRes] = await Promise.all([
+        client.query(
+          `SELECT TABLE_SCHEMA AS \`schema\`, TABLE_NAME AS table_name, COLUMN_NAME AS name,
+                  COLUMN_TYPE AS type, COLUMN_KEY AS col_key
+           FROM information_schema.columns
+           WHERE TABLE_SCHEMA IN (${schPlaceholders}) AND TABLE_NAME IN (${tblPlaceholders})
+           ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION`,
+          [...schemaList, ...tableNames],
+        ),
+        client.query(
+          `SELECT TABLE_SCHEMA AS from_schema, TABLE_NAME AS from_table, CONSTRAINT_NAME AS cname,
+                  COLUMN_NAME AS col, REFERENCED_TABLE_SCHEMA AS to_schema, REFERENCED_TABLE_NAME AS to_table
+           FROM information_schema.KEY_COLUMN_USAGE
+           WHERE TABLE_SCHEMA IN (${schPlaceholders}) AND TABLE_NAME IN (${tblPlaceholders})
+             AND REFERENCED_TABLE_NAME IS NOT NULL
+           ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`,
+          [...schemaList, ...tableNames],
+        ),
+      ]);
+      const colsByTable = new Map();
+      for (const r of colRes[0] || []) {
+        const k = keyOf(r.schema, r.table_name);
+        if (!selectedSet.has(k)) continue;
+        if (!colsByTable.has(k)) colsByTable.set(k, []);
+        colsByTable.get(k).push({
+          name: String(r.name),
+          type: String(r.type || 'text'),
+          pk: String(r.col_key || '').toUpperCase() === 'PRI',
+        });
+      }
+      for (const t of tables) {
+        const tblSchema = t.schema || conn.database || '';
+        nodes.push({ schema: tblSchema, name: t.name, columns: colsByTable.get(keyOf(tblSchema, t.name)) || [] });
+      }
+      const fkMap = new Map();
+      for (const r of fkRes[0] || []) {
+        const fromKey = keyOf(r.from_schema, r.from_table);
+        if (!selectedSet.has(fromKey)) continue;
+        const fkKey = `${fromKey}.${r.cname}`;
+        if (!fkMap.has(fkKey)) {
+          fkMap.set(fkKey, {
+            fromSchema: String(r.from_schema),
+            from: String(r.from_table),
+            toSchema: String(r.to_schema || r.from_schema),
+            to: String(r.to_table),
+            columns: [],
+          });
+        }
+        fkMap.get(fkKey).columns.push(String(r.col));
+      }
+      for (const fk of fkMap.values()) {
+        rawRelations.push({
+          fromSchema: fk.fromSchema,
+          from: fk.from,
+          toSchema: fk.toSchema,
+          to: fk.to,
+          label: fk.columns.join(', ') || 'fk',
+        });
+      }
+    } else if (tables.length > 0) {
+      const db = await this._getSqliteDb(conn);
+      for (const t of tables) {
+        const [colRows, fkRows] = await Promise.all([
+          db.prepare(`PRAGMA table_info(${quoteIdent(t.name)})`).all(),
+          db.prepare(`PRAGMA foreign_key_list(${quoteIdent(t.name)})`).all(),
+        ]);
+        nodes.push({
+          schema: 'main',
+          name: t.name,
+          columns: (colRows || []).map((c) => ({
+            name: String(c.name),
+            type: String(c.type || 'ANY'),
+            pk: Number(c.pk) > 0,
+          })),
+        });
+        const fkMap = new Map();
+        for (const f of fkRows || []) {
+          if (!fkMap.has(f.id)) fkMap.set(f.id, { to: String(f.table), columns: [] });
+          fkMap.get(f.id).columns.push(String(f.from));
+        }
+        for (const fk of fkMap.values()) {
+          rawRelations.push({
+            fromSchema: 'main',
+            from: t.name,
+            toSchema: 'main',
+            to: fk.to,
+            label: fk.columns.join(', ') || 'fk',
+          });
+        }
       }
     }
 
+    const nodeKeySet = new Set(nodes.map((n) => keyOf(n.schema, n.name)));
+    const explicitRelations = rawRelations
+      .filter((r) => nodeKeySet.has(keyOf(r.fromSchema, r.from)) && nodeKeySet.has(keyOf(r.toSchema, r.to)))
+      .map((r) => ({
+        fromSchema: r.fromSchema,
+        from: r.from,
+        toSchema: r.toSchema,
+        to: r.to,
+        label: r.label,
+        inferred: false,
+      }));
+    const inferMode = inferRelations === false || inferRelations === 'off' ? 'off' : inferRelations === true || inferRelations === 'on' ? 'on' : 'auto';
+    const inferredRelations =
+      inferMode === 'on' || (inferMode === 'auto' && explicitRelations.length === 0)
+        ? inferSchemaRelations(nodes, explicitRelations)
+        : [];
+    const relations = [...explicitRelations, ...inferredRelations];
+
     const lines = ['erDiagram'];
-    const nameSet = new Set(nodes.map((n) => n.name));
     for (const r of relations) {
-      if (nameSet.has(r.from) && nameSet.has(r.to)) {
-        lines.push(`  ${cleanIdent(r.to)} ||--o{ ${cleanIdent(r.from)} : "${String(r.label || 'fk').replace(/"/g, "'")}"`);
-      }
+      const fromIdent = cleanIdent(labelOf(r.fromSchema, r.from));
+      const toIdent = cleanIdent(labelOf(r.toSchema, r.to));
+      const link = r.inferred ? '..' : '--';
+      lines.push(`  ${toIdent} ||${link}o{ ${fromIdent} : "${String(r.label || 'fk').replace(/"/g, "'")}"`);
     }
     for (const n of nodes) {
       const fkCols = new Set(
-        relations.filter((r) => r.from === n.name).flatMap((r) => String(r.label || '').split(',').map((x) => x.trim())),
+        relations
+          .filter((r) => keyOf(r.fromSchema, r.from) === keyOf(n.schema, n.name))
+          .flatMap((r) => String(r.label || '').split(',').map((x) => x.trim())),
       );
-      lines.push(`  ${cleanIdent(n.name)} {`);
-      for (const c of n.columns.slice(0, 12)) {
+      lines.push(`  ${cleanIdent(labelOf(n.schema, n.name))} {`);
+      for (const c of n.columns.slice(0, 30)) {
         const typeTok = String(c.type || 'text').split(/\s+/)[0].replace(/[^A-Za-z0-9_()]/g, '') || 'text';
         const keyTag = c.pk ? ' PK' : fkCols.has(c.name) ? ' FK' : '';
         lines.push(`    ${typeTok} ${cleanIdent(c.name)}${keyTag}`);
@@ -4645,8 +5098,15 @@ export class DbManager {
     return {
       connId: conn.id,
       driver: conn.driver,
+      database: database || listRes.database || conn.database || '',
+      schema,
+      schemas,
+      totalTables,
       tableCount: nodes.length,
       relationCount: relations.length,
+      explicitRelationCount: explicitRelations.length,
+      inferredRelationCount: inferredRelations.length,
+      truncated: totalTables > nodes.length,
       tables: nodes,
       relations,
       mermaid: lines.join('\n'),

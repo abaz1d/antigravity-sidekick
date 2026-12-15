@@ -4566,17 +4566,6 @@ export function createDbController({
               ? `${totalCount.toLocaleString()} entr${totalCount === 1 ? 'y' : 'ies'}`
               : `${totalCount.toLocaleString()} member${totalCount === 1 ? '' : 's'}`;
 
-    const prevGrid = body.querySelector('.db-grid-wrap');
-    const prevCode = body.querySelector('.db-redis-str-pane, .db-redis-code');
-    const viewSig = JSON.stringify([tab.key, keyType, db.offset, db.limit]);
-    const keepScroll = body.dataset.dbViewSig === viewSig;
-    const scrollState = keepScroll
-      ? {
-          gridTop: prevGrid?.scrollTop || 0,
-          gridLeft: prevGrid?.scrollLeft || 0,
-          codeTop: prevCode?.scrollTop || 0,
-        }
-      : null;
 
     const ttlTitle =
       ttl != null && Number(ttl) >= 0
@@ -4996,16 +4985,9 @@ export function createDbController({
       contentHtml = `${subbar}${mainBody}`;
     }
 
+    body.dataset.scrollScope = `${tab.key}|redis|${keyType}`;
+    body.dataset.scrollPage = JSON.stringify([db.offset, db.limit]);
     body.innerHTML = `${headerHtml}${inlineBarHtml}${contentHtml}`;
-    body.dataset.dbViewSig = viewSig;
-
-    const newGrid = body.querySelector('.db-grid-wrap');
-    if (scrollState && newGrid) {
-      newGrid.scrollTop = scrollState.gridTop;
-      newGrid.scrollLeft = scrollState.gridLeft;
-    }
-    const newCode = body.querySelector('.db-redis-str-pane, .db-redis-code');
-    if (scrollState && newCode) newCode.scrollTop = scrollState.codeTop;
 
     // Header actions
     body.querySelector('#btnRedisCopyKey')?.addEventListener('click', () => copyText(db.table, 'Copied key name'));
@@ -5512,18 +5494,8 @@ export function createDbController({
     const lockedRo = Boolean(connInfo?.readOnly);
     if (mode === 'schema' && !db.structure) queueMicrotask(() => loadTableStructure(tab));
 
-    // Preserve scroll + focus across re-renders of the same page of data
-    const viewSig = JSON.stringify([tab.key, mode, db.offset, db.limit, db.orderBy, db.orderDir, db.filters || []]);
+    // Preserve focus across re-renders (scroll is handled by scroll_memory)
     const prevGrid = body.querySelector('.db-grid-wrap');
-    const prevForm = body.querySelector('.db-row-form-body');
-    const keepScroll = body.dataset.dbViewSig === viewSig;
-    const scrollState = keepScroll
-      ? {
-          top: prevGrid?.scrollTop || 0,
-          left: prevGrid?.scrollLeft || 0,
-          formTop: prevForm?.scrollTop || 0,
-        }
-      : null;
     const gridHadFocus = Boolean(prevGrid && prevGrid.contains(document.activeElement));
     const focusedFieldEl = body.contains(document.activeElement) ? document.activeElement.closest?.('[data-field-input]') : null;
     const focusedField = focusedFieldEl
@@ -5704,16 +5676,11 @@ export function createDbController({
         : gridHtml;
     }
 
+    body.dataset.scrollScope = `${tab.key}|${mode}`;
+    body.dataset.scrollPage = JSON.stringify([db.offset, db.limit, db.filters || []]);
     body.innerHTML = `${toolbarHtml}${confirmHtml}${filterHtml}${mainHtml}`;
-    body.dataset.dbViewSig = viewSig;
 
     const newGrid = body.querySelector('.db-grid-wrap');
-    if (scrollState && newGrid) {
-      newGrid.scrollTop = scrollState.top;
-      newGrid.scrollLeft = scrollState.left;
-    }
-    const newFormBody = body.querySelector('.db-row-form-body');
-    if (scrollState && newFormBody) newFormBody.scrollTop = scrollState.formTop;
     if (gridHadFocus && newGrid && !db.editingCell && !db.confirmDelete) {
       newGrid.focus({ preventScroll: true });
     }
@@ -6875,8 +6842,6 @@ export function createDbController({
 
     const prevGrid = body.querySelector('.db-grid-wrap');
     const gridHadFocus = Boolean(prevGrid && prevGrid.contains(document.activeElement));
-    const sameResult = body.__skDbQueryKey === tab.key && body.__skDbQueryRes === res;
-    const gridScroll = sameResult && prevGrid ? { top: prevGrid.scrollTop, left: prevGrid.scrollLeft } : null;
     const edHeight = q.editorHeight || 170;
     const resultTabsHtml =
       resultCount > 1
@@ -6989,13 +6954,7 @@ export function createDbController({
       </div>
     `;
 
-    body.__skDbQueryKey = tab.key;
-    body.__skDbQueryRes = res;
     const newGrid = body.querySelector('.db-grid-wrap');
-    if (gridScroll && newGrid) {
-      newGrid.scrollTop = gridScroll.top;
-      newGrid.scrollLeft = gridScroll.left;
-    }
     if (gridHadFocus && newGrid && !q.editingCell && !q.confirmDelete) {
       newGrid.focus({ preventScroll: true });
     }

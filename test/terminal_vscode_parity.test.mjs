@@ -240,7 +240,12 @@ test('shell integration tracks commands, decorates them and scrolls between them
   const { term, decorations } = fakeXterm();
   const pane = { ownerDocument: null, appendChild() {}, querySelector: () => null };
   let cwd = null;
-  const si = attachShellIntegration(term, pane, { onCwd: (c) => (cwd = c), getTheme: () => term.options.theme });
+  const runningEvents = [];
+  const si = attachShellIntegration(term, pane, {
+    onCwd: (c) => (cwd = c),
+    onRunningChange: (running, cmd) => runningEvents.push([running, cmd]),
+    getTheme: () => term.options.theme,
+  });
 
   // first precmd reports D before any prompt: ignored
   term.osc('D');
@@ -287,6 +292,28 @@ test('shell integration tracks commands, decorates them and scrolls between them
   term.buffer.active.viewportY = 0;
   si.scrollToCommand(1);
   assert.equal(term.scrolledTo, 2);
+
+  // Command running transitions: C -> running, D -> idle, A interrupting C -> idle
+  assert.equal(si.running, false);
+  term.cursorLine = 10;
+  term.osc('A');
+  term.osc('B');
+  term.osc('E;npm run dev;nonce');
+  assert.equal(si.running, false);
+  term.osc('C');
+  assert.equal(si.running, true);
+  term.osc('A'); // interrupted without D
+  assert.equal(si.running, false);
+  assert.deepEqual(runningEvents, [
+    [true, 'echo hi; false'],
+    [false, ''],
+    [true, 'ls'],
+    [false, ''],
+    [true, ''],
+    [false, ''],
+    [true, 'npm run dev'],
+    [false, ''],
+  ]);
   si.dispose();
 });
 
@@ -306,10 +333,10 @@ test('terminal defaults match VS Code on macOS and old 12.5px settings move to 1
   assert.equal(dark.brightBlack, '#666666');
 });
 
-async function loadDrawerModule() {
+async function loadUiModule(relPath) {
   const esbuild = (await import('esbuild')).default;
   const out = await esbuild.build({
-    entryPoints: [join(ROOT, 'src/ui/terminal_drawer.mjs')],
+    entryPoints: [join(ROOT, relPath)],
     bundle: true,
     format: 'esm',
     write: false,
@@ -327,7 +354,7 @@ async function loadDrawerModule() {
 }
 
 test('terminal tabs, keybindings and xterm options follow VS Code', async () => {
-  const m = await loadDrawerModule();
+  const m = await loadUiModule('src/ui/terminal_drawer.mjs');
   assert.deepEqual([0, 1, 2].map((i) => m.splitPrefix(i, 3)), ['┌', '├', '└']);
   assert.equal(m.splitPrefix(0, 1), '');
   assert.equal(m.terminalLabel({ title: 'zsh', processTitle: 'node' }), 'node');

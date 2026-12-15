@@ -132,6 +132,15 @@ test('the narrow-panel terminal dropdown lists every terminal with aligned names
     const wsA = '/proj/app-a';
     let seq = 1;
     let menu = null;
+    let menuVisible = false;
+    let activeOnClose = null;
+    let openMenuCalls = 0;
+    const closeMenu = () => {
+      menuVisible = false;
+      const cb = activeOnClose;
+      activeOnClose = null;
+      cb?.();
+    };
     const ctrl = createTerminalController({
       callTool: async (name, a) => {
         if (name === 'sidekick_term_io') return a.action === 'list' ? { sessions: [] } : {};
@@ -143,15 +152,23 @@ test('the narrow-panel terminal dropdown lists every terminal with aligned names
       },
       getWorkspace: () => wsA, getWorkspaces: () => [wsA], getDefaultTerminalCwd: () => wsA,
       getSettings: () => ({}), showToast: () => {}, onStateChange: () => {},
-      openContextMenu: (_anchor, items) => { menu = items; },
+      openContextMenu: (_anchor, items, opts = {}) => {
+        closeMenu();
+        menu = items;
+        menuVisible = true;
+        openMenuCalls++;
+        activeOnClose = opts.onClose || null;
+        return () => closeMenu();
+      },
     });
     ctrl.mount();
     await ctrl.toggleDrawer();
+    const listRows = () => menu.filter((m) => !m.sep && !m.disabled && m.label !== 'New Terminal');
     const open = () => {
       const btn = document.querySelector('[data-term-list-toggle]');
       assert.ok(btn, 'the compact header offers one dropdown button');
       document.getElementById('termCompactTabs').onclick({ target: btn, stopPropagation() {} });
-      return menu.filter((m) => !m.sep && !m.disabled && m.label !== 'New Terminal');
+      return listRows();
     };
     // one lone terminal: no connector column at all, the active one is checked
     let rows = open();
@@ -173,17 +190,37 @@ test('the narrow-panel terminal dropdown lists every terminal with aligned names
     assert.ok(rows.every((r) => !/[●┌├└]/.test(r.label)));
     assert.equal(menu.at(-1).label, 'New Terminal');
 
-    // Every terminal item in the dropdown exposes inline Split and Kill actions
+    // Every terminal item in the dropdown exposes inline Split and Kill actions that keep the dropdown open and refresh it
     assert.ok(rows.every((r) => r.actions?.length === 2));
+    assert.ok(rows.every((r) => r.actions.every((a) => a.keepOpen === true)));
     rows[0].actions[0].onClick();
     await new Promise((r) => setTimeout(r, 20));
-    rows = open();
-    assert.equal(rows.length, 4, 'split action from dropdown adds a split pane');
+    assert.equal(menuVisible, true, 'split action keeps the dropdown open');
+    rows = listRows();
+    assert.equal(rows.length, 4, 'split action from dropdown refreshes menu with the new split pane');
 
     rows[3].actions[1].onClick();
     await new Promise((r) => setTimeout(r, 20));
-    rows = open();
+    assert.equal(menuVisible, true, 'kill action keeps the dropdown open when terminals remain');
+    rows = listRows();
     assert.equal(rows.length, 3, 'kill action from dropdown removes that terminal');
+
+    // Closing the menu via outside click / Escape stops background renders from reopening it
+    closeMenu();
+    const callsBeforeBg = openMenuCalls;
+    await ctrl.openTerminal({ kind: 'local', forceNew: true });
+    assert.equal(openMenuCalls, callsBeforeBg, 'closed dropdown is not reopened by subsequent renders');
+    assert.equal(menuVisible, false);
+
+    // Reopen and kill every remaining terminal: killing the last terminal closes the dropdown with the drawer
+    rows = open();
+    while (rows.length > 1) {
+      rows[0].actions[1].onClick();
+      assert.equal(menuVisible, true);
+      rows = listRows();
+    }
+    rows[0].actions[1].onClick();
+    assert.equal(menuVisible, false, 'killing the last terminal closes the dropdown');
   } finally {
     env.restore();
   }
