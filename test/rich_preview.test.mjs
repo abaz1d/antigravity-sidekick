@@ -72,9 +72,14 @@ test('rich_preview detects kinds, sanitizes SVG, renders Markdown and offline Me
   assert.equal(seq.supported, true);
   assert.ok(seq.html.includes('GET /users'));
 
-  const er = renderMermaidSvg('erDiagram\nUSERS ||--o{ ORDERS : places\nUSERS {\n  int id PK\n  string email\n}');
+  const er = renderMermaidSvg(
+    'erDiagram\nUSERS ||--o{ ORDERS : places\nUSERS ||--o{ ORDERS : ships\nUSERS ||--o{ USERS : manager_id\nUSERS {\n  int id PK\n  string email\n  string c3\n  string c4\n  string c5\n  string c6\n  string c7\n  string c8\n  string c9\n  string c10\n  string c11\n  string c12\n  string c13\n  string c14\n  string c15\n}',
+  );
   assert.equal(er.supported, true);
   assert.ok(er.html.includes('<svg') && er.html.includes('USERS') && er.html.includes('ORDERS') && er.html.includes('places'));
+  assert.ok(er.html.includes('ships') && er.html.includes('manager_id'));
+  assert.ok(er.html.includes('+1 more columns'));
+  assert.ok(er.html.includes('sk-er-many'));
 
   const unsupported = renderMermaidSvg('pie title Pets\n"Dogs" : 50');
   assert.equal(unsupported.supported, false);

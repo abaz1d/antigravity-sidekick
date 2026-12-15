@@ -486,100 +486,518 @@ function renderErDiagramSvg(lines) {
 
   if (entities.size === 0) return null;
 
-  const list = [...entities.values()];
-  const cols = Math.max(1, Math.min(3, Math.ceil(Math.sqrt(list.length))));
-  const boxW = 190;
-  const headH = 28;
-  const rowH = 20;
-  const gapX = 64;
-  const gapY = 48;
-  const pad = 24;
-
-  const boxHeight = (ent) => headH + Math.max(1, Math.min(ent.attrs.length, 12)) * rowH + 8;
-  const rowCount = Math.ceil(list.length / cols);
-  const rowHeights = Array.from({ length: rowCount }, (_, r) => {
-    const slice = list.slice(r * cols, (r + 1) * cols);
-    return Math.max(...slice.map(boxHeight), headH + rowH + 8);
-  });
-
-  const rowTops = [];
-  let accY = pad;
-  for (let r = 0; r < rowCount; r++) {
-    rowTops.push(accY);
-    accY += rowHeights[r] + gapY;
+  // Build unique adjacency + directed parent->child links for layered Sugiyama-style placement
+  const adj = new Map();
+  const childrenOf = new Map();
+  const parentsOf = new Map();
+  for (const name of entities.keys()) {
+    adj.set(name, new Set());
+    childrenOf.set(name, new Set());
+    parentsOf.set(name, new Set());
+  }
+  for (const r of rels) {
+    if (r.from !== r.to && adj.has(r.from) && adj.has(r.to)) {
+      adj.get(r.from).add(r.to);
+      adj.get(r.to).add(r.from);
+      childrenOf.get(r.from).add(r.to);
+      parentsOf.get(r.to).add(r.from);
+    }
   }
 
+  const connectedNames = [...entities.keys()].filter((n) => adj.get(n).size > 0);
+  const isolatedNames = [...entities.keys()].filter((n) => adj.get(n).size === 0);
+
+  // Assign topological ranks within connected components (roots = parents with 0 incoming or highest out-degree)
+  const rankOf = new Map();
+  const rankedDone = new Set();
+  const compOrder = [...connectedNames].sort(
+    (a, b) =>
+      parentsOf.get(a).size - parentsOf.get(b).size ||
+      childrenOf.get(b).size - childrenOf.get(a).size ||
+      adj.get(b).size - adj.get(a).size,
+  );
+  for (const seed of compOrder) {
+    if (rankedDone.has(seed)) continue;
+    // Collect connected component
+    const comp = [];
+    const q = [seed];
+    rankedDone.add(seed);
+    while (q.length > 0) {
+      const cur = q.shift();
+      comp.push(cur);
+      for (const nb of adj.get(cur)) {
+        if (!rankedDone.has(nb)) {
+          rankedDone.add(nb);
+          q.push(nb);
+        }
+      }
+    }
+    const roots = comp
+      .filter((n) => parentsOf.get(n).size === 0)
+      .sort((a, b) => childrenOf.get(b).size - childrenOf.get(a).size);
+    const startNodes = roots.length
+      ? roots
+      : [comp.slice().sort((a, b) => childrenOf.get(b).size - childrenOf.get(a).size)[0]];
+    const bfs = [];
+    const compVisited = new Set();
+    for (const r of startNodes) {
+      rankOf.set(r, 0);
+      compVisited.add(r);
+      bfs.push(r);
+    }
+    while (bfs.length > 0) {
+      const cur = bfs.shift();
+      const curRank = rankOf.get(cur) || 0;
+      for (const ch of childrenOf.get(cur)) {
+        if (!compVisited.has(ch)) {
+          compVisited.add(ch);
+          rankOf.set(ch, curRank + 1);
+          bfs.push(ch);
+        }
+      }
+      for (const pr of parentsOf.get(cur)) {
+        if (!compVisited.has(pr)) {
+          compVisited.add(pr);
+          rankOf.set(pr, Math.max(0, curRank - 1));
+          bfs.push(pr);
+        }
+      }
+    }
+  }
+
+  // Group connected nodes by layer, order by barycenter to minimize crossings, and wrap wide layers
+  const totalCount = entities.size;
+  const maxCols = Math.max(3, Math.min(5, Math.ceil(Math.sqrt(totalCount))));
+  const layerMap = new Map();
+  for (const n of connectedNames) {
+    const rk = rankOf.get(n) || 0;
+    if (!layerMap.has(rk)) layerMap.set(rk, []);
+    layerMap.get(rk).push(n);
+  }
+  const sortedRanks = [...layerMap.keys()].sort((a, b) => a - b);
+  for (const rk of sortedRanks) {
+    layerMap.get(rk).sort((a, b) => adj.get(b).size - adj.get(a).size || a.localeCompare(b));
+  }
+  // 2-pass barycenter ordering across layers
+  for (let pass = 0; pass < 2; pass++) {
+    const idxMap = new Map();
+    for (const rk of sortedRanks) {
+      layerMap.get(rk).forEach((n, i) => idxMap.set(n, i));
+    }
+    for (let i = 1; i < sortedRanks.length; i++) {
+      const prevRk = sortedRanks[i - 1];
+      const rk = sortedRanks[i];
+      layerMap.get(rk).sort((a, b) => {
+        const avg = (node) => {
+          const nbs = [...adj.get(node)].filter((nb) => rankOf.get(nb) === prevRk);
+          if (!nbs.length) return idxMap.get(node) ?? 0;
+          return nbs.reduce((s, nb) => s + (idxMap.get(nb) ?? 0), 0) / nbs.length;
+        };
+        return avg(a) - avg(b);
+      });
+    }
+  }
+
+  // Build explicit grid rows: connected layers first (wrapped to maxCols), then isolated tables below
+  const gridRows = [];
+  for (const rk of sortedRanks) {
+    const nodes = layerMap.get(rk);
+    for (let i = 0; i < nodes.length; i += maxCols) {
+      gridRows.push(nodes.slice(i, i + maxCols));
+    }
+  }
+  for (let i = 0; i < isolatedNames.length; i += maxCols) {
+    gridRows.push(isolatedNames.slice(i, i + maxCols));
+  }
+
+  const MAX_ATTRS = 14;
+  const boxW = 228;
+  const headH = 28;
+  const rowH = 20;
+  const gapX = 136;
+  const pad = 44;
+
+  const boxHeight = (ent) => {
+    const shownCount = Math.max(1, Math.min(ent.attrs.length, MAX_ATTRS));
+    const extraRow = ent.attrs.length > MAX_ATTRS ? 1 : 0;
+    return headH + (shownCount + extraRow) * rowH + 8;
+  };
+
+  const rowHeights = gridRows.map((rowNames) =>
+    Math.max(...rowNames.map((n) => boxHeight(entities.get(n))), headH + rowH + 8),
+  );
+
+  // Preliminary row/col index per entity so we can size each horizontal corridor by traffic
+  const prelimCell = new Map();
+  gridRows.forEach((rowNames, rIdx) => {
+    rowNames.forEach((n, cIdx) => prelimCell.set(n, { row: rIdx, col: cIdx }));
+  });
+  const corridorTraffic = new Array(Math.max(0, gridRows.length - 1)).fill(0);
+  for (const r of rels) {
+    const ca = prelimCell.get(r.from);
+    const cb = prelimCell.get(r.to);
+    if (!ca || !cb || ca.row === cb.row) continue;
+    const minR = Math.min(ca.row, cb.row);
+    const maxR = Math.max(ca.row, cb.row);
+    if (maxR - minR === 1) corridorTraffic[minR] += 1;
+    else {
+      corridorTraffic[minR] += 1;
+      corridorTraffic[maxR - 1] += 1;
+    }
+  }
+  const rowGaps = corridorTraffic.map((cnt) => Math.max(84, Math.min(200, 60 + cnt * 14)));
+
+  const rowTops = [];
+  const rowBottoms = [];
+  let accY = pad;
+  for (let r = 0; r < gridRows.length; r++) {
+    rowTops.push(accY);
+    rowBottoms.push(accY + rowHeights[r]);
+    accY += rowHeights[r] + (rowGaps[r] ?? 84);
+  }
+
+  const colsUsed = Math.max(1, ...gridRows.map((r) => r.length));
   const pos = new Map();
-  let maxW = 0;
-  let maxH = 0;
-  list.forEach((ent, i) => {
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    const x = pad + col * (boxW + gapX);
-    const y = rowTops[row];
-    const h = boxHeight(ent);
-    pos.set(ent.name, { x, y, w: boxW, h, cx: x + boxW / 2, cy: y + h / 2 });
-    maxW = Math.max(maxW, x + boxW + pad);
-    maxH = Math.max(maxH, y + h + pad);
+  let maxW = pad * 2 + colsUsed * boxW + Math.max(0, colsUsed - 1) * gapX;
+  const maxH = (rowBottoms[rowBottoms.length - 1] || pad) + pad;
+  gridRows.forEach((rowNames, rIdx) => {
+    rowNames.forEach((n, cIdx) => {
+      const ent = entities.get(n);
+      const x = pad + cIdx * (boxW + gapX);
+      const y = rowTops[rIdx];
+      const h = boxHeight(ent);
+      pos.set(n, { x, y, w: boxW, h, cx: x + boxW / 2, cy: y + h / 2, col: cIdx, row: rIdx });
+    });
   });
 
-  const edgeSvg = rels
-    .map((r) => {
-      const a = pos.get(r.from);
-      const b = pos.get(r.to);
-      if (!a || !b) return '';
-      if (a === b) {
-        const sx = a.x + a.w;
-        const sy = a.cy - 10;
-        return `<path d="M ${sx} ${sy} h 28 v 24 h -28" fill="none" stroke="var(--sk-text-muted)" stroke-width="1.4"${r.dashed ? ' stroke-dasharray="4 3"' : ''} />${
-          r.label ? `<text x="${sx + 32}" y="${sy + 15}" font-size="10.5" fill="var(--sk-text-muted)">${esc(r.label)}</text>` : ''
-        }`;
-      }
-      const dx = b.cx - a.cx;
-      const dy = b.cy - a.cy;
-      const horiz = Math.abs(dx) >= Math.abs(dy);
-      const x1 = horiz ? (dx >= 0 ? a.x + a.w : a.x) : a.cx;
-      const y1 = horiz ? a.cy : (dy >= 0 ? a.y + a.h : a.y);
-      const x2 = horiz ? (dx >= 0 ? b.x : b.x + b.w) : b.cx;
-      const y2 = horiz ? b.cy : (dy >= 0 ? b.y : b.y + b.h);
-      const midX = (x1 + x2) / 2;
-      const midY = (y1 + y2) / 2;
-      const d = horiz ? `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}` : `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
-      const lbl = r.label
-        ? `<g><rect x="${midX - Math.min(68, r.label.length * 3.6 + 8)}" y="${midY - 9}" width="${Math.min(136, r.label.length * 7.2 + 16)}" height="18" rx="4" fill="var(--sk-sidebar-bg)" stroke="var(--sk-border-strong)" /><text x="${midX}" y="${midY + 3.5}" text-anchor="middle" font-size="10.5" fill="var(--sk-text-muted)">${esc(r.label)}</text></g>`
-        : '';
-      return `<path d="${d}" fill="none" stroke="var(--sk-text-muted)" stroke-width="1.5"${r.dashed ? ' stroke-dasharray="5 3"' : ''} marker-end="url(#sk-er-arrow)" />${lbl}`;
-    })
-    .join('');
+  // Allocate evenly spaced ports per box side & distinct routing lanes per corridor/gutter
+  const portAssignments = new Map(); // `${name}:${side}` -> array of rel indices
+  const addPort = (name, side, relIdx) => {
+    const k = `${name}:${side}`;
+    if (!portAssignments.has(k)) portAssignments.set(k, []);
+    portAssignments.get(k).push(relIdx);
+  };
+  const edgeMeta = rels.map((r, idx) => {
+    const a = pos.get(r.from);
+    const b = pos.get(r.to);
+    if (!a || !b || a === b) return { kind: a === b ? 'self' : 'none' };
+    if (a.row === b.row && Math.abs(a.col - b.col) === 1) {
+      const aLeft = a.col < b.col;
+      addPort(r.from, aLeft ? 'right' : 'left', idx);
+      addPort(r.to, aLeft ? 'left' : 'right', idx);
+      return { kind: 'horiz-adj', aSide: aLeft ? 'right' : 'left', bSide: aLeft ? 'left' : 'right' };
+    }
+    if (a.row === b.row) {
+      addPort(r.from, 'top', idx);
+      addPort(r.to, 'top', idx);
+      return { kind: 'horiz-skip', row: a.row };
+    }
+    const aAbove = a.row < b.row;
+    addPort(r.from, aAbove ? 'bottom' : 'top', idx);
+    addPort(r.to, aAbove ? 'top' : 'bottom', idx);
+    return {
+      kind: Math.abs(a.row - b.row) === 1 ? 'vert-adj' : 'vert-skip',
+      topNode: aAbove ? r.from : r.to,
+      botNode: aAbove ? r.to : r.from,
+      aSide: aAbove ? 'bottom' : 'top',
+      bSide: aAbove ? 'top' : 'bottom',
+    };
+  });
 
+  // Sort ports on top/bottom by partner X, and left/right by partner Y to avoid crossings at box edges
+  for (const [k, listIdx] of portAssignments.entries()) {
+    const [owner, side] = k.split(':');
+    listIdx.sort((i1, i2) => {
+      const r1 = rels[i1];
+      const r2 = rels[i2];
+      const other1 = pos.get(r1.from === owner ? r1.to : r1.from);
+      const other2 = pos.get(r2.from === owner ? r2.to : r2.from);
+      if (!other1 || !other2) return i1 - i2;
+      return side === 'top' || side === 'bottom' ? other1.cx - other2.cx : other1.cy - other2.cy;
+    });
+  }
+
+  const getPortCoord = (name, side, relIdx) => {
+    const p = pos.get(name);
+    const listIdx = portAssignments.get(`${name}:${side}`) || [relIdx];
+    const slot = Math.max(0, listIdx.indexOf(relIdx));
+    const count = listIdx.length;
+    const ratio = (slot + 1) / (count + 1);
+    if (side === 'top') return { x: p.x + 18 + (p.w - 36) * ratio, y: p.y };
+    if (side === 'bottom') return { x: p.x + 18 + (p.w - 36) * ratio, y: p.y + p.h };
+    if (side === 'left') return { x: p.x, y: p.y + headH + 14 + Math.max(20, p.h - headH - 28) * ratio };
+    return { x: p.x + p.w, y: p.y + headH + 14 + Math.max(20, p.h - headH - 28) * ratio };
+  };
+
+  // Lane counters so parallel segments in the same corridor or gutter stay separated
+  const horizLaneUsed = new Map();
+  const skipAboveUsed = new Map();
+  const gutterLaneUsed = new Map();
+  const selfBuckets = new Map();
+  for (const r of rels) {
+    if (r.from === r.to) {
+      if (!selfBuckets.has(r.from)) selfBuckets.set(r.from, []);
+      selfBuckets.get(r.from).push(r);
+    }
+  }
+
+  const markerFor = (card, isEnd) => {
+    const s = String(card || '');
+    if (s.includes('{') || s.includes('}')) return isEnd ? 'url(#sk-er-many)' : 'url(#sk-er-many-start)';
+    return 'url(#sk-er-one)';
+  };
+
+  const orthRounded = (pts, rad = 8) => {
+    if (pts.length < 2) return '';
+    let d = `M ${pts[0].x} ${pts[0].y}`;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = pts[i - 1];
+      const cur = pts[i];
+      const next = pts[i + 1];
+      const dx1 = cur.x - prev.x;
+      const dy1 = cur.y - prev.y;
+      const dx2 = next.x - cur.x;
+      const dy2 = next.y - cur.y;
+      const len1 = Math.hypot(dx1, dy1);
+      const len2 = Math.hypot(dx2, dy2);
+      const r = Math.min(rad, len1 / 2, len2 / 2);
+      if (r < 1) {
+        d += ` L ${cur.x} ${cur.y}`;
+        continue;
+      }
+      const ax = cur.x - (dx1 / len1) * r;
+      const ay = cur.y - (dy1 / len1) * r;
+      const bx = cur.x + (dx2 / len2) * r;
+      const by = cur.y + (dy2 / len2) * r;
+      d += ` L ${ax} ${ay} Q ${cur.x} ${cur.y}, ${bx} ${by}`;
+    }
+    const last = pts[pts.length - 1];
+    d += ` L ${last.x} ${last.y}`;
+    return d;
+  };
+
+  const allBoxes = [...pos.values()];
+  const placedLabels = [];
+  const rectsOverlap = (r1, r2, margin = 4) =>
+    r1.x - margin < r2.x + r2.w &&
+    r1.x + r1.w + margin > r2.x &&
+    r1.y - margin < r2.y + r2.h &&
+    r1.y + r1.h + margin > r2.y;
+
+  const pickLabelSpot = (candidates, text) => {
+    if (!text) return null;
+    const lblText = text.length > 22 ? `${text.slice(0, 21)}…` : text;
+    const w = Math.min(148, lblText.length * 6.5 + 14);
+    const h = 18;
+    let best = null;
+    let bestScore = Infinity;
+    for (const c of candidates) {
+      for (const dy of [0, -16, 16, -32, 32]) {
+        const rect = { x: c.x - w / 2, y: c.y + dy - h / 2, w, h };
+        let hits = 0;
+        for (const b of allBoxes) if (rectsOverlap(rect, b, 4)) hits += 10;
+        for (const l of placedLabels) if (rectsOverlap(rect, l, 4)) hits += 3;
+        if (hits === 0) {
+          placedLabels.push(rect);
+          return { x: c.x, y: c.y + dy, w, h, lblText };
+        }
+        if (hits < bestScore) {
+          bestScore = hits;
+          best = { x: c.x, y: c.y + dy, w, h, lblText, rect };
+        }
+      }
+    }
+    if (best?.rect) placedLabels.push(best.rect);
+    return best;
+  };
+
+  let extraRight = 0;
+  let minYShift = 0;
+  const edgePaths = [];
+  const edgeLabels = [];
+
+  rels.forEach((r, idx) => {
+    const a = pos.get(r.from);
+    const b = pos.get(r.to);
+    if (!a || !b) return;
+    const meta = edgeMeta[idx];
+
+    if (meta.kind === 'self') {
+      const siblings = selfBuckets.get(r.from) || [r];
+      const sIdx = siblings.indexOf(r);
+      const sx = a.x + a.w;
+      const sy = Math.min(a.y + a.h - 24, a.y + headH + 10 + sIdx * 24);
+      const loopW = 28 + sIdx * 12;
+      if (a.col === colsUsed - 1) extraRight = Math.max(extraRight, loopW + 100);
+      edgePaths.push(
+        `<g class="erd-edge" data-erd-edge="${esc(r.from)}" data-erd-edge-to="${esc(r.to)}"><path d="M ${sx} ${sy} h ${loopW} v 20 h -${loopW}" fill="none" stroke="var(--sk-text-muted)" stroke-width="1.4"${r.dashed ? ' stroke-dasharray="4 3"' : ''} marker-end="${markerFor(r.rightCard, true)}" /></g>`,
+      );
+      if (r.label) {
+        const spot = pickLabelSpot([{ x: sx + loopW + 46, y: sy + 10 }], r.label);
+        if (spot) {
+          edgeLabels.push(
+            `<g class="erd-edge" data-erd-edge="${esc(r.from)}" data-erd-edge-to="${esc(r.to)}"><rect x="${spot.x - spot.w / 2}" y="${spot.y - spot.h / 2}" width="${spot.w}" height="${spot.h}" rx="4" fill="var(--sk-sidebar-bg)" stroke="var(--sk-border-strong)" /><text x="${spot.x}" y="${spot.y + 3.5}" text-anchor="middle" font-size="10" fill="var(--sk-text-muted)">${esc(spot.lblText)}</text></g>`,
+          );
+        }
+      }
+      return;
+    }
+
+    const p1 = getPortCoord(r.from, meta.aSide, idx);
+    const p2 = getPortCoord(r.to, meta.bSide, idx);
+    let pts;
+    let labelCands = [];
+
+    if (meta.kind === 'horiz-adj') {
+      const midX = (p1.x + p2.x) / 2;
+      pts = [p1, { x: midX, y: p1.y }, { x: midX, y: p2.y }, p2];
+      labelCands = [
+        { x: midX, y: (p1.y + p2.y) / 2 },
+        { x: (p1.x + midX) / 2, y: p1.y },
+        { x: (midX + p2.x) / 2, y: p2.y },
+      ];
+    } else if (meta.kind === 'horiz-skip') {
+      const slot = skipAboveUsed.get(meta.row) || 0;
+      skipAboveUsed.set(meta.row, slot + 1);
+      const laneY = a.y - 22 - slot * 20;
+      if (laneY < 16) minYShift = Math.max(minYShift, 20 - laneY);
+      pts = [p1, { x: p1.x, y: laneY }, { x: p2.x, y: laneY }, p2];
+      labelCands = [
+        { x: (p1.x + p2.x) / 2, y: laneY },
+        { x: p1.x + (p2.x - p1.x) * 0.35, y: laneY },
+        { x: p1.x + (p2.x - p1.x) * 0.65, y: laneY },
+      ];
+    } else if (meta.kind === 'vert-adj') {
+      const topRow = Math.min(a.row, b.row);
+      const corrTop = rowBottoms[topRow];
+      const corrBot = rowTops[topRow + 1];
+      const laneIdx = horizLaneUsed.get(topRow) || 0;
+      horizLaneUsed.set(topRow, laneIdx + 1);
+      const totalInCorr = Math.max(1, corridorTraffic[topRow] || 1);
+      const laneY = corrTop + 18 + ((corrBot - corrTop - 36) * (laneIdx + 0.5)) / totalInCorr;
+      pts = [p1, { x: p1.x, y: laneY }, { x: p2.x, y: laneY }, p2];
+      labelCands = [
+        { x: (p1.x + p2.x) / 2, y: laneY },
+        { x: p1.x + (p2.x - p1.x) * 0.3, y: laneY },
+        { x: p1.x + (p2.x - p1.x) * 0.7, y: laneY },
+        { x: p1.x, y: (p1.y + laneY) / 2 },
+      ];
+    } else {
+      // vert-skip: route cleanly through a vertical column gutter between intermediate rows
+      const topPos = pos.get(meta.topNode);
+      const botPos = pos.get(meta.botNode);
+      const topRow = topPos.row;
+      const botRow = botPos.row;
+      const topSlot = horizLaneUsed.get(topRow) || 0;
+      horizLaneUsed.set(topRow, topSlot + 1);
+      const botSlot = horizLaneUsed.get(botRow - 1) || 0;
+      horizLaneUsed.set(botRow - 1, botSlot + 1);
+      const corrTop = rowBottoms[topRow];
+      const corrBot = rowTops[topRow + 1];
+      const topTotal = Math.max(1, corridorTraffic[topRow] || 1);
+      const yOut = corrTop + 18 + ((corrBot - corrTop - 36) * ((topSlot % topTotal) + 0.5)) / topTotal;
+
+      const botCorrTop = rowBottoms[botRow - 1];
+      const botCorrBot = rowTops[botRow];
+      const botTotal = Math.max(1, corridorTraffic[botRow - 1] || 1);
+      const yIn = botCorrTop + 18 + ((botCorrBot - botCorrTop - 36) * ((botSlot % botTotal) + 0.5)) / botTotal;
+
+      let gutterX;
+      if (colsUsed <= 1) {
+        gutterX = pad + boxW + 32 + (gutterLaneUsed.get(0) || 0) * 16;
+        gutterLaneUsed.set(0, (gutterLaneUsed.get(0) || 0) + 1);
+        extraRight = Math.max(extraRight, gutterX - (pad + boxW) + 84);
+      } else {
+        const avgCol = (topPos.col + botPos.col) / 2;
+        const gutterCol = Math.max(0, Math.min(colsUsed - 2, Math.floor(avgCol)));
+        const gSlot = gutterLaneUsed.get(gutterCol) || 0;
+        gutterLaneUsed.set(gutterCol, gSlot + 1);
+        const gutterCenter = pad + (gutterCol + 1) * boxW + gutterCol * gapX + gapX / 2;
+        const gutterOffset = ((gSlot % 5) - 2) * 18;
+        gutterX = gutterCenter + gutterOffset;
+      }
+
+      pts = [
+        p1,
+        { x: p1.x, y: yOut },
+        { x: gutterX, y: yOut },
+        { x: gutterX, y: yIn },
+        { x: p2.x, y: yIn },
+        p2,
+      ];
+      labelCands = [
+        { x: gutterX, y: (yOut + yIn) / 2 },
+        { x: gutterX, y: yOut + (yIn - yOut) * 0.3 },
+        { x: gutterX, y: yOut + (yIn - yOut) * 0.7 },
+        { x: (p1.x + gutterX) / 2, y: yOut },
+      ];
+    }
+
+    const d = orthRounded(pts, 8);
+    edgePaths.push(
+      `<g class="erd-edge" data-erd-edge="${esc(r.from)}" data-erd-edge-to="${esc(r.to)}"><path d="${d}" fill="none" stroke="var(--sk-text-muted)" stroke-width="1.4"${r.dashed ? ' stroke-dasharray="5 3"' : ''} marker-start="${markerFor(r.leftCard, false)}" marker-end="${markerFor(r.rightCard, true)}" /></g>`,
+    );
+    if (r.label) {
+      const spot = pickLabelSpot(labelCands, r.label);
+      if (spot) {
+        edgeLabels.push(
+          `<g class="erd-edge" data-erd-edge="${esc(r.from)}" data-erd-edge-to="${esc(r.to)}"><rect x="${spot.x - spot.w / 2}" y="${spot.y - spot.h / 2}" width="${spot.w}" height="${spot.h}" rx="4" fill="var(--sk-sidebar-bg)" stroke="var(--sk-border-strong)" /><text x="${spot.x}" y="${spot.y + 3.5}" text-anchor="middle" font-size="10" fill="var(--sk-text-muted)">${esc(spot.lblText)}</text></g>`,
+        );
+      }
+    }
+  });
+
+  const edgePathsSvg = edgePaths.join('');
+  const edgeLabelsSvg = edgeLabels.join('');
+
+  maxW += extraRight;
+  const vbY = -minYShift;
+  const vbH = maxH + minYShift;
+
+  const list = [...pos.keys()].map((n) => entities.get(n));
   const boxSvg = list
     .map((ent) => {
       const p = pos.get(ent.name);
-      const shown = ent.attrs.slice(0, 12);
+      const shown = ent.attrs.slice(0, MAX_ATTRS);
       const rows = shown.length
         ? shown
             .map((a, idx) => {
               const ry = p.y + headH + 17 + idx * rowH;
               const badge = a.key ? `${a.key} ` : '';
               const label = `${badge}${a.name}`;
-              const trimmed = label.length > 18 ? `${label.slice(0, 17)}…` : label;
-              const typeTrim = a.type.length > 10 ? `${a.type.slice(0, 9)}…` : a.type;
-              return `<text x="${p.x + 10}" y="${ry}" font-size="11" fill="${a.key === 'PK' ? 'var(--sk-focus)' : 'var(--sk-text)'}">${esc(trimmed)}</text><text x="${p.x + p.w - 10}" y="${ry}" text-anchor="end" font-size="10.5" fill="var(--sk-text-muted)">${esc(typeTrim)}</text>`;
+              const trimmed = label.length > 21 ? `${label.slice(0, 20)}…` : label;
+              const typeTrim = a.type.length > 12 ? `${a.type.slice(0, 11)}…` : a.type;
+              const color = a.key === 'PK' ? 'var(--sk-focus)' : a.key === 'FK' ? 'var(--sk-diff-hunk-fg, var(--sk-text-bright))' : 'var(--sk-text)';
+              return `<text x="${p.x + 10}" y="${ry}" font-size="11" fill="${color}">${esc(trimmed)}</text><text x="${p.x + p.w - 10}" y="${ry}" text-anchor="end" font-size="10.5" fill="var(--sk-text-muted)">${esc(typeTrim)}</text>`;
             })
             .join('')
         : `<text x="${p.x + 10}" y="${p.y + headH + 17}" font-size="10.5" fill="var(--sk-text-muted)">(no columns)</text>`;
-      return `<g>
+      const moreRow =
+        ent.attrs.length > MAX_ATTRS
+          ? `<text x="${p.cx}" y="${p.y + headH + 17 + MAX_ATTRS * rowH}" text-anchor="middle" font-size="10" fill="var(--sk-text-muted)">+${ent.attrs.length - MAX_ATTRS} more columns</text>`
+          : '';
+      return `<g data-erd-table="${esc(ent.name)}">
         <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="5" fill="var(--sk-sidebar-bg)" stroke="var(--sk-border-strong)" stroke-width="1.4" />
         <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${headH}" rx="5" fill="var(--sk-editor-bg)" stroke="var(--sk-border-strong)" stroke-width="1" />
-        <text x="${p.cx}" y="${p.y + 18}" text-anchor="middle" font-size="12" font-weight="600" fill="var(--sk-text-bright)">${esc(ent.name.slice(0, 24))}</text>
-        ${rows}
+        <text x="${p.cx}" y="${p.y + 18}" text-anchor="middle" font-size="12" font-weight="600" fill="var(--sk-text-bright)">${esc(ent.name.slice(0, 28))}</text>
+        ${rows}${moreRow}
       </g>`;
     })
     .join('');
 
-  return `<svg class="mmd-svg" viewBox="0 0 ${maxW} ${maxH}" width="${maxW}" height="${maxH}" role="img" aria-label="Mermaid entity relationship diagram">
-    <defs><marker id="sk-er-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sk-text-muted)" /></marker></defs>
-    ${edgeSvg}${boxSvg}
+  return `<svg class="mmd-svg" viewBox="0 ${vbY} ${maxW} ${vbH}" width="${maxW}" height="${vbH}" role="img" aria-label="Mermaid entity relationship diagram">
+    <defs>
+      <marker id="sk-er-one" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 6 1 L 6 9" stroke="var(--sk-text-muted)" stroke-width="1.5" fill="none" />
+      </marker>
+      <marker id="sk-er-many" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="8" markerHeight="8" orient="auto">
+        <path d="M 1 6 L 10 2 M 1 6 L 10 6 M 1 6 L 10 10" stroke="var(--sk-text-muted)" stroke-width="1.4" fill="none" />
+      </marker>
+      <marker id="sk-er-many-start" viewBox="0 0 12 12" refX="2" refY="6" markerWidth="8" markerHeight="8" orient="auto">
+        <path d="M 11 6 L 2 2 M 11 6 L 2 6 M 11 6 L 2 10" stroke="var(--sk-text-muted)" stroke-width="1.4" fill="none" />
+      </marker>
+    </defs>
+    ${edgePathsSvg}${boxSvg}${edgeLabelsSvg}
   </svg>`;
 }
 
@@ -1267,7 +1685,7 @@ export function renderRichPreviewBody(activeTab, body, { openExternalUrl, openWi
           </div>
         </div>
         <div class="rich-media-stage bg-${esc(ps.bg)} scroller">
-          <img id="richPreviewImg" src="${esc(imgSrc)}" alt="${esc(activeTab.name)}" style="transform:scale(${ps.zoom});transform-origin:center center" />
+          <img id="richPreviewImg" draggable="false" src="${esc(imgSrc)}" alt="${esc(activeTab.name)}" style="transform:scale(${ps.zoom});transform-origin:center center" />
           <div id="richImgErr" class="rich-media-fallback" hidden>Unable to load image preview${activeTab.remote ? ' (SFTP connection may have closed).' : '.'}</div>
         </div>
       </div>
