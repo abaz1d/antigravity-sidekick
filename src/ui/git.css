@@ -4,25 +4,26 @@
    ========================================================================== */
 
 :root {
-  --sk-dv-del-line: rgba(255, 0, 0, 0.12);
-  --sk-dv-add-line: rgba(155, 185, 85, 0.14);
-  --sk-dv-del-char: rgba(255, 0, 0, 0.3);
-  --sk-dv-add-char: rgba(156, 204, 44, 0.3);
-  --sk-dv-empty: repeating-linear-gradient(-45deg, transparent 0 4px, rgba(204, 204, 204, 0.07) 4px 6px);
-  --sk-qd-add: #2ea043;
-  --sk-qd-mod: #0078d4;
-  --sk-qd-del: #f85149;
+  --sk-dv-del-line: rgba(248, 113, 113, 0.13);
+  --sk-dv-add-line: rgba(52, 211, 153, 0.13);
+  --sk-dv-del-char: rgba(248, 113, 113, 0.28);
+  --sk-dv-add-char: rgba(52, 211, 153, 0.28);
+  --sk-dv-empty: repeating-linear-gradient(-45deg, transparent 0 4px, rgba(148, 163, 184, 0.08) 4px 6px);
+  --sk-qd-add: #34d399;
+  --sk-qd-mod: #3b82f6;
+  --sk-qd-del: #f87171;
 }
 
-:root[data-theme="light"] {
-  --sk-dv-del-line: rgba(255, 0, 0, 0.1);
-  --sk-dv-add-line: rgba(155, 185, 85, 0.2);
-  --sk-dv-del-char: rgba(255, 0, 0, 0.22);
-  --sk-dv-add-char: rgba(156, 204, 44, 0.4);
-  --sk-dv-empty: repeating-linear-gradient(-45deg, transparent 0 4px, rgba(34, 34, 34, 0.07) 4px 6px);
-  --sk-qd-add: #2ea043;
-  --sk-qd-mod: #005fb8;
-  --sk-qd-del: #e51400;
+:root[data-theme="light"],
+:root[data-theme-mode="light"] {
+  --sk-dv-del-line: rgba(220, 38, 38, 0.10);
+  --sk-dv-add-line: rgba(21, 128, 61, 0.12);
+  --sk-dv-del-char: rgba(220, 38, 38, 0.22);
+  --sk-dv-add-char: rgba(21, 128, 61, 0.26);
+  --sk-dv-empty: repeating-linear-gradient(-45deg, transparent 0 4px, rgba(15, 23, 42, 0.06) 4px 6px);
+  --sk-qd-add: #15803d;
+  --sk-qd-mod: #2563eb;
+  --sk-qd-del: #dc2626;
 }
 
 /* ---- Diff editor ------------------------------------------------------------ */
@@ -36,9 +37,10 @@
 .dv-toolbar {
   display: flex;
   align-items: center;
-  gap: 2px;
-  height: 28px;
-  padding: 0 8px;
+  gap: 4px;
+  height: 32px;
+  padding: 0 10px;
+  background: var(--sk-tabbar-bg);
   border-bottom: 1px solid var(--sk-border);
   flex-shrink: 0;
   font-size: 12px;
@@ -157,7 +159,7 @@
 }
 
 .dv-row.dv-focus .dv-num {
-  box-shadow: inset 2px 0 0 var(--sk-focus-border, #0078d4);
+  box-shadow: inset 2px 0 0 var(--sk-focus);
 }
 
 /* Horizontal scroll slides .dv-text left via transform: keep the gutter on top so code never runs under the numbers */
@@ -331,9 +333,9 @@
 .scm-graph-search input {
   width: 100%;
   height: 24px;
-  padding: 0 6px;
+  padding: 0 8px;
   border: 1px solid var(--sk-input-border, var(--sk-border));
-  border-radius: 2px;
+  border-radius: 5px;
   background: var(--sk-input-bg);
   color: var(--sk-text-bright);
   font: inherit;
@@ -342,7 +344,7 @@
 }
 
 .scm-graph-search input:focus {
-  border-color: var(--sk-focus-border, #0078d4);
+  border-color: var(--sk-focus);
 }
 
 .scm-graph-more {
