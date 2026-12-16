@@ -9462,6 +9462,9 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 /* ---- Editable split plan ---- */
 .scm-plan-list {
   max-height: min(70vh, 640px);
+  /* Bleed horizontally across .inline-confirm's 10px padding so the scrollbar hugs the card's right border */
+  margin: 0 -10px;
+  padding: 0 10px;
 }
 
 .scm-plan-hint {
