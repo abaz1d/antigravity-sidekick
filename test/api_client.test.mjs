@@ -11,15 +11,19 @@ import {
   ApiCollectionStore,
   ApiHistoryStore,
   WsClientManager,
+  clearRuntimeVars,
   deleteRequestFromWorkspace,
   deleteWorkspaceEnvironment,
+  duplicateWorkspaceRequest,
   executeApiRequest,
   getWorkspaceEnvironment,
   getWorkspaceRequest,
   importCollectionFolderToWorkspace,
   importIntoWorkspace,
   interpolateVars,
+  listRuntimeVars,
   listWorkspaceCollections,
+  moveWorkspaceRequest,
   parseBru,
   parseBruEnv,
   parseCurl,
@@ -27,12 +31,16 @@ import {
   parseOpenCollectionEnv,
   parseOpenCollectionRequest,
   parsePostmanCollection,
+  renameWorkspaceRequest,
   saveRequestToWorkspace,
   saveWorkspaceEnvironment,
   serializeBru,
   serializeOpenCollectionRequest,
   toCurl,
+  createWorkspaceFolder,
+  runWorkspaceRequests,
 } from '../src/api_client.mjs';
+import { interpretScript } from '../src/bru_script.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(__dirname, '..');
@@ -982,6 +990,563 @@ test('WsClientManager enforces restrictSecretsToKnownHosts on connect and send',
   } finally {
     wsManager.disposeAll();
     await new Promise((r) => wss.close(r));
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+const BRUNO_FULL = `meta {
+  name: Login
+  type: graphql
+  seq: 2
+  tags: [
+    smoke
+    auth
+  ]
+}
+
+post {
+  url: {{base}}/login
+  body: json
+  auth: oauth2
+}
+
+headers {
+  Accept: application/json
+}
+
+auth:oauth2 {
+  grant_type: client_credentials
+  access_token_url: {{base}}/token
+}
+
+body:json {
+  {"user": "a"}
+}
+
+body:text {
+  stale text body
+}
+
+vars:pre-request {
+  tenant: acme
+}
+
+vars:post-response {
+  token: res.body.token
+}
+
+assert {
+  res.status: eq 200
+}
+
+script:pre-request {
+  if (bru.getEnvVar('x')) {
+    bru.setVar('y', 1);
+  }
+}
+
+tests {
+  test("ok", function () {
+    expect(res.status).to.equal(200);
+  });
+}
+
+docs {
+  # Login
+}
+
+settings {
+  encodeUrl: true
+}
+`;
+
+const BRUNO_KEPT_FRAGMENTS = [
+  'type: graphql',
+  'tags: [',
+  '    smoke',
+  'auth: oauth2',
+  'auth:oauth2 {',
+  'access_token_url: {{base}}/token',
+  'body:text {',
+  'stale text body',
+  'vars:pre-request {',
+  'tenant: acme',
+  'vars:post-response {',
+  'token: res.body.token',
+  'assert {',
+  'res.status: eq 200',
+  'script:pre-request {',
+  "  if (bru.getEnvVar('x')) {",
+  "    bru.setVar('y', 1);",
+  'tests {',
+  '    expect(res.status).to.equal(200);',
+  'settings {',
+  'encodeUrl: true',
+];
+
+test('saving a .bru request from the editor keeps scripts, vars, asserts, tests, settings and other auth blocks', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-keep-'));
+  try {
+    mkdirSync(join(ws, '.sidekick', 'api'), { recursive: true });
+    writeFileSync(join(ws, '.sidekick', 'api', 'Login.bru'), BRUNO_FULL);
+
+    // Script braces on their own line must not cut the block short
+    const parsed = parseBru(BRUNO_FULL, 'Login');
+    assert.equal(parsed.body.mode, 'json');
+    assert.equal(parsed.body.raw, '{"user": "a"}');
+    assert.equal(parsed.docs, '# Login');
+
+    // The editor only ever sees plain JSON (no hidden blocks), edits the url and saves back
+    const fromEditor = JSON.parse(JSON.stringify(getWorkspaceRequest(ws, '.sidekick/api/Login.bru')));
+    assert.equal(fromEditor.preserve, undefined);
+    fromEditor.url = '{{base}}/v2/login';
+    const saved = saveRequestToWorkspace(ws, fromEditor, { targetRelPath: '.sidekick/api/Login.bru' });
+    const onDisk = readFileSync(join(ws, saved.relPath), 'utf8');
+
+    assert.ok(onDisk.includes('url: {{base}}/v2/login'));
+    for (const fragment of BRUNO_KEPT_FRAGMENTS) {
+      assert.ok(onDisk.includes(fragment), `missing after save: ${fragment}`);
+    }
+    assert.ok(onDisk.includes('body:json {'));
+    assert.ok(onDisk.includes('# Login'));
+
+    // Saving again changes nothing further
+    const again = saveRequestToWorkspace(ws, JSON.parse(JSON.stringify(getWorkspaceRequest(ws, saved.relPath))), {
+      targetRelPath: saved.relPath,
+    });
+    assert.equal(readFileSync(join(ws, again.relPath), 'utf8'), onDisk);
+
+    // Choosing a modeled auth type retires the old oauth2 block
+    const toBearer = JSON.parse(JSON.stringify(getWorkspaceRequest(ws, saved.relPath)));
+    toBearer.auth = { type: 'bearer', token: 'abc' };
+    saveRequestToWorkspace(ws, toBearer, { targetRelPath: saved.relPath });
+    const afterBearer = readFileSync(join(ws, saved.relPath), 'utf8');
+    assert.ok(afterBearer.includes('auth: bearer'));
+    assert.ok(afterBearer.includes('auth:bearer {'));
+    assert.ok(!afterBearer.includes('oauth2'));
+    assert.ok(afterBearer.includes('script:pre-request {'));
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('unmodeled .bru blocks are never accepted from request JSON and never leak across files', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-keep-'));
+  try {
+    mkdirSync(join(ws, '.sidekick', 'api'), { recursive: true });
+    writeFileSync(join(ws, '.sidekick', 'api', 'Login.bru'), BRUNO_FULL);
+
+    // Forged payload from the UI or an agent: raw blocks are ignored
+    const forged = saveRequestToWorkspace(ws, {
+      name: 'Forged',
+      method: 'GET',
+      url: 'http://127.0.0.1/x',
+      preserve: { blocks: [{ name: 'script:pre-request', raw: 'script:pre-request {\n  evil()\n}' }] },
+    });
+    assert.ok(!readFileSync(join(ws, forged.relPath), 'utf8').includes('evil()'));
+
+    // Saving a new request under the same name without a target is a clean overwrite
+    const fresh = saveRequestToWorkspace(ws, { name: 'Login', method: 'GET', url: 'http://127.0.0.1/y' });
+    const freshText = readFileSync(join(ws, fresh.relPath), 'utf8');
+    assert.ok(!freshText.includes('script:pre-request'));
+    assert.ok(!freshText.includes('oauth2'));
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('importing a .bru request keeps its extra blocks, inactive bodies and xml/graphql body kind', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-keep-'));
+  try {
+    const imported = importIntoWorkspace(ws, { format: 'bru', rawText: BRUNO_FULL, fileName: 'Login.bru' });
+    const onDisk = readFileSync(join(ws, imported.savedRelPath), 'utf8');
+    for (const fragment of BRUNO_KEPT_FRAGMENTS) {
+      assert.ok(onDisk.includes(fragment), `missing after import: ${fragment}`);
+    }
+
+    const xml = `meta {\n  name: Soap\n  type: http\n  seq: 1\n}\n\npost {\n  url: http://127.0.0.1/soap\n  body: xml\n  auth: none\n}\n\nbody:xml {\n  <a>{{x}}</a>\n}\n`;
+    const parsedXml = parseBru(xml, 'Soap');
+    assert.equal(parsedXml.body.mode, 'text');
+    assert.equal(parsedXml.body.raw, '<a>{{x}}</a>');
+    const outXml = serializeBru(parsedXml);
+    assert.ok(outXml.includes('body: xml'));
+    assert.ok(outXml.includes('body:xml {'));
+    assert.ok(!outXml.includes('body:text {'));
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('vars:pre-request, vars:post-response and assert round-trip through .bru', () => {
+  const text = `meta {
+  name: Login
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{base}}/login
+  body: none
+  auth: none
+}
+
+vars:pre-request {
+  tenant: acme
+  ~off: 1
+}
+
+vars:post-response {
+  token: res.body.token
+}
+
+assert {
+  res.status: eq 200
+  ~res.body.id: isDefined
+}
+`;
+  const parsed = parseBru(text, 'Login');
+  assert.deepEqual(parsed.vars.pre.map((v) => [v.key, v.value, v.enabled]), [
+    ['tenant', 'acme', true],
+    ['off', '1', false],
+  ]);
+  assert.deepEqual(parsed.vars.post.map((v) => [v.key, v.value]), [['token', 'res.body.token']]);
+  assert.deepEqual(parsed.assertions.map((v) => [v.key, v.value, v.enabled]), [
+    ['res.status', 'eq 200', true],
+    ['res.body.id', 'isDefined', false],
+  ]);
+  const out = serializeBru(parsed);
+  assert.ok(out.includes('vars:pre-request {\n  tenant: acme\n  ~off: 1\n}'));
+  assert.ok(out.includes('vars:post-response {\n  token: res.body.token\n}'));
+  assert.ok(out.includes('assert {\n  res.status: eq 200\n  ~res.body.id: isDefined\n}'));
+  assert.equal(out.match(/vars:post-response/g).length, 1);
+  assert.deepEqual(parseBru(out, 'Login').assertions, parsed.assertions);
+});
+
+test('post-response vars feed later requests, assertions report pass/fail, secrets stay off untrusted hosts', async () => {
+  const srv = await startEchoServer();
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-checks-'));
+  try {
+    writeFileSync(join(ws, '.env'), `host=${srv.url}\n`);
+    clearRuntimeVars(ws);
+    const first = await executeApiRequest(
+      {
+        name: 'Token',
+        method: 'GET',
+        url: '{{host}}/tok',
+        vars: {
+          post: [
+            { key: 'api_token', value: 'res.body.method', enabled: true },
+            { key: 'last_url', value: 'res.body.url', enabled: true },
+            { key: 'missing', value: 'res.body.nope', enabled: true },
+            { key: 'literal', value: 'v-{{host}}', enabled: true },
+          ],
+        },
+        assertions: [
+          { key: 'res.status', value: 'eq 200', enabled: true },
+          { key: 'res.status', value: 'eq 201', enabled: true },
+          { key: 'res.status', value: 'in [200, 204]', enabled: true },
+          { key: 'res.status', value: 'gte 300', enabled: false },
+          { key: 'res.body.method', value: 'matches ^G', enabled: true },
+          { key: 'res.body.url', value: 'contains /tok', enabled: true },
+          { key: "res.headers['X-Echo-Server']", value: 'eq sidekick', enabled: true },
+          { key: 'res.body.nope', value: 'isUndefined', enabled: true },
+          { key: 'res.responseTime', value: 'lt 5000', enabled: true },
+          { key: 'res.body.method', value: 'eq {{last_url}}', enabled: true },
+          { key: 'res.status', value: 'bogus 1', enabled: true },
+          { key: 'process.exit()', value: 'eq 1', enabled: true },
+        ],
+      },
+      { workspace: ws },
+    );
+    const byIdx = first.assertions.map((a) => a.passed);
+    assert.deepEqual(byIdx, [true, false, true, true, true, true, true, true, false, false, false]);
+    assert.match(first.assertions[11 - 1].error, /Only res/);
+    assert.match(first.assertions[10 - 1].error, /Unknown operator/);
+    assert.deepEqual(first.varsSet.map((v) => v.key), ['api_token', 'last_url', 'literal']);
+    assert.equal(first.varsSet[0].value, '••••', 'token-like names are masked in results');
+    assert.equal(first.varErrors[0].key, 'missing');
+    assert.equal(listRuntimeVars(ws).find((v) => v.key === 'api_token').value, '••••');
+
+    // The captured value is used by the next request
+    const second = await executeApiRequest(
+      { method: 'GET', url: '{{host}}/next', headers: [{ key: 'X-Custom', value: '{{api_token}}', enabled: true }] },
+      { workspace: ws },
+    );
+    assert.equal(JSON.parse(second.bodyText).custom, 'GET');
+    assert.equal(second.assertions, undefined, 'no checks configured means no extra fields');
+
+    // Agent requests treat captured values as secrets: not allowed on a host the workspace never used
+    await assert.rejects(
+      () =>
+        executeApiRequest(
+          { method: 'GET', url: 'http://untrusted.example.invalid/x', headers: [{ key: 'X-Custom', value: '{{api_token}}', enabled: true }] },
+          { workspace: ws, restrictSecretsToKnownHosts: true },
+        ),
+      /Refusing to send secret/,
+    );
+
+    clearRuntimeVars(ws);
+    const third = await executeApiRequest(
+      { method: 'GET', url: '{{host}}/next', headers: [{ key: 'X-Custom', value: '{{api_token}}', enabled: true }] },
+      { workspace: ws },
+    );
+    assert.equal(JSON.parse(third.bodyText).custom, '{{api_token}}');
+  } finally {
+    clearRuntimeVars(ws);
+    await srv.close();
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('requests inherit headers and vars from collection.bru and folder.bru; inner levels and the request win', async () => {
+  const srv = await startEchoServer();
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-inherit-'));
+  try {
+    writeFileSync(join(ws, '.env'), `host=${srv.url}\n`);
+    const api = join(ws, '.sidekick', 'api');
+    mkdirSync(join(api, 'Core'), { recursive: true });
+    writeFileSync(
+      join(api, 'collection.bru'),
+      'meta {\n  name: Root\n}\n\nheaders {\n  X-Custom: from-collection\n  Authorization: Bearer root-secret\n}\n\nvars:pre-request {\n  who: collection\n}\n',
+    );
+    writeFileSync(join(api, 'Core', 'folder.bru'), 'meta {\n  name: Core\n}\n\nvars:pre-request {\n  who: folder\n}\n');
+    writeFileSync(
+      join(api, 'Core', 'Ping.bru'),
+      'meta {\n  name: Ping\n  type: http\n  seq: 1\n}\n\nget {\n  url: {{host}}/ping?who={{who}}\n  body: none\n  auth: none\n}\n',
+    );
+
+    const loaded = getWorkspaceRequest(ws, '.sidekick/api/Core/Ping.bru');
+    assert.deepEqual(loaded.inherited.headers.map((h) => [h.key, h.from]), [
+      ['X-Custom', 'Root'],
+      ['Authorization', 'Root'],
+    ]);
+    assert.ok(!JSON.stringify(loaded.inherited).includes('root-secret'), 'inherited header values never reach the UI');
+
+    const res = await executeApiRequest(loaded, { workspace: ws });
+    const echoed = JSON.parse(res.bodyText);
+    assert.equal(echoed.custom, 'from-collection');
+    assert.equal(echoed.auth, 'Bearer root-secret');
+    assert.equal(echoed.url, '/ping?who=folder');
+
+    const own = await executeApiRequest(
+      {
+        ...loaded,
+        headers: [{ key: 'x-custom', value: 'from-request', enabled: true }],
+        vars: { pre: [{ key: 'who', value: 'request', enabled: true }], post: [] },
+      },
+      { workspace: ws },
+    );
+    const echoedOwn = JSON.parse(own.bodyText);
+    assert.equal(echoedOwn.custom, 'from-request');
+    assert.equal(echoedOwn.url, '/ping?who=request');
+  } finally {
+    await srv.close();
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('rename, duplicate and move only touch name / seq and keep the rest of the .bru file', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-organize-'));
+  try {
+    const dir = join(ws, '.sidekick', 'api', 'Core');
+    mkdirSync(dir, { recursive: true });
+    const make = (name, seq, extra = '') =>
+      `meta {\n  name: ${name}\n  type: http\n  seq: ${seq}\n}\n\nget {\n  url: http://127.0.0.1/${name}\n  body: none\n  auth: none\n}\n${extra}`;
+    const script = "\nscript:pre-request {\n  if (x) {\n    bru.setVar('a', 1);\n  }\n}\n";
+    writeFileSync(join(dir, 'Alpha.bru'), make('Alpha', 1));
+    writeFileSync(join(dir, 'Beta.bru'), make('Beta', 2, script));
+    writeFileSync(join(dir, 'Gamma.bru'), make('Gamma', 3));
+    const rel = (n) => `.sidekick/api/Core/${n}.bru`;
+
+    const renamed = renameWorkspaceRequest(ws, rel('Beta'), 'Beta Two');
+    assert.equal(renamed.relPath, rel('Beta Two'));
+    assert.equal(existsSync(join(dir, 'Beta.bru')), false);
+    assert.equal(
+      readFileSync(join(dir, 'Beta Two.bru'), 'utf8'),
+      make('Beta Two', 2, script).replace('url: http://127.0.0.1/Beta Two', 'url: http://127.0.0.1/Beta'),
+    );
+    assert.throws(() => renameWorkspaceRequest(ws, rel('Gamma'), 'Alpha'), /already exists/);
+    assert.throws(() => renameWorkspaceRequest(ws, rel('Gamma'), '   '), /name is required/);
+    assert.throws(() => renameWorkspaceRequest(ws, '../outside.bru', 'x'), /escapes workspace|\.bru|not found|ENOENT/i);
+
+    const copy = duplicateWorkspaceRequest(ws, rel('Beta Two'));
+    assert.equal(copy.relPath, rel('Beta Two Copy'));
+    const copyText = readFileSync(join(dir, 'Beta Two Copy.bru'), 'utf8');
+    assert.ok(copyText.includes('name: Beta Two Copy') && copyText.includes('seq: 4'));
+    assert.ok(copyText.includes("bru.setVar('a', 1);"));
+    assert.equal(duplicateWorkspaceRequest(ws, rel('Beta Two')).relPath, rel('Beta Two Copy 2'));
+
+    const order = () =>
+      listWorkspaceCollections(ws, { summaryOnly: true }).requests.map((r) => r.name);
+    assert.deepEqual(order(), ['Alpha', 'Beta Two', 'Gamma', 'Beta Two Copy', 'Beta Two Copy 2']);
+    assert.equal(moveWorkspaceRequest(ws, rel('Gamma'), 'up').moved, true);
+    assert.deepEqual(order(), ['Alpha', 'Gamma', 'Beta Two', 'Beta Two Copy', 'Beta Two Copy 2']);
+    assert.equal(moveWorkspaceRequest(ws, rel('Alpha'), 'up').moved, false);
+    assert.equal(moveWorkspaceRequest(ws, rel('Beta Two Copy 2'), 'down').moved, false);
+    assert.throws(() => moveWorkspaceRequest(ws, rel('Alpha'), 'left'), /direction/);
+    // Files without a meta block or with equal seq values still get a stable, distinct order
+    writeFileSync(join(dir, 'Delta.bru'), 'get {\n  url: http://127.0.0.1/d\n  body: none\n  auth: none\n}\n');
+    moveWorkspaceRequest(ws, rel('Delta'), 'up');
+    const seqs = listWorkspaceCollections(ws, { summaryOnly: true }).requests.map((r) => r.seq);
+    assert.equal(new Set(seqs).size, seqs.length);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('interpretScript maps common Bruno script lines to rows and never evaluates anything else', () => {
+  const post = interpretScript(
+    [
+      'bru.setVar("token", res.body.data.token);',
+      "bru.setVar('who', res.getHeader('X-Who'));",
+      'bru.setVar("fixed", "abc");',
+      'bru.setVar("dyn", someFunction(res));',
+      'test("status", function() {',
+      '  expect(res.status).to.equal(200);',
+      '  expect(res.getBody().items).to.have.lengthOf(3);',
+      '  expect(res.body.name).to.be.a("string");',
+      '  expect(res.body.n).to.be.above(5);',
+      '  expect(res.body.x).to.not.equal("a");',
+      "  expect(res.body.id).to.match(/^ab/);",
+      '  expect(res.body.ok).to.be.true;',
+      '  expect(res.body.gone).to.not.exist;',
+      '  expect(require("fs").readFileSync("/etc/passwd")).to.exist;',
+      '});',
+      'process.exit(1);',
+    ].join('\n'),
+    'post',
+  );
+  assert.deepEqual(post.post.map((r) => [r.key, r.value]), [
+    ['token', 'res.body.data.token'],
+    ['who', "res.headers['X-Who']"],
+    ['fixed', 'abc'],
+  ]);
+  assert.deepEqual(post.assertions.map((r) => [r.key, r.value]), [
+    ['res.status', 'eq 200'],
+    ['res.body.items', 'length 3'],
+    ['res.body.name', 'isString'],
+    ['res.body.n', 'gt 5'],
+    ['res.body.x', 'neq "a"'],
+    ['res.body.id', 'matches ^ab'],
+    ['res.body.ok', 'eq true'],
+    ['res.body.gone', 'isUndefined'],
+  ]);
+  assert.equal(post.skipped.length, 3, post.skipped.join(' | '));
+  assert.ok(post.skipped.some((l) => l.includes('process.exit')));
+  assert.ok(post.skipped.some((l) => l.includes('readFileSync')));
+
+  const pre = interpretScript('bru.setVar("a", "1");\nbru.setVar("b", res.body.x);\nawait sleep(5);', 'pre');
+  assert.deepEqual(pre.pre.map((r) => [r.key, r.value]), [['a', '1']]);
+  assert.equal(pre.skipped.length, 2);
+});
+
+test('saved .bru scripts and tests run as safe rows; unsupported lines are reported, not executed', async () => {
+  const srv = await startEchoServer();
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-script-'));
+  try {
+    writeFileSync(join(ws, '.env'), `host=${srv.url}\n`);
+    clearRuntimeVars(ws);
+    mkdirSync(join(ws, '.sidekick', 'api'), { recursive: true });
+    const marker = join(ws, 'pwned');
+    writeFileSync(
+      join(ws, '.sidekick', 'api', 'Scripted.bru'),
+      [
+        'meta {',
+        '  name: Scripted',
+        '  type: http',
+        '  seq: 1',
+        '}',
+        '',
+        'get {',
+        '  url: {{host}}/s',
+        '  body: none',
+        '  auth: none',
+        '}',
+        '',
+        'script:post-response {',
+        '  bru.setVar("m", res.body.method);',
+        `  require("fs").writeFileSync(${JSON.stringify(marker)}, "x");`,
+        '}',
+        '',
+        'tests {',
+        '  test("ok", function() {',
+        '    expect(res.status).to.equal(200);',
+        '    expect(res.body.method).to.equal("POST");',
+        '  });',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    const { getWorkspaceRequest } = await import('../src/api_client.mjs');
+    const req = getWorkspaceRequest(ws, '.sidekick/api/Scripted.bru');
+    const res = await executeApiRequest(req, { workspace: ws });
+    assert.deepEqual(res.assertions.map((a) => a.passed), [true, false]);
+    assert.deepEqual(res.varsSet.map((v) => v.key), ['m']);
+    assert.equal(res.scriptSkipped.length, 1);
+    assert.match(res.scriptSkipped[0], /writeFileSync/);
+    assert.equal(existsSync(marker), false, 'script code is never executed');
+    // Sending again does not duplicate rows
+    const again = await executeApiRequest(req, { workspace: ws });
+    assert.equal(again.assertions.length, 2);
+  } finally {
+    clearRuntimeVars(ws);
+    await srv.close();
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('runWorkspaceRequests runs in order, summarises failures, honours stopOnFail; new folders show up in the listing', async () => {
+  const srv = await startEchoServer();
+  const ws = mkdtempSync(join(tmpdir(), 'sidekick-api-run-'));
+  try {
+    writeFileSync(join(ws, '.env'), `host=${srv.url}\n`);
+    clearRuntimeVars(ws);
+    const mk = (name, seq, url, asserts) =>
+      saveRequestToWorkspace(
+        ws,
+        {
+          name,
+          method: 'GET',
+          url,
+          seq,
+          assertions: asserts,
+          vars: name === 'First' ? { post: [{ key: 'carried', value: 'res.body.method', enabled: true }] } : undefined,
+        },
+        { folder: 'Flow' },
+      ).relPath;
+    const a = mk('First', 1, '{{host}}/one', [{ key: 'res.status', value: 'eq 200', enabled: true }]);
+    const b = mk('Second', 2, '{{host}}/two', [{ key: 'res.status', value: 'eq 404', enabled: true }]);
+    const c = mk('Third', 3, '{{host}}/three?c={{carried}}', []);
+
+    const run = await runWorkspaceRequests(ws, [a, b, c]);
+    assert.equal(run.summary.ran, 3);
+    assert.equal(run.summary.passed, 2);
+    assert.equal(run.summary.failed, 1);
+    assert.deepEqual(run.results.map((r) => r.name), ['First', 'Second', 'Third']);
+    assert.equal(run.results[1].failures[0].key, 'res.status');
+    assert.deepEqual(run.results[0].varsSet, ['carried']);
+    assert.equal(run.results[2].passed, true);
+    assert.equal(run.results[2].bodyText, undefined, 'bodies are not returned');
+
+    const stopped = await runWorkspaceRequests(ws, [a, b, c], { stopOnFail: true });
+    assert.equal(stopped.results.length, 2);
+    assert.equal(stopped.summary.notRun, 1);
+    assert.equal(stopped.summary.stopped, true);
+
+    const missing = await runWorkspaceRequests(ws, ['.sidekick/api/Flow/Nope.bru']);
+    assert.equal(missing.summary.failed, 1);
+    assert.ok(missing.results[0].error);
+    await assert.rejects(() => runWorkspaceRequests(ws, []), /No requests/);
+
+    const created = createWorkspaceFolder(ws, 'Empty/Inner');
+    assert.equal(created.folder, 'Empty/Inner');
+    assert.throws(() => createWorkspaceFolder(ws, 'Empty/Inner'), /already exists/);
+    assert.throws(() => createWorkspaceFolder(ws, '../..'), /Enter a folder name|outside/i);
+    const list = listWorkspaceCollections(ws);
+    assert.ok(list.folders.includes('Flow') && list.folders.includes('Empty') && list.folders.includes('Empty/Inner'), list.folders.join(','));
+  } finally {
+    clearRuntimeVars(ws);
+    await srv.close();
     rmSync(ws, { recursive: true, force: true });
   }
 });

@@ -140,19 +140,27 @@ import {
   ApiCollectionStore,
   ApiHistoryStore,
   WsClientManager,
+  clearRuntimeVars,
+  createWorkspaceFolder,
+  runWorkspaceRequests,
   deleteRequestFromWorkspace,
   deleteWorkspaceEnvironment,
+  duplicateWorkspaceRequest,
   executeApiRequest,
   getWorkspaceEnvironment,
   getWorkspaceRequest,
   importCollectionFolderToWorkspace,
   importIntoWorkspace,
+  listRuntimeVars,
   listWorkspaceCollections,
+  moveWorkspaceRequest,
   parseCurl,
+  renameWorkspaceRequest,
   saveRequestToWorkspace,
   saveWorkspaceEnvironment,
   toCurl,
 } from './api_client.mjs';
+import { resolveApiLimits } from './api_limits.mjs';
 import { GlobalEnvStore } from './env_store.mjs';
 import {
   IMAGE_MIME_BY_EXT,
@@ -3926,6 +3934,13 @@ export function createSidekickServer(
         form: z.array(formPairSchema).optional(),
       })
       .optional(),
+    vars: z
+      .object({
+        pre: z.array(kvPairSchema).optional(),
+        post: z.array(kvPairSchema).optional(),
+      })
+      .optional(),
+    assertions: z.array(kvPairSchema).optional(),
     relPath: z.string().nullable().optional(),
     seq: z.number().int().optional(),
     docs: z.string().optional(),
@@ -3960,7 +3975,17 @@ export function createSidekickServer(
           'history_list',
           'history_add',
           'history_clear',
+          'rename',
+          'duplicate',
+          'move',
+          'runtime_vars_clear',
+          'run',
+          'new_folder',
         ]),
+        relPaths: z.array(z.string()).max(100).optional(),
+        stopOnFail: z.boolean().optional(),
+        newName: z.string().optional(),
+        direction: z.enum(['up', 'down']).optional(),
         workspace: z.string().optional(),
         envId: z.string().optional(),
         envName: z.string().optional(),
@@ -3997,6 +4022,7 @@ export function createSidekickServer(
             ...data,
             history,
             globalEnv: globalEnv.preview(),
+            runtimeVars: listRuntimeVars(args.workspace),
           });
         }
         if (args.action === 'get') {
@@ -4079,6 +4105,7 @@ export function createSidekickServer(
             workspace: args.workspace || '',
             envId: args.envId || '',
             timeoutMs: args.timeoutMs,
+            limits: resolveApiLimits(stateStore.getSettings()),
             linkedCollections: linked,
             globalEnv: globalEnv.get(),
           });
@@ -4150,6 +4177,50 @@ export function createSidekickServer(
           const res = deleteWorkspaceEnvironment(args.workspace, args.envId, { linkedCollections: linked });
           const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
           return okResult(`Deleted environment ${args.envId}`, { ...res, ...col });
+        }
+        if (args.action === 'rename') {
+          if (!args.workspace || !args.relPath) throw new Error('workspace and relPath are required.');
+          const res = renameWorkspaceRequest(args.workspace, args.relPath, args.newName || '', { linkedCollections: linked });
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
+          return okResult(`Renamed to ${res.name}`, { ...res, ...col });
+        }
+        if (args.action === 'duplicate') {
+          if (!args.workspace || !args.relPath) throw new Error('workspace and relPath are required.');
+          const res = duplicateWorkspaceRequest(args.workspace, args.relPath, { linkedCollections: linked });
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
+          return okResult(`Duplicated as ${res.name}`, { ...res, ...col });
+        }
+        if (args.action === 'move') {
+          if (!args.workspace || !args.relPath) throw new Error('workspace and relPath are required.');
+          const res = moveWorkspaceRequest(args.workspace, args.relPath, args.direction, { linkedCollections: linked });
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
+          return okResult(res.moved ? `Moved ${args.direction}` : 'Already at the edge', { ...res, ...col });
+        }
+        if (args.action === 'run') {
+          if (!args.workspace) throw new Error('workspace is required.');
+          const res = await runWorkspaceRequests(args.workspace, args.relPaths || [], {
+            envId: args.envId || '',
+            timeoutMs: args.timeoutMs,
+            limits: resolveApiLimits(stateStore.getSettings()),
+            stopOnFail: Boolean(args.stopOnFail),
+            linkedCollections: linked,
+            globalEnv: globalEnv.get(),
+          });
+          const sum = res.summary;
+          return okResult(`Ran ${sum.ran} request(s): ${sum.passed} passed, ${sum.failed} failed`, {
+            ...res,
+            runtimeVars: listRuntimeVars(args.workspace),
+          });
+        }
+        if (args.action === 'new_folder') {
+          if (!args.workspace) throw new Error('workspace is required.');
+          const res = createWorkspaceFolder(args.workspace, args.folderPath || '');
+          const col = listWorkspaceCollections(args.workspace, { linkedCollections: linked, summaryOnly: true });
+          return okResult(`Created folder ${res.folder}`, { ...res, ...col });
+        }
+        if (args.action === 'runtime_vars_clear') {
+          clearRuntimeVars(args.workspace || '');
+          return okResult('Cleared runtime variables', { runtimeVars: [] });
         }
         if (args.action === 'history_list') {
           return okResult('Loaded API history', apiHistory.list(args.workspace || ''));
@@ -4990,6 +5061,7 @@ export function createSidekickServer(
             workspace: ws,
             envId: args.envId || '',
             timeoutMs: args.timeoutMs,
+            limits: resolveApiLimits(stateStore.getSettings()),
             restrictSecretsToKnownHosts: true,
             linkedCollections: linked,
             globalEnv: globalEnv.get(),

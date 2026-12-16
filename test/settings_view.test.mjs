@@ -299,6 +299,8 @@ test('Settings Reload Plugin requires two-step inline confirmation before callin
     });
 
     ctrl.renderSettingsTabBody({ key: 'settings' }, body);
+    // Settings lists one category at a time: open Developer, where the reload controls live
+    dom.window.document.querySelector('[data-settings-nav="developer"]').click();
 
     const initialBtn = dom.window.document.getElementById('btnSettingsReloadPlugin');
     assert.ok(initialBtn);

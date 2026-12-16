@@ -1,4 +1,5 @@
 import { esc } from '../highlight.mjs';
+import { API_FOLLOW_REDIRECTS_DEFAULT, API_LIMIT_SPECS } from '../api_limits.mjs';
 
 export const SETTINGS_STORAGE_KEY = 'sidekick:settings';
 export const WORD_WRAP_STORAGE_KEY = 'sidekick:wordWrap';
@@ -42,23 +43,16 @@ export const DEFAULT_SETTINGS = Object.freeze({
   commitBatchTrailer: false,
   gitQuickDiff: true,
   gitBlameHover: true,
+  // API Client (ranges live in api_limits.mjs, shared with the server)
+  apiInlineUploadMb: API_LIMIT_SPECS.apiInlineUploadMb.def,
+  apiPathUploadMb: API_LIMIT_SPECS.apiPathUploadMb.def,
+  apiTimeoutSeconds: API_LIMIT_SPECS.apiTimeoutSeconds.def,
+  apiResponsePreviewKb: API_LIMIT_SPECS.apiResponsePreviewKb.def,
+  apiFollowRedirects: API_FOLLOW_REDIRECTS_DEFAULT,
   // 2: editor matches Antigravity IDE (Monaco); the old 13.5px default moves to 12px once
   // 3: terminal matches the IDE's integrated terminal; the old 12.5px default moves to 12px once
   settingsVersion: 3,
 });
-const COMMIT_LANGUAGES = new Set(['auto', 'en', 'id']);
-
-const EXPLORER_BOOL_KEYS = [
-  'explorerCompactFolders',
-  'explorerFileNesting',
-  'explorerAutoReveal',
-  'explorerStickyScroll',
-  'explorerConfirmDelete',
-  'explorerConfirmDragAndDrop',
-  'explorerProblems',
-];
-const INDENT_GUIDE_OPTIONS = new Set(['onHover', 'always', 'none']);
-const DENSITY_OPTIONS = new Set(['comfortable', 'compact']);
 
 export const TERMINAL_THEMES = Object.freeze({
   // VS Code Dark Modern: terminal.background unset → panel.background; ANSI from terminalColorRegistry
@@ -430,93 +424,56 @@ export const TERMINAL_POSITION_CHOICES = Object.freeze([
   { value: 'right', label: 'Right (Beside Editor)' },
 ]);
 
-const WORKBENCH_LAYOUT_OPTIONS = new Set(WORKBENCH_LAYOUT_CHOICES.map((x) => x.value));
-const SIDEBAR_SIDE_OPTIONS = new Set(SIDEBAR_SIDE_CHOICES.map((x) => x.value));
-const TERMINAL_POSITION_OPTIONS = new Set(TERMINAL_POSITION_CHOICES.map((x) => x.value));
-const THEME_OPTIONS = new Set(UI_THEME_CHOICES.map((t) => t.value));
-const TERMINAL_THEME_OPTIONS = new Set(['auto', ...Object.keys(TERMINAL_THEMES)]);
-const EDITOR_FONT_SIZES = new Set([12, 13, 13.5, 14, 15, 16]);
-const TERMINAL_FONT_SIZES = new Set([11, 12, 12.5, 13, 14, 15]);
-const TAB_SIZES = new Set([2, 4]);
-const AUTO_SAVE_OPTIONS = new Set(['off', 'afterDelay', 'onFocusChange']);
-const DB_LIMITS = new Set([50, 100, 200, 500]);
+let SETTING_INDEX = null;
+
+/** Every setting in the schema with its allowed select values, built once (the schema is static). */
+function settingIndex() {
+  if (!SETTING_INDEX) {
+    SETTING_INDEX = SETTINGS_SCHEMA.flatMap((sec) => sec.items)
+      .filter((it) => it.key)
+      .map((item) => ({
+        item,
+        allowed: item.type === 'select' ? new Set(item.options.map((o) => String(o.value))) : null,
+      }));
+  }
+  return SETTING_INDEX;
+}
+
+function sanitizeSettingValue({ item, allowed }, raw) {
+  const fallback = DEFAULT_SETTINGS[item.key];
+  switch (item.type) {
+    case 'toggle':
+      return typeof raw === 'boolean' ? raw : fallback;
+    case 'text':
+      return typeof raw === 'string' ? raw.slice(0, item.maxLength ?? 2000) : fallback;
+    case 'number': {
+      if (raw === null || raw === undefined || raw === '') return fallback;
+      const n = Math.round(Number(raw));
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(item.max, Math.max(item.min, n));
+    }
+    case 'select': {
+      if (item.numeric) {
+        const n = Number(raw);
+        return allowed.has(String(n)) ? n : fallback;
+      }
+      return typeof raw === 'string' && allowed.has(raw) ? raw : fallback;
+    }
+    default:
+      return fallback;
+  }
+}
 
 /**
- * Clamp and validate persisted settings to known safe options.
+ * Clamp and validate persisted settings. The rules come from SETTINGS_SCHEMA (toggle, select options, text length,
+ * number range), so a new setting only needs a default and a schema item.
  */
 export function sanitizeSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const editorFontSize = Number(src.editorFontSize);
-  const terminalFontSize = Number(src.terminalFontSize);
-  const tabSize = Number(src.tabSize);
-  const dbQueryLimit = Number(src.dbQueryLimit);
-
-  return {
-    theme: THEME_OPTIONS.has(src.theme) ? src.theme : DEFAULT_SETTINGS.theme,
-    workbenchLayout: WORKBENCH_LAYOUT_OPTIONS.has(src.workbenchLayout)
-      ? src.workbenchLayout
-      : DEFAULT_SETTINGS.workbenchLayout,
-    sidebarSide: SIDEBAR_SIDE_OPTIONS.has(src.sidebarSide)
-      ? src.sidebarSide
-      : DEFAULT_SETTINGS.sidebarSide,
-    terminalPosition: TERMINAL_POSITION_OPTIONS.has(src.terminalPosition)
-      ? src.terminalPosition
-      : DEFAULT_SETTINGS.terminalPosition,
-    privacyMode: typeof src.privacyMode === 'boolean' ? src.privacyMode : DEFAULT_SETTINGS.privacyMode,
-    editorFontSize: EDITOR_FONT_SIZES.has(editorFontSize)
-      ? editorFontSize
-      : DEFAULT_SETTINGS.editorFontSize,
-    tabSize: TAB_SIZES.has(tabSize) ? tabSize : DEFAULT_SETTINGS.tabSize,
-    wordWrap: typeof src.wordWrap === 'boolean' ? src.wordWrap : DEFAULT_SETTINGS.wordWrap,
-    autoSave: AUTO_SAVE_OPTIONS.has(src.autoSave) ? src.autoSave : DEFAULT_SETTINGS.autoSave,
-    previewTabs: typeof src.previewTabs === 'boolean' ? src.previewTabs : DEFAULT_SETTINGS.previewTabs,
-    terminalTheme: TERMINAL_THEME_OPTIONS.has(src.terminalTheme)
-      ? src.terminalTheme
-      : DEFAULT_SETTINGS.terminalTheme,
-    terminalFontSize: TERMINAL_FONT_SIZES.has(terminalFontSize)
-      ? terminalFontSize
-      : DEFAULT_SETTINGS.terminalFontSize,
-    terminalCursorBlink:
-      typeof src.terminalCursorBlink === 'boolean'
-        ? src.terminalCursorBlink
-        : DEFAULT_SETTINGS.terminalCursorBlink,
-    terminalShellIntegration:
-      typeof src.terminalShellIntegration === 'boolean'
-        ? src.terminalShellIntegration
-        : DEFAULT_SETTINGS.terminalShellIntegration,
-    agentTerminalMode: ['smart', 'strict', 'free'].includes(src.agentTerminalMode)
-      ? src.agentTerminalMode
-      : DEFAULT_SETTINGS.agentTerminalMode,
-    dbQueryLimit: DB_LIMITS.has(dbQueryLimit) ? dbQueryLimit : DEFAULT_SETTINGS.dbQueryLimit,
-    autoCheckUpdates:
-      typeof src.autoCheckUpdates === 'boolean'
-        ? src.autoCheckUpdates
-        : DEFAULT_SETTINGS.autoCheckUpdates,
-    showReloadPlugin:
-      typeof src.showReloadPlugin === 'boolean'
-        ? src.showReloadPlugin
-        : DEFAULT_SETTINGS.showReloadPlugin,
-    showSystemStats:
-      typeof src.showSystemStats === 'boolean'
-        ? src.showSystemStats
-        : DEFAULT_SETTINGS.showSystemStats,
-    ...Object.fromEntries(
-      EXPLORER_BOOL_KEYS.map((k) => [k, typeof src[k] === 'boolean' ? src[k] : DEFAULT_SETTINGS[k]]),
-    ),
-    explorerIndentGuides: INDENT_GUIDE_OPTIONS.has(src.explorerIndentGuides)
-      ? src.explorerIndentGuides
-      : DEFAULT_SETTINGS.explorerIndentGuides,
-    explorerDensity: DENSITY_OPTIONS.has(src.explorerDensity)
-      ? src.explorerDensity
-      : DEFAULT_SETTINGS.explorerDensity,
-    filesExclude:
-      typeof src.filesExclude === 'string' ? src.filesExclude.slice(0, 2000) : DEFAULT_SETTINGS.filesExclude,
-    commitLanguage: COMMIT_LANGUAGES.has(src.commitLanguage) ? src.commitLanguage : DEFAULT_SETTINGS.commitLanguage,
-    ...Object.fromEntries(
-      ['commitBatchTrailer', 'gitQuickDiff', 'gitBlameHover'].map((k) => [k, typeof src[k] === 'boolean' ? src[k] : DEFAULT_SETTINGS[k]]),
-    ),
-    settingsVersion: DEFAULT_SETTINGS.settingsVersion,
-  };
+  const clean = {};
+  for (const entry of settingIndex()) clean[entry.item.key] = sanitizeSettingValue(entry, src[entry.item.key]);
+  clean.settingsVersion = DEFAULT_SETTINGS.settingsVersion;
+  return clean;
 }
 
 const IS_MAC_PLATFORM = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform || globalThis.navigator?.userAgent || '');
@@ -573,7 +530,7 @@ export function saveSettings(settings, storage = safeLocalStorage()) {
   return clean;
 }
 
-const SETTINGS_SCHEMA = [
+export const SETTINGS_SCHEMA = [
   {
     id: 'appearance',
     title: 'Appearance & Privacy',
@@ -825,6 +782,52 @@ const SETTINGS_SCHEMA = [
     ],
   },
   {
+    id: 'api',
+    title: 'API Client',
+    items: [
+      {
+        key: 'apiInlineUploadMb',
+        label: 'Inline Upload Limit',
+        description:
+          'Largest file the file chooser can attach to a multipart body. It travels inline with the request, so keep it modest; bigger files can be attached by workspace-relative path instead.',
+        type: 'number',
+        unit: 'MB',
+        ...API_LIMIT_SPECS.apiInlineUploadMb,
+      },
+      {
+        key: 'apiPathUploadMb',
+        label: 'Workspace File Upload Limit',
+        description: 'Largest file attached to a multipart body by workspace-relative path.',
+        type: 'number',
+        unit: 'MB',
+        ...API_LIMIT_SPECS.apiPathUploadMb,
+      },
+      {
+        key: 'apiTimeoutSeconds',
+        label: 'Request Timeout',
+        description: 'How long a request may run before it is cancelled. Applies to Send, collection runs and agent requests.',
+        type: 'number',
+        unit: 's',
+        ...API_LIMIT_SPECS.apiTimeoutSeconds,
+      },
+      {
+        key: 'apiResponsePreviewKb',
+        label: 'Response Preview Size',
+        description:
+          'How much of a response body is kept for the preview; the rest is cut off and marked as truncated. Responses return through a 1 MiB channel, which sets the maximum.',
+        type: 'number',
+        unit: 'KB',
+        ...API_LIMIT_SPECS.apiResponsePreviewKb,
+      },
+      {
+        key: 'apiFollowRedirects',
+        label: 'Follow Redirects',
+        description: 'Follow 3xx redirects automatically when you send a request. Agent requests never follow redirects.',
+        type: 'toggle',
+      },
+    ],
+  },
+  {
     id: 'database',
     title: 'Database',
     items: [
@@ -893,6 +896,20 @@ function renderTerminalPreviewHtml(settings) {
   `;
 }
 
+function numberHint(it) {
+  const unit = it.unit ? ` ${it.unit}` : '';
+  return `Default ${DEFAULT_SETTINGS[it.key]}${unit} · ${it.min}–${it.max}${unit}`;
+}
+
+function renderNumberControlHtml(it, val) {
+  const id = `setting-${it.key}`;
+  return `<div class="settings-number">
+      <input type="number" id="${esc(id)}" class="settings-number-input" data-setting-key="${esc(it.key)}" data-setting-type="number" min="${it.min}" max="${it.max}" step="1" inputmode="numeric" value="${esc(val ?? '')}" aria-label="${esc(it.label)}" aria-describedby="${esc(id)}-err" />
+      ${it.unit ? `<span class="settings-number-unit" aria-hidden="true">${esc(it.unit)}</span>` : ''}
+    </div>
+    <div class="settings-row-error" id="${esc(id)}-err" role="alert" hidden></div>`;
+}
+
 export function createSettingsController({
   state,
   onSettingsChange,
@@ -908,6 +925,7 @@ export function createSettingsController({
   let settings = loadSettings();
   let draft = { ...settings };
   let filterQuery = '';
+  let activeSection = SETTINGS_SCHEMA[0].id;
   let confirmReload = false;
 
   function getSettings() {
@@ -1005,9 +1023,46 @@ export function createSettingsController({
     }
   }
 
-  function renderSettingsTabBody(_tab, body) {
+  /** A number field only reaches the draft while its value is a whole number inside the allowed range. */
+  function bindNumberInput(el) {
+    const key = el.dataset.settingKey;
+    const min = Number(el.min);
+    const max = Number(el.max);
+    const box = el.closest('.settings-number');
+    const err = el.closest('.settings-row-control')?.querySelector('.settings-row-error');
+    const validate = () => {
+      const raw = el.value.trim();
+      const n = Number(raw);
+      const ok = raw !== '' && Number.isInteger(n) && n >= min && n <= max;
+      box?.classList.toggle('invalid', !ok);
+      el.setAttribute('aria-invalid', ok ? 'false' : 'true');
+      if (err) {
+        err.hidden = ok;
+        err.textContent = ok ? '' : `Enter a whole number from ${min} to ${max}.`;
+      }
+      return ok ? n : null;
+    };
+    el.oninput = () => {
+      const n = validate();
+      if (n === null) return;
+      setDraftSetting(key, n);
+      syncFooterControls();
+    };
+    el.onchange = () => {
+      if (validate() !== null) return;
+      el.value = String(draft[key]); // keep the last valid value instead of an unusable one
+      validate();
+    };
+  }
+
+  function renderSettingsTabBody(_tab, body, { resetScroll = false } = {}) {
     body.classList.add('settings-mode');
-    const sections = filterSettingsSections(filterQuery);
+    const prevScroll = body.scrollTop;
+    const searching = filterQuery.trim().length > 0;
+    const matched = filterSettingsSections(filterQuery);
+    if (!SETTINGS_SCHEMA.some((sec) => sec.id === activeSection)) activeSection = SETTINGS_SCHEMA[0].id;
+    // One category at a time, like the VS Code settings tree; a search shows every matching category instead
+    const sections = searching ? matched : matched.filter((sec) => sec.id === activeSection);
     const dirty = isDirty();
 
     const sectionsHtml = sections.length
@@ -1021,7 +1076,9 @@ export function createSettingsController({
               .map((it) => {
                 const val = draft[it.key];
                 const controlHtml =
-                  it.type === 'text'
+                  it.type === 'number'
+                    ? renderNumberControlHtml(it, val)
+                    : it.type === 'text'
                     ? `<input type="text" class="settings-text" data-setting-key="${esc(it.key)}" value="${esc(val ?? '')}" spellcheck="false" autocomplete="off" aria-label="${esc(it.label)}" />`
                     : it.type === 'toggle'
                     ? `<label class="settings-toggle">
@@ -1046,6 +1103,7 @@ export function createSettingsController({
                     <div class="settings-row-info">
                       <div class="settings-row-label">${esc(it.label)}</div>
                       <div class="settings-row-desc">${esc(it.description)}</div>
+                      ${it.type === 'number' ? `<div class="settings-row-hint">${esc(numberHint(it))}</div>` : ''}
                     </div>
                     <div class="settings-row-control">${controlHtml}</div>
                   </div>`;
@@ -1118,6 +1176,16 @@ export function createSettingsController({
           .join('')
       : '<div class="sidebar-empty">No settings match your filter.</div>';
 
+    const navHtml = (searching ? matched : SETTINGS_SCHEMA)
+      .map((sec) => {
+        const active = sec.id === activeSection;
+        return `<button type="button" class="settings-nav-item${active ? ' active' : ''}" data-settings-nav="${esc(sec.id)}"${active ? ' aria-current="true"' : ''}>
+            <span class="settings-nav-label">${esc(sec.title)}</span>
+            ${searching ? `<span class="settings-nav-count">${sec.items.length}</span>` : ''}
+          </button>`;
+      })
+      .join('');
+
     body.innerHTML = `
       <div class="settings-page">
         <div class="settings-header">
@@ -1132,7 +1200,10 @@ export function createSettingsController({
             <input id="settingsSearchInput" type="search" placeholder="Search settings…" value="${esc(filterQuery)}" autocomplete="off" spellcheck="false" aria-label="Search settings" />
           </div>
         </div>
-        <div class="settings-content">${sectionsHtml}</div>
+        <div class="settings-layout">
+          <nav class="settings-nav" aria-label="Settings categories">${navHtml}</nav>
+          <div class="settings-content">${sectionsHtml}</div>
+        </div>
         <div class="settings-footer">
           <span id="settingsDirtyHint" class="settings-dirty-hint ${dirty ? 'dirty' : ''}">
             ${dirty ? 'Unsaved changes — click Save to apply' : 'All changes saved'}
@@ -1145,12 +1216,35 @@ export function createSettingsController({
       </div>
     `;
 
+    body.scrollTop = resetScroll ? 0 : prevScroll; // a re-render never jumps the page back
+
+    const navItems = [...body.querySelectorAll('[data-settings-nav]')];
+    navItems.forEach((btn, i) => {
+      btn.onclick = () => {
+        activeSection = btn.dataset.settingsNav;
+        if (!searching) {
+          renderSettingsTabBody(_tab, body, { resetScroll: true });
+          body.querySelector(`[data-settings-nav="${activeSection}"]`)?.focus();
+          return;
+        }
+        // While searching every matching category is listed: jump to it instead of switching
+        navItems.forEach((other) => other.classList.toggle('active', other === btn));
+        body.querySelector(`[data-section="${activeSection}"]`)?.scrollIntoView?.({ block: 'start' });
+      };
+      btn.onkeydown = (e) => {
+        const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+        if (!step) return;
+        e.preventDefault();
+        navItems[i + step]?.click();
+      };
+    });
+
     const searchInput = document.getElementById('settingsSearchInput');
     if (searchInput) {
       searchInput.oninput = () => {
         const pos = searchInput.selectionStart;
         filterQuery = searchInput.value;
-        renderSettingsTabBody(_tab, body);
+        renderSettingsTabBody(_tab, body, { resetScroll: true });
         const nextInput = document.getElementById('settingsSearchInput');
         if (nextInput) {
           nextInput.focus();
@@ -1220,6 +1314,10 @@ export function createSettingsController({
     }
 
     body.querySelectorAll('[data-setting-key]').forEach((el) => {
+      if (el.dataset.settingType === 'number') {
+        bindNumberInput(el);
+        return;
+      }
       el.onchange = () => {
         const key = el.dataset.settingKey;
         if (el.type === 'checkbox') {

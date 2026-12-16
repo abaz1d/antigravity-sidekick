@@ -4,14 +4,25 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { resolveInsideWorkspace, resolveWorkspaceRoot } from './workspace.mjs';
+import { interpretScript } from './bru_script.mjs';
 import { parseDotEnv, realPath as realpathSync, writeJsonAtomic } from './shared.mjs';
 import { mergeBruEnv, mergeOpenCollectionEnv } from './env_store.mjs';
+import {
+  MAX_RUNTIME_VARS,
+  buildResContext,
+  extractPostVars,
+  isSafeVarKey,
+  isSensitiveVarKey,
+  maskRuntimeValue,
+  runAssertions,
+} from './api_tests.mjs';
 import {
   parseOpenCollectionEnv,
   parseOpenCollectionMeta,
@@ -19,12 +30,16 @@ import {
   serializeOpenCollectionEnv,
   serializeOpenCollectionRequest,
 } from './opencollection.mjs';
+import { DEFAULT_API_LIMITS } from './api_limits.mjs';
 
 export { parseDotEnv, parseOpenCollectionEnv, parseOpenCollectionRequest, serializeOpenCollectionRequest };
 
 const SENSITIVE_UPLOAD_RE =
   /(?:^|[/\\])(?:\.env(?:\.[^/\\]*)?|\.npmrc|\.netrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*(?:secret|credential|private[_-]?key).*)$|\.(?:pem|key|p12|pfx|jks|keystore|ovpn)$/i;
-const MAX_UPLOAD_BASE64_BYTES = 4 * 1024 * 1024;
+
+function formatLimitMb(bytes) {
+  return Number((bytes / (1024 * 1024)).toFixed(1));
+}
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 const REQUEST_METHODS = new Set([...HTTP_METHODS, 'WS']);
@@ -90,6 +105,8 @@ export function normalizeRequest(raw = {}) {
     url: String(raw.url || '').trim(),
     params: normPairs(raw.params, false, true),
     headers: normPairs(raw.headers),
+    vars: { pre: normPairs(raw.vars?.pre), post: normPairs(raw.vars?.post) },
+    assertions: normPairs(raw.assertions),
     auth: {
       type: authType,
       token: String(raw.auth?.token ?? ''),
@@ -128,12 +145,26 @@ function extractBruBlocks(text) {
         name === 'body:json' ||
         name === 'body:text' ||
         name === 'body:xml' ||
-        name === 'body:graphql';
+        name === 'body:graphql' ||
+        name === 'body:graphql:vars';
+      // JS / markdown blocks hold their own braces: Bruno indents the content, so only a `}` in column 0 closes them
+      const closesAtColumnZero = name.startsWith('script:') || name === 'tests' || name === 'docs';
+      const startIdx = i;
       let depth = 1;
       const bodyLines = [];
       i++;
       while (i < lines.length && depth > 0) {
         const line = lines[i];
+        if (closesAtColumnZero) {
+          if (/^\}\s*$/.test(line)) {
+            depth = 0;
+            i++;
+            break;
+          }
+          bodyLines.push(line);
+          i++;
+          continue;
+        }
         if (isRawBody) {
           // Only track closing '}' at column 0 or balanced braces outside JSON strings
           let inStr = false;
@@ -174,13 +205,15 @@ function extractBruBlocks(text) {
         }
         i++;
       }
-      blocks.push({ name, kind: 'brace', lines: bodyLines });
+      const raw = lines.slice(startIdx, i).join('\n');
+      blocks.push({ name, kind: 'brace', lines: bodyLines, raw: /\}\s*$/.test(raw) ? raw : '' });
       continue;
     }
 
     if (openBracket) {
       const name = openBracket[1].toLowerCase();
       const bodyLines = [];
+      const startIdx = i;
       i++;
       while (i < lines.length) {
         const line = lines[i];
@@ -191,7 +224,8 @@ function extractBruBlocks(text) {
         bodyLines.push(line);
         i++;
       }
-      blocks.push({ name, kind: 'bracket', lines: bodyLines });
+      const raw = lines.slice(startIdx, i).join('\n');
+      blocks.push({ name, kind: 'bracket', lines: bodyLines, raw: /\]\s*$/.test(raw) ? raw : '' });
       continue;
     }
 
@@ -232,22 +266,64 @@ function unindentBlock(lines) {
   return lines.map((l) => l.slice(minIndent)).join('\n').trim();
 }
 
+// Blocks Sidekick has no editor for (scripts, vars, assert, tests, settings, other auth modes, inactive bodies,
+// meta tags) are kept as raw text and written back on save, so editing a request here never strips them.
+// Held under a private symbol: it never travels through JSON, so UI or agent input cannot inject raw blocks.
+const BRU_PRESERVE = Symbol('bruPreserve');
+const BRU_MODELED_AUTH = new Set(['none', 'inherit', 'bearer', 'basic', 'apikey']);
+const BRU_BODY_BLOCKS = {
+  json: 'body:json',
+  text: 'body:text',
+  xml: 'body:xml',
+  graphql: 'body:graphql',
+  formurlencoded: 'body:form-urlencoded',
+  multipartform: 'body:multipart-form',
+};
+
 export function parseBru(text, fallbackName = 'Request') {
   const blocks = extractBruBlocks(text);
   const req = normalizeRequest({ name: fallbackName });
+  const keep = { blocks: [], metaType: '', metaExtra: [], authMode: '', bodyTag: '', bodyKind: '' };
   let methodAuthTag = '';
+  let rawAuthTag = '';
+  let rawBodyTag = '';
+
+  // The method block names the auth and body that are actually in use
+  const methodBlock = blocks.find((b) => REQUEST_METHODS.has(b.name.toUpperCase()));
+  if (methodBlock) {
+    for (const kv of parseBruKeyValues(methodBlock.lines)) {
+      if (kv.key === 'auth') {
+        rawAuthTag = kv.value;
+        methodAuthTag = kv.value.toLowerCase();
+      } else if (kv.key === 'body') {
+        rawBodyTag = kv.value;
+      }
+    }
+  }
+  const bodyTag = rawBodyTag.toLowerCase().replace(/[^a-z]/g, '');
+  const activeBodyBlock = BRU_BODY_BLOCKS[bodyTag] || '';
+  const bodyActive = (name) => !bodyTag || activeBodyBlock === name;
+  const authActive = (kind) => !methodAuthTag || methodAuthTag === kind;
+  const stash = (b) => {
+    if (b.raw) keep.blocks.push({ name: b.name, raw: b.raw });
+  };
 
   for (const b of blocks) {
     if (b.name === 'meta') {
       for (const kv of parseBruKeyValues(b.lines)) {
         if (kv.key === 'name' && kv.value) req.name = kv.value;
         else if (kv.key === 'seq' && Number.isInteger(Number(kv.value))) req.seq = Number(kv.value);
+        else if (kv.key === 'type' && kv.value && !['http', 'ws'].includes(kv.value.toLowerCase())) {
+          keep.metaType = kv.value;
+        }
       }
+      keep.metaExtra = b.lines
+        .filter((l) => l.trim() && !/^\s*(?:name|type|seq)\s*:/.test(l))
+        .map((l) => l.replace(/\s+$/, ''));
     } else if (REQUEST_METHODS.has(b.name.toUpperCase())) {
       req.method = b.name.toUpperCase();
       for (const kv of parseBruKeyValues(b.lines)) {
         if (kv.key === 'url') req.url = kv.value;
-        else if (kv.key === 'auth') methodAuthTag = kv.value.toLowerCase();
       }
     } else if (b.name === 'params:query' || b.name === 'query') {
       req.params.push(...parseBruKeyValues(b.lines));
@@ -262,49 +338,85 @@ export function parseBru(text, fallbackName = 'Request') {
         }
       }
     } else if (b.name === 'auth:bearer') {
-      req.auth.type = 'bearer';
-      for (const kv of parseBruKeyValues(b.lines)) {
-        if (kv.key === 'token') req.auth.token = kv.value;
+      if (authActive('bearer')) {
+        req.auth.type = 'bearer';
+        for (const kv of parseBruKeyValues(b.lines)) {
+          if (kv.key === 'token') req.auth.token = kv.value;
+        }
       }
     } else if (b.name === 'auth:basic') {
-      req.auth.type = 'basic';
-      for (const kv of parseBruKeyValues(b.lines)) {
-        if (kv.key === 'username') req.auth.username = kv.value;
-        else if (kv.key === 'password') req.auth.password = kv.value;
+      if (authActive('basic')) {
+        req.auth.type = 'basic';
+        for (const kv of parseBruKeyValues(b.lines)) {
+          if (kv.key === 'username') req.auth.username = kv.value;
+          else if (kv.key === 'password') req.auth.password = kv.value;
+        }
       }
     } else if (b.name === 'auth:apikey') {
-      req.auth.type = 'apikey';
-      for (const kv of parseBruKeyValues(b.lines)) {
-        if (kv.key === 'key') req.auth.key = kv.value;
-        else if (kv.key === 'value') req.auth.value = kv.value;
-        else if (kv.key === 'placement') req.auth.in = kv.value === 'queryparams' || kv.value === 'query' ? 'query' : 'header';
+      if (authActive('apikey')) {
+        req.auth.type = 'apikey';
+        for (const kv of parseBruKeyValues(b.lines)) {
+          if (kv.key === 'key') req.auth.key = kv.value;
+          else if (kv.key === 'value') req.auth.value = kv.value;
+          else if (kv.key === 'placement') req.auth.in = kv.value === 'queryparams' || kv.value === 'query' ? 'query' : 'header';
+        }
       }
     } else if (b.name === 'body:json') {
-      req.body.mode = 'json';
-      req.body.raw = unindentBlock(b.lines);
-    } else if (b.name === 'body:text' || b.name === 'body:xml' || b.name === 'body:graphql') {
-      req.body.mode = 'text';
-      req.body.raw = unindentBlock(b.lines);
-    } else if (b.name === 'body:form-urlencoded') {
-      req.body.mode = 'form';
-      req.body.form.push(...parseBruKeyValues(b.lines).map((f) => ({ ...f, type: 'text' })));
-    } else if (b.name === 'body:multipart-form') {
-      req.body.mode = 'multipart';
-      for (const kv of parseBruKeyValues(b.lines)) {
-        const fileMatch = kv.value.match(/^@file\((.+)\)$/);
-        req.body.form.push(
-          fileMatch
-            ? { key: kv.key, value: fileMatch[1].trim(), enabled: kv.enabled, type: 'file' }
-            : { key: kv.key, value: kv.value, enabled: kv.enabled, type: 'text' },
-        );
+      if (bodyActive(b.name)) {
+        req.body.mode = 'json';
+        req.body.raw = unindentBlock(b.lines);
+      } else {
+        stash(b);
       }
+    } else if (b.name === 'body:text' || b.name === 'body:xml' || b.name === 'body:graphql') {
+      if (bodyActive(b.name)) {
+        req.body.mode = 'text';
+        req.body.raw = unindentBlock(b.lines);
+        keep.bodyKind = b.name === 'body:text' ? '' : b.name.slice('body:'.length);
+      } else {
+        stash(b);
+      }
+    } else if (b.name === 'body:form-urlencoded') {
+      if (bodyActive(b.name)) {
+        req.body.mode = 'form';
+        req.body.form.push(...parseBruKeyValues(b.lines).map((f) => ({ ...f, type: 'text' })));
+      } else {
+        stash(b);
+      }
+    } else if (b.name === 'body:multipart-form') {
+      if (bodyActive(b.name)) {
+        req.body.mode = 'multipart';
+        for (const kv of parseBruKeyValues(b.lines)) {
+          const fileMatch = kv.value.match(/^@file\((.+)\)$/);
+          req.body.form.push(
+            fileMatch
+              ? { key: kv.key, value: fileMatch[1].trim(), enabled: kv.enabled, type: 'file' }
+              : { key: kv.key, value: kv.value, enabled: kv.enabled, type: 'text' },
+          );
+        }
+      } else {
+        stash(b);
+      }
+    } else if (b.name === 'vars:pre-request') {
+      req.vars.pre.push(...parseBruKeyValues(b.lines));
+    } else if (b.name === 'vars:post-response') {
+      req.vars.post.push(...parseBruKeyValues(b.lines));
+    } else if (b.name === 'assert') {
+      req.assertions.push(...parseBruKeyValues(b.lines));
     } else if (b.name === 'docs') {
       req.docs = unindentBlock(b.lines);
+    } else {
+      stash(b);
     }
   }
 
   if (req.auth.type === 'none' && methodAuthTag === 'inherit') {
     req.auth.type = 'inherit';
+  }
+  if (methodAuthTag && !BRU_MODELED_AUTH.has(methodAuthTag)) keep.authMode = rawAuthTag;
+  if (rawBodyTag && bodyTag !== 'none' && !activeBodyBlock) keep.bodyTag = rawBodyTag;
+  if (keep.blocks.length || keep.metaType || keep.metaExtra.length || keep.authMode || keep.bodyTag || keep.bodyKind) {
+    req[BRU_PRESERVE] = keep;
   }
 
   return req;
@@ -312,6 +424,8 @@ export function parseBru(text, fallbackName = 'Request') {
 
 export function serializeBru(rawReq) {
   const req = normalizeRequest(rawReq);
+  const keep = rawReq?.[BRU_PRESERVE] || null;
+  const textKind = keep?.bodyKind === 'xml' || keep?.bodyKind === 'graphql' ? keep.bodyKind : 'text';
   const bodyTag =
     req.body.mode === 'json'
       ? 'json'
@@ -320,13 +434,19 @@ export function serializeBru(rawReq) {
         : req.body.mode === 'multipart'
           ? 'multipartForm'
           : req.body.mode === 'text'
-            ? 'text'
-            : 'none';
-  const authTag = req.auth.type !== 'none' ? req.auth.type : 'none';
+            ? textKind
+            : keep?.bodyTag || 'none';
+  const authTag = req.auth.type !== 'none' ? req.auth.type : keep?.authMode || 'none';
 
   const parts = [];
-  const metaType = req.method === 'WS' ? 'ws' : 'http';
-  parts.push(`meta {\n  name: ${req.name}\n  type: ${metaType}\n  seq: ${req.seq || 1}\n}`);
+  const metaType = req.method === 'WS' ? 'ws' : keep?.metaType || 'http';
+  const metaLines = [
+    `  name: ${req.name}`,
+    `  type: ${metaType}`,
+    `  seq: ${req.seq || 1}`,
+    ...(keep?.metaExtra || []),
+  ];
+  parts.push(`meta {\n${metaLines.join('\n')}\n}`);
   parts.push(
     `${req.method.toLowerCase()} {\n  url: ${req.url}\n  body: ${bodyTag}\n  auth: ${authTag}\n}`,
   );
@@ -380,7 +500,7 @@ export function serializeBru(rawReq) {
       .split('\n')
       .map((l) => `  ${l}`)
       .join('\n');
-    parts.push(`body:text {\n${indented}\n}`);
+    parts.push(`body:${textKind} {\n${indented}\n}`);
   } else if (req.body.mode === 'form') {
     const validForm = req.body.form.filter((f) => f.key.trim());
     if (validForm.length > 0) {
@@ -397,6 +517,27 @@ export function serializeBru(rawReq) {
         return `  ${f.enabled ? '' : '~'}${f.key.trim()}: ${val}`;
       });
       parts.push(`body:multipart-form {\n${lines.join('\n')}\n}`);
+    }
+  }
+
+  const kvBlock = (blockName, rows) => {
+    const valid = (rows || []).filter((r) => r.key.trim());
+    if (valid.length === 0) return;
+    const lines = valid.map((r) => `  ${r.enabled ? '' : '~'}${r.key.trim()}: ${r.value}`);
+    parts.push(`${blockName} {\n${lines.join('\n')}\n}`);
+  };
+  kvBlock('vars:pre-request', req.vars.pre);
+  kvBlock('vars:post-response', req.vars.post);
+  kvBlock('assert', req.assertions);
+
+  if (keep?.blocks?.length) {
+    const have = new Set(parts.map((part) => (part.match(/^[A-Za-z0-9_:-]+/)?.[0] || '').toLowerCase()));
+    // Switching to a modeled auth type retires the old unmodeled auth block (e.g. oauth2)
+    const dropAuth = ['bearer', 'basic', 'apikey'].includes(req.auth.type);
+    for (const blk of keep.blocks) {
+      if (have.has(blk.name) || (dropAuth && blk.name.startsWith('auth:'))) continue;
+      parts.push(blk.raw.replace(/\s+$/, ''));
+      have.add(blk.name);
     }
   }
 
@@ -1140,10 +1281,12 @@ export function listWorkspaceCollections(
   const colRoots = findCollectionRoots(root, linkedCollections);
   const items = [];
   const collectionMeta = [];
+  const folderSet = new Set();
   let count = 0;
 
   function scanDir(absDir, groupPrefix, col) {
     if (count >= maxScanFiles) return 0;
+    if (groupPrefix) folderSet.add(groupPrefix);
     let ents;
     try {
       ents = readdirSync(absDir, { withFileTypes: true });
@@ -1253,6 +1396,7 @@ export function listWorkspaceCollections(
     requests: items,
     environments: publicEnvs,
     collections: collectionMeta,
+    folders: [...folderSet].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).slice(0, 500),
     truncated: count >= maxScanFiles,
     hasCollections: items.length > 0 || collectionMeta.some((c) => c.linked),
   };
@@ -1270,11 +1414,26 @@ export function getWorkspaceRequest(workspaceRoot, relPath, { linkedCollections 
   const req = isYml ? parseOpenCollectionRequest(raw, fallback) : parseBru(raw, fallback);
   if (!req) throw new Error('File is not an HTTP/WS API request.');
   const norm = normalizeRequest({ ...req, relPath: normRel });
+  if (!isYml && req[BRU_PRESERVE]?.authMode) norm.authNotice = String(req[BRU_PRESERVE].authMode).slice(0, 40);
   const col = findCollectionRootForFile(absPath, root, linkedCollections);
   if (col && norm.auth.type === 'inherit') {
     const { effectiveAuth, inheritedFrom } = resolveInheritedAuth(absPath, col.absDir, norm.auth);
     norm.effectiveAuth = effectiveAuth;
     norm.inheritedFrom = inheritedFrom;
+  }
+  if (col) {
+    try {
+      const inh = loadInheritedContext(absPath, col.absDir);
+      if (inh.headers.length > 0 || inh.varSources.length > 0) {
+        // Names only: values stay on the server
+        norm.inherited = {
+          headers: inh.headers.map((h) => ({ key: h.key, from: h.from })),
+          vars: inh.varSources,
+        };
+      }
+    } catch {
+      // Inheritance info is advisory
+    }
   }
   return norm;
 }
@@ -1286,6 +1445,7 @@ export function saveRequestToWorkspace(
 ) {
   const root = resolveWorkspaceRoot(workspaceRoot);
   const req = normalizeRequest(rawReq);
+  const incomingKeep = rawReq?.[BRU_PRESERVE] || null;
   let absPath;
   let outRelPath;
 
@@ -1310,9 +1470,255 @@ export function saveRequestToWorkspace(
 
   mkdirSync(dirname(absPath), { recursive: true });
   const isYml = /\.ya?ml$/i.test(absPath);
+  // Updating an existing .bru in place: carry over the blocks the editor does not model (scripts, vars, tests, ...)
+  let keep = incomingKeep;
+  if (!keep && targetRelPath && !isYml && existsSync(absPath)) {
+    try {
+      keep = parseBru(readFileSync(absPath, 'utf-8'))[BRU_PRESERVE] || null;
+    } catch {
+      keep = null;
+    }
+  }
+  if (keep) req[BRU_PRESERVE] = keep;
   const body = isYml ? serializeOpenCollectionRequest(req) : serializeBru(req);
   writeFileSync(absPath, markAgentCreated ? `${AGENT_CREATED_MARKER}\n${body}` : body, 'utf-8');
   return { relPath: outRelPath, request: { ...req, relPath: outRelPath } };
+}
+
+function relPathFor(root, absPath, linkedCol) {
+  return linkedCol
+    ? `@ext/${linkedCol.id}/${relative(linkedCol.path, absPath).split(sep).join('/')}`
+    : relative(root, absPath).split(sep).join('/');
+}
+
+/** Change only the `name:` / `seq:` lines of the meta block so the rest of the file stays byte-identical. */
+function patchBruMeta(text, { name, seq, type = 'http' }) {
+  const src = String(text).replace(/\r\n/g, '\n');
+  const lines = src.split('\n');
+  const start = lines.findIndex((l) => /^meta\s*\{\s*$/.test(l));
+  let end = -1;
+  if (start !== -1) {
+    for (let i = start + 1; i < lines.length; i++) {
+      if (/^\}\s*$/.test(lines[i])) {
+        end = i;
+        break;
+      }
+    }
+  }
+  if (start === -1 || end === -1) {
+    const meta = `meta {\n  name: ${name ?? 'Request'}\n  type: ${type}\n  seq: ${seq ?? 1}\n}\n\n`;
+    const marker = lines[0]?.startsWith(AGENT_CREATED_MARKER) ? `${lines.shift()}\n` : '';
+    return `${marker}${meta}${lines.join('\n')}`;
+  }
+  const setLine = (key, value) => {
+    if (value === undefined) return;
+    let at = -1;
+    for (let i = start + 1; i < end; i++) {
+      if (new RegExp(`^\\s*${key}\\s*:`).test(lines[i])) {
+        at = i;
+        break;
+      }
+    }
+    if (at !== -1) {
+      lines[at] = `  ${key}: ${value}`;
+    } else {
+      lines.splice(start + 1, 0, `  ${key}: ${value}`);
+      end++;
+    }
+  };
+  setLine('name', name);
+  setLine('seq', seq);
+  return lines.join('\n');
+}
+
+function cleanRequestName(name) {
+  return String(name ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+}
+
+function resolveBruRequestFile(workspaceRoot, relPath, linkedCollections, action) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  const { absPath, baseRoot, linkedCol } = resolveRequestPath(root, relPath, linkedCollections);
+  if (!/\.bru$/i.test(absPath) || !statSync(absPath).isFile()) {
+    throw new Error(`${action} supports .bru request files.`);
+  }
+  return { root, absPath, baseRoot, linkedCol };
+}
+
+function bruSiblings(absPath) {
+  const dir = dirname(absPath);
+  const items = [];
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    if (!ent.isFile() || !ent.name.endsWith('.bru') || ent.name === 'collection.bru' || ent.name === 'folder.bru') continue;
+    const full = join(dir, ent.name);
+    try {
+      const text = readFileSync(full, 'utf-8');
+      const parsed = parseBru(text, basename(ent.name, '.bru'));
+      items.push({ full, text, name: parsed.name, seq: parsed.seq, method: parsed.method });
+    } catch {
+      // Skip unreadable sibling
+    }
+  }
+  items.sort((a, b) => (a.seq || 0) - (b.seq || 0) || a.name.localeCompare(b.name));
+  return items;
+}
+
+export function renameWorkspaceRequest(workspaceRoot, relPath, newName, { linkedCollections = [] } = {}) {
+  const { root, absPath, baseRoot, linkedCol } = resolveBruRequestFile(workspaceRoot, relPath, linkedCollections, 'Rename');
+  const name = cleanRequestName(newName);
+  if (!name) throw new Error('Request name is required.');
+  const text = readFileSync(absPath, 'utf-8');
+  const parsed = parseBru(text, basename(absPath, '.bru'));
+  const targetRel = join(relative(baseRoot, dirname(absPath)), `${sanitizeSlug(name, 'request')}.bru`);
+  const newAbs = resolveInsideWorkspace(baseRoot, targetRel, { allowMissing: true });
+  const sameFile = newAbs.toLowerCase() === absPath.toLowerCase();
+  if (!sameFile && existsSync(newAbs)) {
+    throw new Error(`A request file named "${basename(newAbs)}" already exists in this folder.`);
+  }
+  writeFileSync(absPath, patchBruMeta(text, { name, type: parsed.method === 'WS' ? 'ws' : 'http' }), 'utf-8');
+  if (newAbs !== absPath) renameSync(absPath, newAbs);
+  return { relPath: relPathFor(root, newAbs, linkedCol), name };
+}
+
+export function duplicateWorkspaceRequest(workspaceRoot, relPath, { linkedCollections = [] } = {}) {
+  const { root, absPath, baseRoot, linkedCol } = resolveBruRequestFile(workspaceRoot, relPath, linkedCollections, 'Duplicate');
+  const text = readFileSync(absPath, 'utf-8');
+  const parsed = parseBru(text, basename(absPath, '.bru'));
+  const siblings = bruSiblings(absPath);
+  const nextSeq = siblings.reduce((m, s) => Math.max(m, s.seq || 0), 0) + 1;
+  let name = '';
+  let newAbs = '';
+  for (let n = 1; n < 100; n++) {
+    name = cleanRequestName(`${parsed.name} Copy${n > 1 ? ` ${n}` : ''}`);
+    newAbs = resolveInsideWorkspace(baseRoot, join(relative(baseRoot, dirname(absPath)), `${sanitizeSlug(name, 'request')}.bru`), {
+      allowMissing: true,
+    });
+    if (!existsSync(newAbs)) break;
+    newAbs = '';
+  }
+  if (!newAbs) throw new Error('Could not find a free name for the copy.');
+  // A copy made by hand is no longer "agent created"
+  const body = text.startsWith(AGENT_CREATED_MARKER) ? text.slice(text.indexOf('\n') + 1) : text;
+  writeFileSync(newAbs, patchBruMeta(body, { name, seq: nextSeq, type: parsed.method === 'WS' ? 'ws' : 'http' }), {
+    encoding: 'utf-8',
+    flag: 'wx',
+  });
+  return { relPath: relPathFor(root, newAbs, linkedCol), name };
+}
+
+export function moveWorkspaceRequest(workspaceRoot, relPath, direction, { linkedCollections = [] } = {}) {
+  if (direction !== 'up' && direction !== 'down') throw new Error('direction must be "up" or "down".');
+  const { root, absPath, linkedCol } = resolveBruRequestFile(workspaceRoot, relPath, linkedCollections, 'Reorder');
+  const items = bruSiblings(absPath);
+  const idx = items.findIndex((it) => it.full === absPath);
+  const swapWith = direction === 'up' ? idx - 1 : idx + 1;
+  const outRel = relPathFor(root, absPath, linkedCol);
+  if (idx === -1 || swapWith < 0 || swapWith >= items.length) return { relPath: outRel, moved: false };
+  [items[idx], items[swapWith]] = [items[swapWith], items[idx]];
+  items.forEach((it, i) => {
+    const seq = i + 1;
+    if (it.seq !== seq) writeFileSync(it.full, patchBruMeta(it.text, { seq, type: it.method === 'WS' ? 'ws' : 'http' }), 'utf-8');
+  });
+  return { relPath: outRel, moved: true };
+}
+
+
+const MAX_RUN_REQUESTS = 100;
+
+/**
+ * Run saved requests one after another (Bruno "Run folder"). Response bodies are not returned: only status, timing,
+ * assertion results and the names of captured variables, so a large run stays small.
+ */
+export async function runWorkspaceRequests(
+  workspaceRoot,
+  relPaths,
+  {
+    envId = '',
+    timeoutMs = 0,
+    stopOnFail = false,
+    linkedCollections = [],
+    globalEnv = null,
+    restrictSecretsToKnownHosts = false,
+    limits = DEFAULT_API_LIMITS,
+  } = {},
+) {
+  const list = (Array.isArray(relPaths) ? relPaths : []).map(String).filter(Boolean);
+  if (list.length === 0) throw new Error('No requests to run.');
+  if (list.length > MAX_RUN_REQUESTS) throw new Error(`Too many requests (max ${MAX_RUN_REQUESTS} per run).`);
+  const started = Date.now();
+  const results = [];
+  let stopped = false;
+  for (const relPath of list) {
+    const entry = { relPath, name: relPath, method: '', url: '', status: 0, durationMs: 0, passed: false };
+    try {
+      const req = getWorkspaceRequest(workspaceRoot, relPath, { linkedCollections });
+      entry.name = req.name;
+      entry.method = req.method;
+      entry.url = req.url;
+      if (req.method === 'WS') {
+        entry.skipped = true;
+        entry.error = 'WebSocket request skipped';
+        results.push(entry);
+        continue;
+      }
+      const res = await executeApiRequest(req, {
+        workspace: workspaceRoot,
+        envId,
+        timeoutMs,
+        linkedCollections,
+        globalEnv,
+        restrictSecretsToKnownHosts,
+        limits,
+      });
+      entry.status = res.status;
+      entry.durationMs = res.durationMs;
+      const checks = res.assertions || [];
+      entry.assertTotal = checks.length;
+      entry.assertPassed = checks.filter((c) => c.passed).length;
+      entry.failures = checks
+        .filter((c) => !c.passed)
+        .slice(0, 10)
+        .map((c) => ({ key: c.key, op: c.op, expected: c.expected, actual: c.actual, error: c.error || '' }));
+      if (res.varErrors?.length) entry.varErrors = res.varErrors.slice(0, 10);
+      if (res.varsSet?.length) entry.varsSet = res.varsSet.map((v) => v.key);
+      if (res.scriptSkipped?.length) entry.scriptSkipped = res.scriptSkipped.length;
+      entry.passed = entry.assertPassed === entry.assertTotal && !res.varErrors?.length;
+    } catch (err) {
+      entry.error = err instanceof Error ? err.message : String(err);
+    }
+    results.push(entry);
+    if (!entry.passed && !entry.skipped && stopOnFail) {
+      stopped = true;
+      break;
+    }
+  }
+  const ran = results.filter((r) => !r.skipped);
+  return {
+    results,
+    summary: {
+      total: list.length,
+      ran: ran.length,
+      passed: ran.filter((r) => r.passed).length,
+      failed: ran.filter((r) => !r.passed).length,
+      skipped: results.length - ran.length,
+      notRun: list.length - results.length,
+      stopped,
+      durationMs: Date.now() - started,
+    },
+  };
+}
+
+export function createWorkspaceFolder(workspaceRoot, folderPath) {
+  const root = resolveWorkspaceRoot(workspaceRoot);
+  const segs = String(folderPath || '')
+    .split('/')
+    .map((s) => sanitizeSlug(s, ''))
+    .filter(Boolean);
+  if (segs.length === 0) throw new Error('Enter a folder name.');
+  if (segs.length > 6) throw new Error('Folder path is too deep.');
+  const absDir = resolveInsideWorkspace(root, join('.sidekick', 'api', ...segs), { allowMissing: true });
+  if (existsSync(absDir)) throw new Error('A folder with that name already exists.');
+  mkdirSync(absDir, { recursive: true });
+  return { folder: segs.join('/') };
 }
 
 export function deleteRequestFromWorkspace(workspaceRoot, relPath, { linkedCollections = [] } = {}) {
@@ -1659,6 +2065,217 @@ function referencedVarKeys(text) {
   return keys;
 }
 
+// ---- Runtime variables (vars:post-response), per workspace, memory only ----
+const runtimeVarStore = new Map();
+
+function runtimeKey(workspace) {
+  if (!workspace) return '';
+  try {
+    return resolveWorkspaceRoot(workspace);
+  } catch {
+    return String(workspace);
+  }
+}
+
+function runtimeStoreFor(workspace) {
+  const key = runtimeKey(workspace);
+  let store = runtimeVarStore.get(key);
+  if (!store) {
+    store = new Map();
+    runtimeVarStore.set(key, store);
+  }
+  return store;
+}
+
+function getRuntimeVars(workspace) {
+  return runtimeVarStore.get(runtimeKey(workspace)) || new Map();
+}
+
+/** Masked view for the UI: names plus a short value (hidden when the name looks like a secret). */
+export function listRuntimeVars(workspace) {
+  return [...getRuntimeVars(workspace)].map(([key, value]) => ({
+    key,
+    value: maskRuntimeValue(key, value),
+    secret: isSensitiveVarKey(key),
+  }));
+}
+
+export function clearRuntimeVars(workspace) {
+  runtimeVarStore.delete(runtimeKey(workspace));
+  return { cleared: true };
+}
+
+// ---- Collection / folder level headers and variables ----
+function readLevelMeta(dir) {
+  const level = { name: '', headers: [], vars: {} };
+  let found = false;
+  for (const file of ['folder.yml', 'opencollection.yml']) {
+    const full = join(dir, file);
+    if (!existsSync(full)) continue;
+    try {
+      const meta = parseOpenCollectionMeta(readFileSync(full, 'utf-8'));
+      found = true;
+      if (meta.name && !level.name) level.name = meta.name;
+      level.headers.push(...(meta.headers || []));
+    } catch {
+      // Ignore malformed folder/collection meta
+    }
+  }
+  for (const file of ['folder.bru', 'collection.bru']) {
+    const full = join(dir, file);
+    if (!existsSync(full)) continue;
+    try {
+      const parsed = parseBru(readFileSync(full, 'utf-8'));
+      found = true;
+      if (parsed.name && parsed.name !== 'Untitled Request' && !level.name) level.name = parsed.name;
+      level.headers.push(...parsed.headers);
+      for (const v of parsed.vars.pre) {
+        if (v.enabled && isSafeVarKey(v.key.trim())) level.vars[v.key.trim()] = v.value;
+      }
+    } catch {
+      // Ignore malformed folder/collection bru
+    }
+  }
+  if (!found) return null;
+  if (!level.name) level.name = basename(dir);
+  return level;
+}
+
+/**
+ * Headers and vars:pre-request that a request inherits from its folders and collection.
+ * Inner levels win over outer ones; request-level values are applied by the caller.
+ */
+function loadInheritedContext(fileAbsPath, colAbsDir) {
+  const levels = [];
+  let cur = dirname(resolve(fileAbsPath));
+  const stop = resolve(colAbsDir);
+  while (true) {
+    const isCollection = cur === stop;
+    const meta = readLevelMeta(cur);
+    if (meta) levels.push({ ...meta, isCollection });
+    if (isCollection || dirname(cur) === cur) break;
+    cur = dirname(cur);
+  }
+  levels.reverse();
+  const headerMap = new Map();
+  const collectionVars = {};
+  const folderVars = {};
+  const varSources = [];
+  for (const lvl of levels) {
+    for (const h of lvl.headers) {
+      const key = String(h.key || '').trim();
+      if (!h.enabled || !key) continue;
+      headerMap.set(key.toLowerCase(), { key, value: h.value, enabled: true, from: lvl.name });
+    }
+    const target = lvl.isCollection ? collectionVars : folderVars;
+    for (const [k, v] of Object.entries(lvl.vars)) {
+      target[k] = v;
+      varSources.push({ key: k, from: lvl.name });
+    }
+  }
+  return { headers: [...headerMap.values()], collectionVars, folderVars, varSources };
+}
+
+const NO_INHERITED = { headers: [], collectionVars: {}, folderVars: {}, varSources: [] };
+
+function mergeInheritedHeaders(inherited, own) {
+  const ownKeys = new Set(own.filter((h) => h.enabled && h.key.trim()).map((h) => h.key.trim().toLowerCase()));
+  const kept = inherited
+    .filter((h) => !ownKeys.has(h.key.toLowerCase()))
+    .map((h) => ({ key: h.key, value: h.value, enabled: true }));
+  return [...kept, ...own];
+}
+
+/**
+ * Precedence, low to high: global < collection vars < environment < folder vars < request vars < runtime vars.
+ * Values defined in files may reference earlier layers ({{host}}/api).
+ */
+function applyVarLayers(baseVars, envOnlyVars, inherited, requestPre, runtime) {
+  const out = { ...baseVars };
+  for (const [k, v] of Object.entries(inherited.collectionVars)) {
+    if (!Object.prototype.hasOwnProperty.call(envOnlyVars, k)) out[k] = interpolateVars(v, out);
+  }
+  for (const [k, v] of Object.entries(inherited.folderVars)) out[k] = interpolateVars(v, out);
+  for (const row of requestPre || []) {
+    const k = row.key.trim();
+    if (row.enabled && isSafeVarKey(k)) out[k] = interpolateVars(row.value, out);
+  }
+  for (const [k, v] of runtime) if (isSafeVarKey(k)) out[k] = v;
+  return out;
+}
+
+/** vars:post-response and assert, evaluated against the response. Empty object when the request has neither. */
+function runResponseChecks(req, result, vars, workspace) {
+  const post = (req.vars?.post || []).filter((r) => r.enabled && r.key.trim());
+  const asserts = req.assertions || [];
+  if (post.length === 0 && asserts.length === 0) return {};
+  const ctx = buildResContext(result);
+  const out = {};
+  let live = vars;
+  if (post.length > 0) {
+    const { set, errors } = extractPostVars(post, ctx, (s) => interpolateVars(s, vars));
+    const store = runtimeStoreFor(workspace);
+    const accepted = [];
+    for (const item of set) {
+      if (!store.has(item.key) && store.size >= MAX_RUNTIME_VARS) {
+        errors.push({ key: item.key, error: `Too many runtime variables (max ${MAX_RUNTIME_VARS})` });
+        continue;
+      }
+      store.set(item.key, item.value);
+      accepted.push(item);
+    }
+    live = { ...vars };
+    for (const item of accepted) live[item.key] = item.value;
+    out.varsSet = accepted.map((item) => ({ key: item.key, value: maskRuntimeValue(item.key, item.value) }));
+    if (errors.length > 0) out.varErrors = errors;
+  }
+  const results = runAssertions(asserts, ctx, (s) => interpolateVars(s, live));
+  if (results.length > 0) out.assertions = results;
+  return out;
+}
+
+
+// Scripts in a saved .bru file are never executed. Lines that match a known pattern (bru.setVar, expect(res...))
+// are turned into the same variable / assertion rows the Vars and Assert tabs use; the rest are reported as skipped.
+function loadScriptChecks(workspace, relPath, linkedCollections) {
+  try {
+    if (!workspace || !relPath || !/\.bru$/i.test(String(relPath))) return null;
+    const root = resolveWorkspaceRoot(workspace);
+    const { absPath } = resolveRequestPath(root, relPath, linkedCollections);
+    const st = statSync(absPath);
+    if (!st.isFile() || st.size > 512 * 1024) return null;
+    const blocks = extractBruBlocks(readFileSync(absPath, 'utf-8'));
+    const textOf = (name) => blocks.filter((b) => b.name === name).map((b) => b.lines.join('\n')).join('\n');
+    const pre = interpretScript(textOf('script:pre-request'), 'pre');
+    const post = interpretScript(textOf('script:post-response'), 'post');
+    const tests = interpretScript(textOf('tests'), 'post');
+    const out = {
+      pre: pre.pre,
+      post: [...post.post, ...tests.post],
+      assertions: [...post.assertions, ...tests.assertions],
+      skipped: [...pre.skipped, ...post.skipped, ...tests.skipped],
+    };
+    return out.pre.length + out.post.length + out.assertions.length + out.skipped.length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function withScriptChecks(rawReq, checks) {
+  const addRows = (existing, extra) => {
+    const rows = Array.isArray(existing) ? [...existing] : [];
+    for (const r of extra) {
+      if (!rows.some((x) => x && String(x.key) === r.key && String(x.value) === r.value)) rows.push(r);
+    }
+    return rows;
+  };
+  return {
+    ...rawReq,
+    vars: { pre: addRows(rawReq?.vars?.pre, checks.pre), post: addRows(rawReq?.vars?.post, checks.post) },
+    assertions: addRows(rawReq?.assertions, checks.assertions),
+  };
+}
+
 function resolveRequestConnection(
   rawReq,
   {
@@ -1671,16 +2288,21 @@ function resolveRequestConnection(
   } = {},
 ) {
   const req = normalizeRequest(rawReq);
-  if (req.auth.type === 'inherit' && workspace && req.relPath) {
+  let inherited = NO_INHERITED;
+  if (workspace && req.relPath) {
     try {
       const root = resolveWorkspaceRoot(workspace);
       const { absPath } = resolveRequestPath(root, req.relPath, linkedCollections);
       const col = findCollectionRootForFile(absPath, root, linkedCollections);
       if (col) {
-        req.auth = resolveInheritedAuth(absPath, col.absDir, req.auth).effectiveAuth;
+        if (req.auth.type === 'inherit') {
+          req.auth = resolveInheritedAuth(absPath, col.absDir, req.auth).effectiveAuth;
+        }
+        inherited = loadInheritedContext(absPath, col.absDir);
+        req.headers = mergeInheritedHeaders(inherited.headers, req.headers);
       }
     } catch {
-      // Leave auth as-is if relPath cannot be resolved
+      // Leave auth and headers as-is if relPath cannot be resolved
     }
   }
 
@@ -1705,6 +2327,12 @@ function resolveRequestConnection(
       // Continue without env vars if workspace invalid
     }
   }
+
+  // Collection / folder / request variables and values captured from earlier responses
+  const runtime = getRuntimeVars(workspace);
+  vars = applyVarLayers(vars, projectVars, inherited, req.vars?.pre, runtime);
+  // Captured values often are tokens: agent requests treat them as secrets
+  secretKeys = [...new Set([...secretKeys, ...runtime.keys()])];
 
   // Global secrets span every project, so agent requests never get them: a repo's own files could
   // otherwise name any host as trusted. Removing them also keeps them out of later WebSocket payloads.
@@ -1795,15 +2423,18 @@ export async function executeApiRequest(
   {
     workspace = '',
     envId = '',
-    timeoutMs = 30000,
+    timeoutMs = 0, // 0 = use the Settings default (limits.timeoutMs)
     restrictSecretsToKnownHosts = false,
     linkedCollections = [],
     globalEnv = null,
+    limits = DEFAULT_API_LIMITS, // user-configurable caps, see api_limits.mjs
   } = {},
 ) {
   if (String(rawReq?.method || '').toUpperCase() === 'WS') {
     throw new Error('WebSocket requests use Connect instead of HTTP Send.');
   }
+  const scriptChecks = loadScriptChecks(workspace, rawReq?.relPath, linkedCollections);
+  if (scriptChecks) rawReq = withScriptChecks(rawReq, scriptChecks);
   const { req, vars, urlObj, headers, secretValues } = resolveRequestConnection(rawReq, {
     workspace,
     envId,
@@ -1840,8 +2471,10 @@ export async function executeApiRequest(
       if (f.type === 'file') {
         if (f.fileBase64) {
           const buf = Buffer.from(f.fileBase64, 'base64');
-          if (buf.byteLength > MAX_UPLOAD_BASE64_BYTES) {
-            throw new Error(`Uploaded file "${f.fileName || k}" exceeds 4 MB inline limit.`);
+          if (buf.byteLength > limits.inlineUploadBytes) {
+            throw new Error(
+              `Uploaded file "${f.fileName || k}" exceeds the ${formatLimitMb(limits.inlineUploadBytes)} MB inline limit (Settings → API Client).`,
+            );
           }
           const blob = new Blob([buf], { type: f.mimeType || 'application/octet-stream' });
           fd.append(k, blob, f.fileName || basename(f.value || 'upload.bin'));
@@ -1855,7 +2488,11 @@ export async function executeApiRequest(
           }
           const st = statSync(absFile);
           if (!st.isFile()) throw new Error(`Multipart attachment is not a file: ${rawPath}`);
-          if (st.size > 20 * 1024 * 1024) throw new Error(`Multipart file "${rawPath}" exceeds 20 MB limit.`);
+          if (st.size > limits.pathUploadBytes) {
+            throw new Error(
+              `Multipart file "${rawPath}" exceeds the ${formatLimitMb(limits.pathUploadBytes)} MB limit (Settings → API Client).`,
+            );
+          }
           const blob = new Blob([readFileSync(absFile)]);
           fd.append(k, blob, basename(absFile));
         }
@@ -1869,7 +2506,7 @@ export async function executeApiRequest(
     body = fd;
   }
 
-  const safeTimeout = Math.max(1000, Math.min(60000, Number(timeoutMs) || 30000));
+  const safeTimeout = Math.max(1000, Math.min(limits.maxTimeoutMs, Number(timeoutMs) || limits.timeoutMs));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), safeTimeout);
   const started = performance.now();
@@ -1880,7 +2517,7 @@ export async function executeApiRequest(
       headers,
       body,
       // Agent requests never follow redirects, so a trusted host cannot bounce secrets onward
-      redirect: restrictSecretsToKnownHosts ? 'manual' : 'follow',
+      redirect: restrictSecretsToKnownHosts || !limits.followRedirects ? 'manual' : 'follow',
       signal: controller.signal,
     });
 
@@ -1901,8 +2538,8 @@ export async function executeApiRequest(
           const { done, value } = await reader.read();
           if (done) break;
           totalBytes += value.byteLength;
-          if (previewBytes < MAX_RESPONSE_PREVIEW_BYTES) {
-            const remain = MAX_RESPONSE_PREVIEW_BYTES - previewBytes;
+          if (previewBytes < limits.responsePreviewBytes) {
+            const remain = limits.responsePreviewBytes - previewBytes;
             if (value.byteLength <= remain) {
               previewChunks.push(value);
               previewBytes += value.byteLength;
@@ -1936,6 +2573,7 @@ export async function executeApiRequest(
 
     let bodyText = '';
     let isJson = false;
+    let parsedJson;
     if (!isBinary) {
       bodyText = buf.toString('utf-8');
       if (
@@ -1945,7 +2583,7 @@ export async function executeApiRequest(
           bodyText.trimStart().startsWith('['))
       ) {
         try {
-          JSON.parse(bodyText);
+          parsedJson = JSON.parse(bodyText);
           isJson = true;
         } catch {
           // Leave isJson false when body isn't valid JSON
@@ -1954,7 +2592,7 @@ export async function executeApiRequest(
     }
 
     const rawFinalUrl = res.url || urlObj.toString();
-    return {
+    const result = {
       ok: res.ok,
       status: res.status,
       statusText: res.statusText || '',
@@ -1968,6 +2606,8 @@ export async function executeApiRequest(
       headers: respHeaders,
       bodyText,
     };
+    const scriptNote = scriptChecks?.skipped?.length ? { scriptSkipped: scriptChecks.skipped.slice(0, 20) } : {};
+    return { ...result, ...runResponseChecks(req, { ...result, parsedJson }, vars, workspace), ...scriptNote };
   } catch (err) {
     if (err?.name === 'AbortError') {
       throw new Error(`Request timed out after ${Math.round(safeTimeout / 1000)}s.`);
