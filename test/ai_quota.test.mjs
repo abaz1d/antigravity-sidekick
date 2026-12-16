@@ -222,14 +222,27 @@ test('quotaSnapshot uses the agy CLI first, never touches the language server, a
 });
 
 test('real spawn: runs the agy binary with the /usage arguments, and degrades cleanly when it is missing or broken', async () => {
-  const { chmodSync, mkdtempSync, realpathSync, writeFileSync } = await import('node:fs');
+  const { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
+  const isWin = process.platform === 'win32';
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sk-agy-')));
-  const fake = join(dir, 'agy');
-  // prints the usage JSON only when called exactly like the real CLI; otherwise exits non-zero
-  writeFileSync(fake, `#!/bin/sh\n[ "$1" = "-p" ] && [ "$2" = "/usage" ] && [ "$3" = "--output-format" ] && [ "$4" = "json" ] || exit 2\ncat <<'JSON'\n${JSON.stringify(AGY_USAGE())}\nJSON\n`);
-  chmodSync(fake, 0o755);
+  const fake = join(dir, isWin ? 'agy.cmd' : 'agy');
+  const broken = join(dir, isWin ? 'agy-broken.cmd' : 'agy-broken');
+  if (isWin) {
+    writeFileSync(join(dir, 'agy-usage.json'), JSON.stringify(AGY_USAGE()));
+    writeFileSync(
+      fake,
+      '@echo off\r\nif not "%~1"=="-p" exit /b 2\r\nif not "%~2"=="/usage" exit /b 2\r\nif not "%~3"=="--output-format" exit /b 2\r\nif not "%~4"=="json" exit /b 2\r\ntype "%~dp0agy-usage.json"\r\n',
+    );
+    writeFileSync(broken, '@echo off\r\nexit /b 1\r\n');
+  } else {
+    // prints the usage JSON only when called exactly like the real CLI; otherwise exits non-zero
+    writeFileSync(fake, `#!/bin/sh\n[ "$1" = "-p" ] && [ "$2" = "/usage" ] && [ "$3" = "--output-format" ] && [ "$4" = "json" ] || exit 2\ncat <<'JSON'\n${JSON.stringify(AGY_USAGE())}\nJSON\n`);
+    chmodSync(fake, 0o755);
+    writeFileSync(broken, '#!/bin/sh\nexit 1\n');
+    chmodSync(broken, 0o755);
+  }
   const savedAgy = process.env.SIDEKICK_AGY;
   const savedPath = process.env.PATH;
   try {
@@ -241,16 +254,13 @@ test('real spawn: runs the agy binary with the /usage arguments, and degrades cl
     assert.equal(ok.lowest.short, 'Claude');
 
     // binary that fails → cli_failed (and the language server fallback has nothing to offer)
-    const broken = join(dir, 'agy-broken');
-    writeFileSync(broken, '#!/bin/sh\nexit 1\n');
-    chmodSync(broken, 0o755);
     process.env.SIDEKICK_AGY = broken;
     resetQuotaForTests();
     assert.deepEqual(await quotaSnapshot({ force: true, deps: { ps: async () => '' } }), { ok: false, reason: 'cli_failed' });
 
     // no agy anywhere → quota is simply unavailable, with a reason the UI can explain
     delete process.env.SIDEKICK_AGY;
-    process.env.PATH = dir.replace(/agy$/, '') + '/nonexistent-bin';
+    process.env.PATH = join(dir, 'nonexistent-bin');
     resetQuotaForTests();
     const none = await quotaSnapshot({ force: true, deps: { ps: async () => '  1 /bin/zsh', findAgy: async () => null } });
     assert.deepEqual(none, { ok: false, reason: 'not_running' });
@@ -259,5 +269,6 @@ test('real spawn: runs the agy binary with the /usage arguments, and degrades cl
     else process.env.SIDEKICK_AGY = savedAgy;
     process.env.PATH = savedPath;
     resetQuotaForTests();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

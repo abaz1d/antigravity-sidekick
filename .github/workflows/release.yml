@@ -42,12 +42,17 @@ jobs:
           node-version: '22'
           cache: npm
 
-      - name: Install dependencies, build UI, and run tests
-        run: |
-          npm ci
-          npm run build
-          npm test
-          npm prune --omit=dev
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build UI bundle
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+      - name: Prune dev dependencies
+        run: npm prune --omit=dev
 
       - name: Build macOS Menu Bar VPN helper
         if: matrix.os == 'macos-latest'

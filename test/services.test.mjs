@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import {
   dockerContainerAction,
@@ -576,7 +576,10 @@ test('task runs: process tree, busy detection, project ports, stop and pins', as
     const store = new TaskPinStore(dir);
     assert.deepEqual(store.set('/ws', ['pkg:dev', 'pkg:dev', 'compose:compose.yaml']), ['pkg:dev', 'compose:compose.yaml']);
     store.set('/other', ['make:run']);
-    assert.deepEqual(new TaskPinStore(dir).getMany(['/ws', '/other']), { '/ws': ['pkg:dev', 'compose:compose.yaml'], '/other': ['make:run'] });
+    assert.deepEqual(new TaskPinStore(dir).getMany(['/ws', '/other']), {
+      [resolve('/ws')]: ['pkg:dev', 'compose:compose.yaml'],
+      [resolve('/other')]: ['make:run'],
+    });
     store.set('/ws', []);
     assert.deepEqual(new TaskPinStore(dir).get('/ws'), []);
   } finally {

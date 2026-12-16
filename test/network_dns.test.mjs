@@ -130,7 +130,9 @@ test('recordVpnActivation snapshots clean DNS privately and never pins leftover 
   const first = recordVpnActivation(dir, clean, ['192.168.1.1'], { interfaces: LAN });
   assert.equal(first.snapshotted, true);
   assert.deepEqual(readDnsBackup(dir), { services: { 'Wi-Fi': ['9.9.9.9'] }, vpnDns: ['192.168.1.1'] });
-  assert.equal(statSync(join(dir, 'wireguard', 'dns-backup.json')).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(join(dir, 'wireguard', 'dns-backup.json')).mode & 0o777, 0o600);
+  }
 
   const second = recordVpnActivation(dir, STALE, ['10.8.0.1'], { interfaces: LAN });
   assert.equal(second.snapshotted, false, 'current DNS is the leftover, keep the earlier snapshot');

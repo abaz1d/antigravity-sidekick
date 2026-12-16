@@ -13,7 +13,7 @@ import { access } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 const PLATFORM = process.platform;
 const ENDPOINT = '/exa.language_server_pb.LanguageServerService/GetUserStatus';
@@ -189,17 +189,19 @@ const firstWord = (name) => String(name || '').trim().split(/\s+/)[0] || '';
 
 async function findAgy() {
   if (Date.now() - agyPathCache.at < 60_000) return agyPathCache.path;
+  const isWin = PLATFORM === 'win32';
+  const names = isWin ? ['agy.cmd', 'agy.exe', 'agy'] : ['agy'];
+  const pathDirs = String(process.env.PATH || '').split(delimiter).filter(Boolean);
   const candidates = [
     process.env.SIDEKICK_AGY,
-    ...String(process.env.PATH || '').split(':').filter(Boolean).map((d) => join(d, 'agy')),
-    join(homedir(), '.local', 'bin', 'agy'),
-    '/opt/homebrew/bin/agy',
-    '/usr/local/bin/agy',
+    ...pathDirs.flatMap((d) => names.map((n) => join(d, n))),
+    ...names.map((n) => join(homedir(), '.local', 'bin', n)),
+    ...(isWin ? [] : ['/opt/homebrew/bin/agy', '/usr/local/bin/agy']),
   ].filter(Boolean);
   let found = null;
   for (const c of candidates) {
     try {
-      await access(c, fsConstants.X_OK);
+      await access(c, isWin ? fsConstants.F_OK : fsConstants.X_OK);
       found = c;
       break;
     } catch {
@@ -212,8 +214,13 @@ async function findAgy() {
 
 function runAgy(agyPath) {
   return new Promise((resolve, reject) => {
+    const useCmd = PLATFORM === 'win32' && /\.(?:cmd|bat)$/i.test(agyPath);
+    const cmd = useCmd ? process.env.ComSpec || 'cmd.exe' : agyPath;
+    const args = useCmd
+      ? ['/d', '/c', agyPath, '-p', '/usage', '--output-format', 'json']
+      : ['-p', '/usage', '--output-format', 'json'];
     // stdin is closed up front so the CLI can never wait for input
-    const child = spawn(agyPath, ['-p', '/usage', '--output-format', 'json'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
     const chunks = [];
     let size = 0;
     const timer = setTimeout(() => {
