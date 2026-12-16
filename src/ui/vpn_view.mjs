@@ -59,6 +59,14 @@ export function createVpnController({
     repairBusy: false,
   };
 
+  /** Address(es) of a tunnel as text. `interface` is an object for WireGuard ({ addresses: [...] }), a string for others. */
+  function tunnelAddressText(t) {
+    if (typeof t?.address === 'string' && t.address) return t.address;
+    const iface = t?.interface;
+    if (iface && typeof iface === 'object') return Array.isArray(iface.addresses) ? iface.addresses.join(', ') : '';
+    return typeof iface === 'string' ? iface : '';
+  }
+
   function protocolShortTag(t) {
     const p = String(t?.protocol || '').toLowerCase();
     if (p === 'wireguard') return 'WG';
@@ -597,7 +605,7 @@ export function createVpnController({
           (t) =>
             String(t.name || '').toLowerCase().includes(q) ||
             String(t.protocolLabel || protocolShortTag(t)).toLowerCase().includes(q) ||
-            String(t.interface || '').toLowerCase().includes(q),
+            tunnelAddressText(t).toLowerCase().includes(q),
         )
       : vpnState.tunnels;
 
@@ -639,7 +647,7 @@ export function createVpnController({
           const failed = vpnState.busyId !== t.id && t.state === 'disconnected' && Boolean(t.lastError);
           const st = vpnState.busyId === t.id ? 'connecting' : failed ? 'failed' : t.state;
           const tag = protocolShortTag(t);
-          const sub = [t.address || t.interface || t.protocolLabel || '', t.status && t.status !== 'disconnected' ? t.status : ''].filter(Boolean).join(' · ');
+          const sub = [tunnelAddressText(t) || t.protocolLabel || '', t.status && t.status !== 'disconnected' ? t.status : ''].filter(Boolean).join(' · ');
           const toggleHint = vpnState.supported
             ? ` · Double-click to ${isConnected ? 'disconnect' : 'connect'}`
             : '';

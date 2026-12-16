@@ -324,15 +324,13 @@ function backupForUndo(abs, dataDir) {
 
 const MAC_TRASH_JXA = `ObjC.import('Foundation');
 function run(argv) {
-  const out = [];
+  const fm = $.NSFileManager.defaultManager;
   for (const p of argv) {
-    const res = Ref();
-    const err = Ref();
-    const ok = $.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError($.NSURL.fileURLWithPath(p), res, err);
-    if (!ok) throw new Error('Could not move to Trash: ' + p + ' ' + (err[0] ? ObjC.unwrap(err[0].localizedDescription) : ''));
-    out.push(res[0] ? ObjC.unwrap(res[0].path) : '');
+    // Pass null for out-params (resultingItemURL/error): dereferencing JXA Ref out-params segfaults on macOS.
+    const ok = fm.trashItemAtURLResultingItemURLError($.NSURL.fileURLWithPath(p), null, null);
+    if (!ok) throw 'Could not move to Trash: ' + p;
   }
-  return JSON.stringify(out);
+  return JSON.stringify(argv.map(() => ''));
 }`;
 
 async function osTrash(absPaths, { platform = process.platform, execFn = execFileAsync, home = homedir() } = {}) {
@@ -392,7 +390,13 @@ export async function trashEntries(workspaceRoot, relPaths, { dataDir, platform,
     );
   } catch (err) {
     for (const id of backups) if (id) rmSync(join(undoDir(dataDir), id), { recursive: true, force: true });
-    throw new Error(String(err?.stderr || err?.message || err).trim().split('\n').pop() || 'Move to Trash failed.');
+    const stderr = String(err?.stderr || '').trim();
+    const msg = stderr
+      ? stderr.split('\n').pop()
+      : err?.signal
+        ? `Move to Trash failed (${err.signal}).`
+        : String(err?.message || err).trim().split('\n')[0];
+    throw new Error(msg || 'Move to Trash failed.');
   }
   return {
     workspace: root,
