@@ -354,6 +354,6 @@ All five operational sidebars (`vpn`, `hosts`, `api`, `db`, `services`) share on
 ### Don't:
 - **Don't** add drop shadows (`box-shadow`) to resting cards, sidebar sections, tabs, or inline buttons.
 - **Don't** introduce unprompted accent hues (gradients, neon glows, decorative pills) outside the Signal Cobalt / Emerald / Amber / Coral palette.
-- **Don't** replace or alter the preserved Sidekick footprint/workbench logo mark (`assets/logo.svg`) or strip keyboard shortcut hints from toolbars and welcome rows.
+- **Don't** replace or alter the Sidekick `/sk` Prompt logo mark (`assets/logo.svg`) or strip keyboard shortcut hints from toolbars and welcome rows.
 - **Don't** hardcode dark-only or light-only hex colors in component styles when a semantic `--sk-*` CSS custom property exists.
 - **Don't** use `window.confirm` or `window.alert` inside the sandboxed MCP App webview; use `.sk-dialog` or `.inline-confirm` patterns instead.

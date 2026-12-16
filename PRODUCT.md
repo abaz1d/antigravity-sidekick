@@ -34,7 +34,7 @@ Unlike standalone desktop clients (Postman, TablePlus, Termius, Tower) or generi
 
 ## Brand Commitments
 
-- **Logo & identity**: Preserve `assets/logo.svg` and the Sidekick name/footprint icon motif as the product's visual mark.
+- **Logo & identity**: Use `assets/logo.svg` (`/sk` Prompt & right-rail mark) and the Sidekick name as the product's visual mark.
 - **Design direction**: Currently open for full visual overhaul while respecting Dark/Light host adaptation and Operate-mode usability.
 
 ## Evidence on Hand
