@@ -74,6 +74,8 @@ export function buildCommandPaletteItems(ctx) {
     { id: 'view.services', category: 'View', label: 'Show Services, Ports & Docker', keywords: 'tasks containers', shortcut: k('⇧⌘Y', 'Ctrl+Shift+Y'), run: () => actions.showView?.('services') },
     { id: 'view.toggleSidebar', category: 'View', label: 'Toggle Side Bar Visibility', when: canToggleSidebar, run: () => actions.toggleSidebar?.() },
     { id: 'view.toggleTerminal', category: 'View', label: 'Toggle Terminal Drawer', shortcut: k('⌃`', 'Ctrl+`'), run: () => actions.toggleTerminal?.() },
+    { id: 'view.toggleProblems', category: 'View', label: 'Toggle Problems', keywords: 'errors warnings syntax panel', run: () => actions.toggleProblems?.() },
+    { id: 'view.toggleOutput', category: 'View', label: 'Toggle Output', keywords: 'log notifications errors panel', run: () => actions.toggleOutput?.() },
     { id: 'view.togglePrivacy', category: 'View', label: 'Toggle Privacy Mode (Mask Secrets)', shortcut: k('⌥⌘P', 'Alt+Ctrl+P'), run: () => actions.togglePrivacy?.() },
 
     // Files & Tabs

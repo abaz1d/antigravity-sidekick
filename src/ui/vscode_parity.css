@@ -1078,29 +1078,6 @@ select {
   border-bottom: 1px solid var(--sk-border);
 }
 
-.term-panel-title {
-  height: 34px;
-  margin: 0 0 0 4px;
-  padding: 0 6px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--sk-text-bright);
-  border-bottom: none;
-  position: relative;
-}
-
-.term-panel-title::after {
-  content: '';
-  position: absolute;
-  left: 6px;
-  right: 6px;
-  bottom: 0;
-  height: 2px;
-  background: var(--sk-tab-active-border);
-}
-
 .term-actions {
   gap: 2px;
 }

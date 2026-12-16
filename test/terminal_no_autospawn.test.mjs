@@ -207,3 +207,75 @@ test('split panes survive a stale remote pull and wake syncs without turning int
     env.restore();
   }
 });
+
+test('showDrawer (Problems / Output) opens the drawer without starting a terminal', { skip: skipDom }, async () => {
+  const env = setupDom();
+  let ctrl = null;
+  try {
+    const esbuild = (await import('esbuild')).default;
+    const bundled = await esbuild.build({
+      entryPoints: [join(process.cwd(), 'src/ui/terminal_drawer.mjs')],
+      bundle: true,
+      format: 'esm',
+      write: false,
+      plugins: [
+        {
+          name: 'stub-xterm',
+          setup(build) {
+            build.onResolve({ filter: /^@xterm\/(xterm|addon-fit)$/ }, (args) => ({ path: args.path, namespace: 'stub-xterm' }));
+            build.onLoad({ filter: /.*/, namespace: 'stub-xterm' }, (args) => ({
+              contents:
+                args.path === '@xterm/xterm'
+                  ? `export class Terminal {
+                      constructor() { this.cols = 80; this.rows = 24; this.options = {}; }
+                      loadAddon() {} open(el) { el.innerHTML = '<div class="xterm"></div>'; } write() {} focus() {}
+                      reset() {} dispose() {} hasSelection() { return false; }
+                      attachCustomKeyEventHandler() {} onData() {}
+                    }`
+                  : `export class FitAddon { fit() {} }`,
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const modUrl = `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text, 'utf8').toString('base64')}`;
+    const { createTerminalController } = await import(modUrl);
+    const opened = [];
+    let reveals = 0;
+    ctrl = createTerminalController({
+      onRevealTerminal: () => {
+        reveals++;
+      },
+      callTool: async (name) => {
+        if (name === 'sidekick_term_open') opened.push(name);
+        return {};
+      },
+      getWorkspace: () => '/proj/a',
+      getWorkspaces: () => ['/proj/a'],
+      getDefaultTerminalCwd: () => '/proj/a',
+      getSettings: () => ({}),
+      showToast: () => {},
+      onStateChange: () => {},
+    });
+    ctrl.mount();
+    assert.equal(ctrl.isOpen(), false);
+    ctrl.showDrawer();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(ctrl.isOpen(), true);
+    assert.equal(document.getElementById('terminalDrawer').hidden, false);
+    assert.equal(ctrl.getCounts().total, 0, 'no terminal may be created');
+    assert.deepEqual(opened, []);
+    assert.equal(reveals, 0, 'showing Problems / Output must not switch back to the Terminal tab');
+    ctrl.showDrawer(); // idempotent
+    assert.equal(ctrl.getCounts().total, 0);
+    // The terminal itself still starts on demand from the same state
+    await ctrl.openDrawer();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(ctrl.getCounts().total, 1);
+    assert.ok(reveals >= 1, 'opening a terminal brings the Terminal tab forward');
+  } finally {
+    ctrl?.disposeAll(); // closes the control socket / timers so the test process can exit
+    env.restore();
+  }
+});

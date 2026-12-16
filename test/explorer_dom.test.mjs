@@ -296,6 +296,38 @@ test('explorer multi-select, trash with undo, cut/paste, validation and find', {
   }
 });
 
+test('open panes get a sash; dragging it resizes that pane, saves the height and double-click resets it', { skip }, async () => {
+  const dom = setupDom();
+  try {
+    const { createExplorerController, adjacentHeights } = await import('../src/ui/explorer.mjs?sash');
+    ({ buildPathMenuItems } = await import('../src/ui/path_menu.mjs'));
+    assert.deepEqual(adjacentHeights(200, 200, -50), { above: 150, below: 250 }, 'drag up: the pane below grows');
+    assert.deepEqual(adjacentHeights(200, 200, 70), { above: 270, below: 130 }, 'drag down: the pane above grows');
+    assert.deepEqual(adjacentHeights(200, 100, 500), { above: 244, below: 56 }, 'never under the minimum below');
+    assert.deepEqual(adjacentHeights(100, 300, -500), { above: 56, below: 344 }, 'never under the minimum above');
+    assert.deepEqual(adjacentHeights(30, 200, -40, 30), { above: 30, below: 200 }, 'a squeezed tree stays as it is, no jump');
+    assert.deepEqual(adjacentHeights(30, 200, 40, 30), { above: 70, below: 160 }, 'and can still be grown');
+
+    window.localStorage.setItem('sidekick:explorerPanes', JSON.stringify({ openEditors: false, outline: true, timeline: false }));
+    window.localStorage.setItem('sidekick:explorerPaneHeights', JSON.stringify({ outline: 180, timeline: 5 }));
+    const h = makeHarness(createExplorerController);
+    h.render();
+    const outline = document.querySelector('.pane-outline');
+    assert.equal(outline.style.flex, '0 1 180px', 'saved height applies to the open pane');
+    assert.ok(outline.querySelector(':scope > .pane-sash[data-pane-sash="outline"]'));
+    assert.equal(document.querySelectorAll('.pane-sash').length, 1, 'closed panes have no sash');
+    assert.ok(!document.querySelector('.pane-timeline').getAttribute('style'), 'a nonsense saved height is ignored');
+
+    outline.querySelector('.pane-sash').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+    assert.equal(outline.style.flex, '');
+    assert.deepEqual(JSON.parse(window.localStorage.getItem('sidekick:explorerPaneHeights')), {});
+    h.render();
+    assert.ok(!document.querySelector('.pane-outline').getAttribute('style'), 'reset height stays reset after a re-render');
+  } finally {
+    dom.restore();
+  }
+});
+
 test('folder context menu: every item works from the Explorer (the screenshot menu)', { skip }, async () => {
   const dom = setupDom();
   try {

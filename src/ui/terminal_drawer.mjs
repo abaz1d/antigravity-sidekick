@@ -14,6 +14,18 @@ import { ci } from './codicons.mjs';
 import { VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import { attachShellIntegration } from './terminal_shell_integration.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  clampSidebarWidth,
+  equalWeights,
+  loadSidebarWidth,
+  loadSplitWeights,
+  normalizeWeights,
+  resizeAdjacent,
+  saveSidebarWidth,
+  saveSplitWeights,
+  toWeights,
+} from './terminal_resize.mjs';
 
 const TERM_ICONS = {
   prompt: ci('terminal'),
@@ -190,6 +202,7 @@ export function createTerminalController({
   openTerminalSettings,
   openTerminalMonitor,
   onApprovals,
+  onRevealTerminal,
 }) {
   const $ = (id) => document.getElementById(id);
   const activeWsList = () => {
@@ -205,6 +218,7 @@ export function createTerminalController({
     open: false,
     maximized: false,
     sidebarVisible: true,
+    sidebarWidth: loadSidebarWidth(),
     height: 260,
     width: 340,
     groups: [], // [{ id, panes: [session, ...] }]
@@ -344,6 +358,86 @@ export function createTerminalController({
     };
   }
 
+  // ---- Resizing: split terminals (border between panes) ----------------------------------------------
+
+  /** Content width of a pane: flex shares only the space left after padding and border, so weights follow that. */
+  function paneContentWidth(session) {
+    const el = session.paneEl;
+    let frame = 0;
+    try {
+      const cs = getComputedStyle(el);
+      for (const k of ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth']) frame += parseFloat(cs[k]) || 0;
+    } catch {
+      // no layout engine (tests): treat as 0
+    }
+    return Math.max(0, (el.offsetWidth || 0) - frame);
+  }
+
+  /** The proportions of a split group: its own, else the last ones used for that many terminals, else equal. */
+  function groupWeights(group) {
+    const n = group.panes.length;
+    if (n < 2) return null;
+    if (!normalizeWeights(group.weights, n)) group.weights = loadSplitWeights(n) || equalWeights(n);
+    return group.weights;
+  }
+
+  function applyGroupWeights(group) {
+    const weights = groupWeights(group);
+    group.panes.forEach((s, i) => {
+      s.paneEl.style.flex = weights ? `${weights[i]} 1 0` : '';
+    });
+  }
+
+  function wirePaneSash(sash, sessionId) {
+    let drag = null;
+    wireSashDrag(sash, {
+      start: (e) => {
+        const found = findSessionAndGroup(sessionId);
+        if (!found || found.idx < 1) return;
+        drag = { group: found.group, index: found.idx - 1, startX: e.clientX, widths: found.group.panes.map(paneContentWidth) };
+      },
+      move: (e) => {
+        if (!drag) return;
+        const weights = toWeights(resizeAdjacent(drag.widths, drag.index, e.clientX - drag.startX));
+        if (!weights) return;
+        drag.group.weights = weights;
+        applyGroupWeights(drag.group);
+        scheduleFitActive();
+      },
+      end: () => {
+        if (drag) saveSplitWeights(drag.group.panes.length, drag.group.weights);
+        drag = null;
+        scheduleFitActive({ focus: true });
+      },
+    });
+    sash.ondblclick = () => {
+      const found = findSessionAndGroup(sessionId);
+      if (!found) return;
+      found.group.weights = equalWeights(found.group.panes.length);
+      applyGroupWeights(found.group);
+      saveSplitWeights(found.group.panes.length, found.group.weights);
+      scheduleFitActive({ focus: true });
+    };
+  }
+
+  /** The draggable border sits inside the left edge of every pane after the first, so it moves with the layout. */
+  function syncPaneSash(session, wanted) {
+    const el = session.paneEl;
+    const existing = [...el.children].find((c) => c.classList?.contains('term-pane-sash'));
+    if (!wanted) {
+      existing?.remove();
+      return;
+    }
+    if (existing) return;
+    const sash = document.createElement('div');
+    sash.className = 'term-pane-sash';
+    sash.setAttribute('role', 'separator');
+    sash.setAttribute('aria-orientation', 'vertical');
+    sash.title = 'Drag to resize · double-click to reset';
+    wirePaneSash(sash, session.id);
+    el.appendChild(sash);
+  }
+
   function renderDrawerChrome() {
     const drawer = $('terminalDrawer');
     const sash = $('termSash');
@@ -361,6 +455,7 @@ export function createTerminalController({
     }
     drawer.classList.toggle('maximized', termState.maximized);
     drawer.classList.toggle('sidebar-hidden', !termState.sidebarVisible);
+    drawer.style.setProperty('--sk-term-sidebar-w', `${termState.sidebarWidth}px`);
     if (!termState.maximized) {
       if (rightDock) {
         drawer.style.height = '';
@@ -416,6 +511,7 @@ export function createTerminalController({
     const mountedPaneEls = new Set();
     for (const g of termState.groups) {
       const showGroup = g.id === termState.activeGroupId;
+      const weights = showGroup ? groupWeights(g) : null;
       for (let i = 0; i < g.panes.length; i++) {
         const s = g.panes[i];
         mountedPaneEls.add(s.paneEl);
@@ -423,6 +519,8 @@ export function createTerminalController({
         s.paneEl.classList.toggle('has-left-border', showGroup && i > 0);
         s.paneEl.classList.toggle('focused', s.id === termState.activeSessionId);
         s.paneEl.style.order = String(i);
+        s.paneEl.style.flex = weights ? `${weights[i]} 1 0` : '';
+        syncPaneSash(s, showGroup && i > 0);
       }
     }
     for (const child of [...viewport.children]) {
@@ -823,7 +921,10 @@ export function createTerminalController({
     autoDefault = false,
   } = {}) {
     const prevOpen = termState.open;
-    if (open && !attachOnly) termState.open = true;
+    if (open && !attachOnly) {
+      termState.open = true;
+      revealTerminal();
+    }
     beginOpening();
     renderDrawerChrome();
 
@@ -1251,6 +1352,7 @@ export function createTerminalController({
         termState.activeGroupId = conflict.group.id;
         termState.activeSessionId = existing.id;
         termState.open = true;
+        revealTerminal();
         renderDrawerChrome();
         if (pendingInput) writeToSession(existing, pendingInput);
         scheduleFitActive({ focus: true });
@@ -1423,6 +1525,7 @@ export function createTerminalController({
         termState.activeGroupId = mounted.group.id;
         termState.activeSessionId = existing.id;
         termState.open = true;
+        revealTerminal();
       }
       renderDrawerChrome();
       if (termState.open) scheduleFitActive({ focus: ev.focusDrawer !== false });
@@ -1825,7 +1928,10 @@ export function createTerminalController({
           }
         }
       }
-      if (agentFocusedDrawer) termState.open = true;
+      if (agentFocusedDrawer) {
+        termState.open = true;
+        revealTerminal();
+      }
       if (restoreActiveSessionId) {
         const found = findSessionAndGroup(restoreActiveSessionId);
         if (found) {
@@ -1857,6 +1963,7 @@ export function createTerminalController({
     termState.activeGroupId = found.group.id;
     termState.activeSessionId = found.session.id;
     termState.open = true;
+    revealTerminal();
     renderDrawerChrome();
     scheduleFitActive({ focus: true });
   }
@@ -1869,6 +1976,7 @@ export function createTerminalController({
       termState.activeSessionId = g.panes[0].id;
     }
     termState.open = true;
+    revealTerminal();
     renderDrawerChrome();
     scheduleFitActive({ focus: true });
   }
@@ -1887,6 +1995,7 @@ export function createTerminalController({
         return 1;
       }
       termState.open = true;
+      revealTerminal();
       renderDrawerChrome();
       for (const s of live) writeToSession(s, payload);
       scheduleFitActive({ focus: true });
@@ -1911,6 +2020,7 @@ export function createTerminalController({
         termState.activeSessionId = pair.session.id;
       }
       termState.open = true;
+      revealTerminal();
       renderDrawerChrome();
       for (let i = 0; i < 10; i++) {
         if (target.ws?.readyState === WebSocket.OPEN || target.transport === 'ipc') break;
@@ -1937,6 +2047,23 @@ export function createTerminalController({
       notifyChange();
     }
     return true;
+  }
+
+  /** A terminal was opened, selected or driven (by the user or the agent): the panel must show it, not Problems / Output. */
+  function revealTerminal() {
+    try {
+      onRevealTerminal?.();
+    } catch {
+      // The panel switch is cosmetic; never break terminal handling for it
+    }
+  }
+
+  /** Shows the drawer for a non-terminal panel (Problems / Output): never starts a terminal. */
+  function showDrawer() {
+    if (termState.open) return;
+    termState.open = true;
+    renderDrawerChrome();
+    notifyChange();
   }
 
   async function toggleDrawer() {
@@ -2272,6 +2399,32 @@ export function createTerminalController({
       };
     }
 
+    // Width of the terminals list: drag its left edge, double-click to reset
+    const listSash = $('termSidebarSash');
+    if (listSash) {
+      const setListWidth = (px) => {
+        const bodyWidth = listSash.parentElement?.getBoundingClientRect?.().width || 0;
+        termState.sidebarWidth = clampSidebarWidth(px, bodyWidth);
+        $('terminalDrawer')?.style.setProperty('--sk-term-sidebar-w', `${termState.sidebarWidth}px`);
+        scheduleFitActive();
+      };
+      wireSashDrag(listSash, {
+        move: (e) => {
+          const rect = listSash.parentElement?.getBoundingClientRect?.();
+          if (rect) setListWidth(rect.right - e.clientX);
+        },
+        end: () => {
+          saveSidebarWidth(termState.sidebarWidth);
+          scheduleFitActive({ focus: true });
+        },
+      });
+      listSash.ondblclick = () => {
+        setListWidth(SIDEBAR_DEFAULT_WIDTH);
+        saveSidebarWidth(termState.sidebarWidth);
+        scheduleFitActive({ focus: true });
+      };
+    }
+
     // Resize sash for terminal drawer (vertical split when right-docked, horizontal when bottom-docked)
     const sash = $('termSash');
     if (sash) {
@@ -2352,6 +2505,7 @@ export function createTerminalController({
     selectSession,
     hasSession: (id) => Boolean(findSessionAndGroup(id)),
     openDrawer,
+    showDrawer,
     toggleDrawer,
     sendToActive,
     syncTheme,

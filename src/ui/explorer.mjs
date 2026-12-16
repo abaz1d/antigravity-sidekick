@@ -3,6 +3,7 @@
 // find-in-tree, inline new/rename boxes, cut/copy/paste, drag & drop (move/copy, from Finder,
 // out to Finder), Trash + Undo/Redo, compact folders, file nesting, gitignored dimming,
 // sticky scroll, active indent guides, auto reveal, syntax "Problems" decorations and Compare.
+import { wireSashDrag } from './sash_drag.mjs';
 import {
   ROW_HEIGHT,
   activeGuideKey,
@@ -40,6 +41,37 @@ function loadPaneState() {
     // storage unavailable
   }
   return { openEditors: false, outline: false, timeline: false };
+}
+
+const PANE_HEIGHT_KEY = 'sidekick:explorerPaneHeights';
+const PANE_MIN_HEIGHT = 56;
+const PANE_IDS = ['openEditors', 'outline', 'timeline'];
+
+/** A sash moves the border between two neighbouring panes: one grows by what the other loses, neither goes under its minimum. */
+export function adjacentHeights(above, below, delta, minAbove = PANE_MIN_HEIGHT, minBelow = PANE_MIN_HEIGHT) {
+  const lo = Math.min(0, minAbove - above); // dragging up: `above` may shrink down to its minimum
+  const hi = Math.max(0, below - minBelow); // dragging down: `below` may shrink down to its minimum
+  const d = Math.round(Math.min(hi, Math.max(lo, Number(delta) || 0)));
+  return { above: above + d, below: below - d };
+}
+
+function loadPaneHeights() {
+  const out = {};
+  try {
+    const raw = JSON.parse(globalThis.localStorage?.getItem(PANE_HEIGHT_KEY) || 'null');
+    for (const id of PANE_IDS) if (Number(raw?.[id]) >= PANE_MIN_HEIGHT) out[id] = Math.round(Number(raw[id]));
+  } catch {
+    // storage unavailable
+  }
+  return out;
+}
+
+function savePaneHeights(heights) {
+  try {
+    globalThis.localStorage?.setItem(PANE_HEIGHT_KEY, JSON.stringify(heights));
+  } catch {
+    // storage unavailable
+  }
 }
 
 function savePaneState(panes) {
@@ -103,6 +135,7 @@ export function createExplorerController(deps) {
     saveAllDirtyTabs,
     findInFolder,
     onSessionChange,
+    onProblemsChanged,
   } = deps;
 
   const ex = {
@@ -116,6 +149,7 @@ export function createExplorerController(deps) {
     find: { open: false, query: '', filter: false },
     edit: null, // { kind: 'new'|'rename', isDir, ws, parentRel, key?, value, error, warning }
     panes: loadPaneState(),
+    paneHeights: loadPaneHeights(), // px per open pane the user resized; the folder tree takes the rest
     problems: new Map(), // fileKey -> [{ severity, message, line, col }]
     problemDirs: new Set(),
     compareSource: null, // { ws, rel }
@@ -398,6 +432,16 @@ export function createExplorerController(deps) {
     return `<div class="tree-row editing" data-ws="${esc(ws)}" style="padding-left:${pad}px"><span class="tree-chevron">${ex.edit.isDir ? ICONS.chevronRight : ''}</span><span class="tree-icon">${icon}</span><span class="tree-name">${editBoxHtml()}</span></div>`;
   }
 
+  /** The sash on the top edge of an open pane (drag up = taller), plus the saved height as a flex basis. */
+  function paneSash(id) {
+    return `<div class="pane-sash" data-pane-sash="${id}" role="separator" aria-orientation="horizontal" aria-label="Resize ${id}" title="Drag to resize, double-click to reset"></div>`;
+  }
+
+  function paneStyle(id) {
+    const h = ex.paneHeights[id];
+    return h ? ` style="flex:0 1 ${h}px"` : '';
+  }
+
   function paneHeader(id, title, { actions = '', badge = '' } = {}) {
     const open = Boolean(ex.panes[id]);
     return `<div class="section-header pane-header" data-pane-toggle="${id}" role="button" aria-expanded="${open}"><span class="tree-chevron">${open ? ICONS.chevronDown : ICONS.chevronRight}</span><span class="tree-name">${esc(title)}</span>${badge}<span class="pane-actions">${actions}</span></div>`;
@@ -428,7 +472,7 @@ export function createExplorerController(deps) {
             .join('')
         : '<div class="sidebar-empty pane-empty">No editors open.</div>';
     }
-    return `<section class="explorer-pane pane-open-editors${ex.panes.openEditors ? ' open' : ''}">${paneHeader('openEditors', 'Open Editors', { actions, badge })}${ex.panes.openEditors ? `<div class="pane-body scroller">${body}</div>` : ''}</section>`;
+    return `<section class="explorer-pane pane-open-editors${ex.panes.openEditors ? ' open' : ''}"${ex.panes.openEditors ? paneStyle('openEditors') : ''}>${ex.panes.openEditors ? paneSash('openEditors') : ''}${paneHeader('openEditors', 'Open Editors', { actions, badge })}${ex.panes.openEditors ? `<div class="pane-body scroller">${body}</div>` : ''}</section>`;
   }
 
   function activeFileTab() {
@@ -470,7 +514,7 @@ export function createExplorerController(deps) {
         }
       }
     }
-    return `<section class="explorer-pane pane-outline${ex.panes.outline ? ' open' : ''}">${paneHeader('outline', 'Outline', { actions })}${ex.panes.outline ? `<div class="pane-body scroller">${body}</div>` : ''}</section>`;
+    return `<section class="explorer-pane pane-outline${ex.panes.outline ? ' open' : ''}"${ex.panes.outline ? paneStyle('outline') : ''}>${ex.panes.outline ? paneSash('outline') : ''}${paneHeader('outline', 'Outline', { actions })}${ex.panes.outline ? `<div class="pane-body scroller">${body}</div>` : ''}</section>`;
   }
 
   function renderTimelinePane() {
@@ -501,7 +545,7 @@ export function createExplorerController(deps) {
         }
       }
     }
-    return `<section class="explorer-pane pane-timeline${ex.panes.timeline ? ' open' : ''}">${paneHeader('timeline', 'Timeline', { actions })}${ex.panes.timeline ? `<div class="pane-body scroller">${body}</div>` : ''}</section>`;
+    return `<section class="explorer-pane pane-timeline${ex.panes.timeline ? ' open' : ''}"${ex.panes.timeline ? paneStyle('timeline') : ''}>${ex.panes.timeline ? paneSash('timeline') : ''}${paneHeader('timeline', 'Timeline', { actions })}${ex.panes.timeline ? `<div class="pane-body scroller">${body}</div>` : ''}</section>`;
   }
 
   function findWidgetHtml() {
@@ -823,6 +867,50 @@ export function createExplorerController(deps) {
   }
 
   function bindPanes(container) {
+    container.querySelectorAll('[data-pane-sash]').forEach((sash) => {
+      const id = sash.dataset.paneSash;
+      const pane = sash.closest('.explorer-pane');
+      const paneId = (el) => el.querySelector(':scope > [data-pane-sash]')?.dataset.paneSash;
+      let startY = 0;
+      let startBelow = 0;
+      let startAbove = 0;
+      let above = null;
+      let aboveIsTree = false;
+      wireSashDrag(sash, {
+        start: (e) => {
+          startY = e.clientY;
+          above = pane.previousElementSibling;
+          aboveIsTree = Boolean(above?.classList.contains('pane-folders'));
+          startBelow = pane.offsetHeight;
+          startAbove = above ? above.offsetHeight : 0;
+          // Freeze every open pane at its current height so only the two next to the sash change
+          container.querySelectorAll('.explorer-panes > .explorer-pane.open:not(.pane-folders)').forEach((el) => {
+            const pid = paneId(el);
+            if (!pid) return;
+            ex.paneHeights[pid] = el.offsetHeight;
+            el.style.flex = `0 1 ${el.offsetHeight}px`;
+          });
+        },
+        move: (e) => {
+          // The folder tree is the elastic pane: it keeps at least a few rows, and simply takes what is left over
+          const r = adjacentHeights(startAbove, startBelow, e.clientY - startY, aboveIsTree ? Math.min(60, startAbove) : PANE_MIN_HEIGHT);
+          pane.style.flex = `0 1 ${r.below}px`;
+          ex.paneHeights[id] = r.below;
+          const aboveId = above && !aboveIsTree ? paneId(above) : null;
+          if (aboveId) {
+            above.style.flex = `0 1 ${r.above}px`;
+            ex.paneHeights[aboveId] = r.above;
+          }
+        },
+        end: () => savePaneHeights(ex.paneHeights),
+      });
+      sash.ondblclick = () => {
+        delete ex.paneHeights[id];
+        pane.style.flex = '';
+        savePaneHeights(ex.paneHeights);
+      };
+      sash.onclick = (e) => e.stopPropagation();
+    });
     container.querySelectorAll('[data-pane-toggle]').forEach((el) => {
       el.onclick = (e) => {
         if (e.target.closest('.pane-actions')) return;
@@ -2152,6 +2240,7 @@ export function createExplorerController(deps) {
         ex.problems.clear();
         ex.problemDirs.clear();
         renderSidebar();
+        onProblemsChanged?.();
       }
       return;
     }
@@ -2183,6 +2272,17 @@ export function createExplorerController(deps) {
     ex.problems = next;
     ex.problemDirs = dirs;
     if (changed && state.activeView === 'explorer') renderSidebar();
+    if (changed) onProblemsChanged?.();
+  }
+
+  /** Problems of the open / changed files, for the bottom panel's Problems view. */
+  function getProblems() {
+    const files = [];
+    for (const [key, items] of ex.problems) {
+      const [ws, rel] = splitKey(key);
+      files.push({ ws, rel, items });
+    }
+    return { enabled: opt('explorerProblems', true), files };
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -2213,6 +2313,7 @@ export function createExplorerController(deps) {
     undo,
     redo,
     onWorkspaceRefreshed,
+    getProblems,
     onFileSaved: () => scheduleProblems(300),
     onTabsChanged: () => scheduleProblems(),
     downloadUrlFor,

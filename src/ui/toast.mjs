@@ -68,7 +68,15 @@ export function createToastManager({
   assertiveLive = null,
   doc = typeof document !== 'undefined' ? document : null,
   maxVisible = 4,
+  onShow = null,
 } = {}) {
+  const logShown = (type, text) => {
+    try {
+      onShow?.({ type, text });
+    } catch {
+      // Logging must never break a notification
+    }
+  };
   const entries = new Map();
   let seq = 0;
   let lastOutsideFocus = null;
@@ -221,6 +229,7 @@ export function createToastManager({
       if (entry.leaving) continue;
       if ((key && entry.key === key) || (entry.text === text && entry.type === type)) {
         const changed = entry.text !== text || entry.type !== type;
+        if (!key) logShown(type, text); // a repeat of the same message; keyed toasts are progress updates
         entry.duration = duration;
         applyVisualType(entry, type, text);
         armTimer(entry);
@@ -232,6 +241,7 @@ export function createToastManager({
     evictIfFull();
 
     const id = `toast-${++seq}`;
+    logShown(type, text);
     const el = doc.createElement('div');
     el.className = `toast toast-${type}`;
     el.dataset.toastId = id;

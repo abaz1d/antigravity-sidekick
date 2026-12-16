@@ -3237,19 +3237,6 @@ textarea {
   height: 100%;
 }
 
-.term-panel-title {
-  display: inline-flex;
-  align-items: center;
-  height: 100%;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  color: var(--sk-text-bright);
-  border-bottom: 1px solid var(--sk-focus);
-  flex-shrink: 0;
-}
-
 /* Compact inline tab bar shown only when the right terminal list sidebar is hidden or on narrow screens */
 .term-compact-tabs {
   display: none;
@@ -8370,12 +8357,16 @@ select.db-field-input {
   flex: 1;
   min-height: 0;
   min-width: 0;
-  padding: 6px 8px;
+  /* No padding here: FitAddon only subtracts the padding of .xterm itself, so padding on the host
+     made the terminal one row and a few columns too big (last line cut off, scrollbar pushed in) */
+  padding: 0;
   overflow: hidden;
 }
 
 .ssh-term-host .xterm {
   height: 100%;
+  box-sizing: border-box;
+  padding: 6px 0 6px 8px;
 }
 
 .ssh-disconnect-bar {
@@ -8775,10 +8766,11 @@ select.db-field-input {
   font-size: 13.5px;
   line-height: 1.45;
   overflow-y: auto;
+  container-type: inline-size; /* the category nav folds into a top strip in a narrow side panel */
 }
 
 .settings-page {
-  max-width: 680px;
+  max-width: 880px;
   min-height: 100%;
   margin: 0 auto;
   padding: 20px 24px 0;
@@ -8819,13 +8811,159 @@ select.db-field-input {
   padding: 0 10px;
 }
 
-.settings-content {
+.settings-layout {
   flex: 1;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: 172px minmax(0, 1fr);
+  align-items: start;
+  align-content: start; /* rows keep their own height; stretching them split the free space between nav and content when stacked */
   gap: 20px;
   margin-top: 18px;
   padding-bottom: 20px;
+}
+
+.settings-content {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* Category nav: Signal-Strip rows (3px x 12px cobalt pill on the selected one), flat, hairline free */
+.settings-nav {
+  position: sticky;
+  top: 12px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-nav-item {
+  position: relative;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--sk-text-muted);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.settings-nav-item:hover {
+  background: var(--sk-hover);
+  color: var(--sk-text);
+}
+
+.settings-nav-item.active {
+  background: var(--sk-list-active-bg);
+  color: var(--sk-list-active-fg);
+}
+
+.settings-nav-item.active::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 12px;
+  border-radius: 1.5px;
+  background: var(--sk-focus);
+}
+
+.settings-nav-item:focus-visible {
+  outline: 1px solid var(--sk-focus);
+  outline-offset: -1px;
+}
+
+.settings-nav-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-nav-count {
+  flex-shrink: 0;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--sk-count-badge-bg);
+  color: var(--sk-count-badge-fg);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-nav-item {
+    transition: none;
+  }
+}
+
+@container (max-width: 640px) {
+  .settings-page {
+    padding: 16px 14px 0;
+  }
+
+  .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+    margin-top: 14px;
+  }
+
+  .settings-header-top .btn-sm {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  /* Narrow side panel: the nav becomes a tab-like strip, active category marked by a 2px cobalt bar */
+  .settings-nav {
+    position: static;
+    flex-direction: row;
+    gap: 0;
+    overflow-x: auto;
+    overflow-y: hidden; /* overflow-x alone makes y auto too: no vertical scrollbar on a one-row strip */
+    border-bottom: 1px solid var(--sk-border);
+  }
+
+  .settings-nav-item {
+    flex: 0 0 auto;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 0;
+    white-space: nowrap;
+  }
+
+  .settings-nav-item.active {
+    background: transparent;
+    color: var(--sk-text-bright);
+  }
+
+  .settings-nav-item.active::before {
+    content: none;
+  }
+
+  .settings-nav-item.active::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0; /* inside the strip: sticking out by 1px is what used to create a vertical scrollbar */
+    height: 2px;
+    background: var(--sk-tab-active-border);
+  }
 }
 
 .settings-footer {
@@ -8929,6 +9067,81 @@ select.db-field-input {
 .settings-select:focus {
   outline: none;
   border-color: var(--sk-focus);
+}
+
+.settings-row-hint {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--sk-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Number field: the wrapper is the control (28px, Control Stroke border, cobalt focus), the input is bare */
+.settings-number {
+  width: 120px;
+  height: 28px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--sk-input-border);
+  border-radius: 5px;
+  background: var(--sk-input-bg);
+}
+
+.settings-number:focus-within {
+  border-color: var(--sk-focus);
+}
+
+.settings-number.invalid {
+  border-color: var(--sk-error-border);
+}
+
+.settings-number-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--sk-text-bright);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+/* The wrapper carries the focus border; drop the global input:focus-visible ring inside it */
+.settings-number .settings-number-input:focus-visible {
+  outline: none;
+}
+
+.settings-number-input::-webkit-outer-spin-button,
+.settings-number-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.settings-number-unit {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--sk-text-muted);
+}
+
+.settings-row-error {
+  max-width: 220px;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--sk-error-fg);
+  text-align: right;
+}
+
+.settings-row-error[hidden] {
+  display: none;
 }
 
 .settings-toggle {
@@ -10725,18 +10938,42 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   flex: 1 1 100%;
 }
 
-/* File fields: show only the picker button; the chosen path already sits in the text box */
-.api-kv-row input[type='file'] {
+/* Env editor in the narrow sidebar: a long variable list scrolls, Save / Cancel stay in reach */
+#apiEnvForm {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+#apiEnvForm .hosts-form-actions {
+  position: sticky;
+  bottom: -10px;
+  margin: 0 -10px -10px;
+  padding: 8px 10px;
+  background: var(--sk-sidebar-bg);
+  border-top: 1px solid var(--sk-border);
+  z-index: 1;
+}
+
+/* The Text/File select lines up with the 28px fields next to it */
+.api-kv-row [data-kv-ftype] {
+  height: 28px;
+}
+
+/* File fields: same 28px box as every other field; the picker is a small button inside it */
+.api-file-pick {
   flex: none;
-  width: 92px;
-  color: transparent;
+  height: 20px;
+  padding: 0 9px;
+  border: 1px solid var(--sk-input-border);
+  border-radius: 3px;
+  background: var(--sk-hover);
+  color: var(--sk-text);
+  font-size: 11.5px;
+  cursor: pointer;
 }
-.api-kv-row .input-wrap:has(input[type='file']) {
-  flex-wrap: wrap;
-  height: auto;
-}
-.api-kv-row .input-wrap:has(input[type='file']) input[type='text'] {
-  flex: 1 1 90px;
+.api-file-pick:hover {
+  color: var(--sk-text-bright);
+  border-color: var(--sk-focus);
 }
 
 /* ---- Editor groups (two groups; the focused one is #editorMain) ---- */
@@ -10771,7 +11008,13 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .sk-group-sash:hover, .sk-group-sash:active { background: var(--sk-focus); }
 .sk-groups.is-column > .sk-group-sash { cursor: row-resize; }
 .sk-groups.is-column > .sk-group-sash::after { inset: -3px 0; }
-.tabs-bar.sk-group-tabs { flex: 0 0 35px; height: 35px; }
+/* Same row as the main group's .editor-title: 36px, with the line running under the empty part of the bar */
+.tabs-bar.sk-group-tabs {
+  flex: 0 0 36px;
+  height: 36px;
+  background: var(--sk-tabbar-bg);
+  box-shadow: inset 0 -1px 0 var(--sk-border);
+}
 .sk-group-tabs .tab-item.active::before { opacity: 0.35; }
 .sk-group-body { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: hidden; }
 .sk-group-body > .sk-monaco-host { flex: 1; min-height: 0; width: 100%; height: 100%; }
@@ -10807,6 +11050,13 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   height: 46px;
   flex-shrink: 0;
   background: var(--sk-sidebar-bg);
+}
+
+/* vscode_parity.css loads after this file and gives every ops row (.db-conn-row included) `position: relative`
+   for its status strip, which silently cancelled the sticky header above and left a 46px gap under the
+   sticky database row. A parent selector wins on specificity without touching the row's other rules. */
+.db-conn-list .db-conn-row {
+  position: sticky;
 }
 
 /* One separator line between connections: the group draws it below the last table; the row only needs its

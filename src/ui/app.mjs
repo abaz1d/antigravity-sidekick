@@ -6,6 +6,8 @@ import {
 import { z } from 'zod';
 import { esc, highlightLine } from '../highlight.mjs';
 import { createTerminalController } from './terminal_drawer.mjs';
+import { createBottomPanel } from './bottom_panel.mjs';
+import { createOutputLog } from './output_log.mjs';
 import { createTerminalMonitorController } from './terminal_monitor.mjs';
 import { createHostsAndSftpController } from './hosts_sftp.mjs';
 import { createVpnController } from './vpn_view.mjs';
@@ -340,10 +342,14 @@ function abortPendingToolCalls(reason = 'Sidekick server restarted') {
 
 const toggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
+// Every notification is also kept (capped, in memory) in the bottom panel's Output view
+const outputLog = createOutputLog();
+
 const toastMgr = createToastManager({
   region: $('toastRegion'),
   politeLive: $('toastLivePolite'),
   assertiveLive: $('toastLiveAssertive'),
+  onShow: (entry) => outputLog.add(entry),
 });
 
 function showToast(msg, opts) {
@@ -586,9 +592,13 @@ const agentApprovals = createAgentApprovalDialog({
   decide: (id, decision) => callTool('sidekick_term_approval', { action: 'decide', id, decision }),
 });
 
+// Set once the bottom panel exists (just after the Explorer); the terminal and the Explorer report to it
+let bottomPanelCtrl = null;
+
 const terminalCtrl = createTerminalController({
   callTool,
   onApprovals: (list) => agentApprovals.update(list),
+  onRevealTerminal: () => bottomPanelCtrl?.revealTerminal(),
   getWorkspace: () => state.workspace,
   getWorkspaces: () => (state.workspaces.length ? state.workspaces : state.workspace ? [state.workspace] : []),
   getDefaultTerminalCwd: () => state.terminalDefaultCwd || state.workspace,
@@ -860,8 +870,18 @@ function closeApiTabByKey(key) {
   if (match) closeTab(match.key);
 }
 
+function getApiTabState(key) {
+  const match = state.tabs.find(
+    (t) =>
+      t.key === key ||
+      (t.kind === 'api' && t.relPath && key === `api:${t.workspace}::${t.relPath}`),
+  );
+  return match ? { dirty: Boolean(match.api?.dirty) } : null;
+}
+
 const apiCtrl = createApiController({
   callTool,
+  getSettings: () => settingsCtrl.getSettings(),
   pickFolder: (opts) => pickNativeFolder(opts),
   revealSidebar: () => activateSidebarView('api'),
   ICONS,
@@ -870,6 +890,7 @@ const apiCtrl = createApiController({
   openContextMenu,
   openApiTabInWorkbench,
   closeApiTabByKey,
+  getApiTabState,
   rerenderSidebar: () => {
     if (state.activeView === 'api') renderSidebar();
   },
@@ -3634,6 +3655,32 @@ async function revealFileInExplorer(ws, relPath) {
   });
 }
 
+/** Markdown (and the other previewable files): the same preview toggles as the toolbar, from the tab's own menu. */
+function tabPreviewMenuItems(tab) {
+  if (tab.kind !== 'file' || tab.untitled || !tab.data || tab.data.binary) return [];
+  const pk = getPreviewKind(tab.relPath, tab.data);
+  if (!pk || isMediaOnlyPreviewKind(pk)) return [];
+  const apply = async (mode) => {
+    if (state.activeTabKey !== tab.key) await activateTabByKey(tab.key);
+    if (mode === 'preview') {
+      tab.previewMode = !tab.previewMode;
+      if (tab.previewMode) tab.splitPreview = false;
+    } else {
+      tab.splitPreview = !tab.splitPreview;
+      if (tab.splitPreview) tab.previewMode = false;
+    }
+    renderViewer();
+    renderStatusBar();
+    scheduleUiSessionSave();
+    if (mode === 'side') codeEditorCtrl.relayout({ forceRedraw: true });
+  };
+  return [
+    { sep: true },
+    { label: tab.previewMode ? 'Show Source' : 'Open Preview', hint: IS_MAC ? '⇧⌘V' : 'Ctrl+Shift+V', onClick: () => apply('preview') },
+    { label: tab.splitPreview ? 'Close Preview to the Side' : 'Open Preview to the Side', onClick: () => apply('side') },
+  ];
+}
+
 function buildTabContextMenuItems(tab) {
   const isDirtyFn = (t) => codeEditorCtrl.isTabDirty(t);
   normalizeGroups(state);
@@ -3689,6 +3736,7 @@ function buildTabContextMenuItems(tab) {
           },
         ]
       : []),
+    ...tabPreviewMenuItems(tab),
     { sep: true },
     ...(state.groups.open
       ? [
@@ -4399,6 +4447,17 @@ const explorerCtrl = createExplorerController({
   saveAllDirtyTabs: () => codeEditorCtrl.saveAllDirtyTabs(),
   findInFolder: (ws, rel) => findInFolder(ws, rel),
   onSessionChange: () => scheduleUiSessionSave(),
+  onProblemsChanged: () => bottomPanelCtrl?.refreshProblems(),
+});
+
+bottomPanelCtrl = createBottomPanel({
+  terminalCtrl,
+  openContextMenu: (anchor, items) => openContextMenu(anchor, items),
+  outputLog,
+  getProblems: () => explorerCtrl.getProblems(),
+  openFileAt: (ws, rel, line) => openFileTab(rel, line, ws),
+  getWsLabel: (ws) => state.roots.find((r) => r.workspace === ws)?.name || ws.split('/').pop(),
+  fileIcon: (name) => fileIconSvg(name, name.includes('.') ? `.${name.split('.').pop().toLowerCase()}` : ''),
 });
 
 const diffView = createDiffView({
@@ -6759,7 +6818,9 @@ function openCommandPalette(initialQuery = '') {
         }
         renderAll();
       },
-      toggleTerminal: () => terminalCtrl.toggleDrawer(),
+      toggleTerminal: () => bottomPanelCtrl.toggleTerminal(),
+      toggleProblems: () => bottomPanelCtrl.toggle('problems'),
+      toggleOutput: () => bottomPanelCtrl.toggle('output'),
       togglePrivacy: () => togglePrivacyMode(),
       quickOpen: () => openQuickOpen(),
       newUntitledFile: () => codeEditorCtrl.openUntitledTab(),
@@ -7286,10 +7347,11 @@ function wireEvents() {
   });
 
   terminalCtrl.mount();
+  bottomPanelCtrl.mount();
   dragContextCtrl.mount();
 
   $('statusTerminal').onclick = async () => {
-    await terminalCtrl.toggleDrawer();
+    await bottomPanelCtrl.toggleTerminal();
   };
 
   $('statusVpn').onclick = () => {
@@ -7867,7 +7929,7 @@ function wireEvents() {
       }
     } else if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '`' || e.code === 'Backquote')) {
       e.preventDefault();
-      terminalCtrl.toggleDrawer();
+      bottomPanelCtrl.toggleTerminal();
     } else if (e.key === 'Escape') {
       closeContextMenu();
       const hadPalette = Boolean(state.paletteMode);
