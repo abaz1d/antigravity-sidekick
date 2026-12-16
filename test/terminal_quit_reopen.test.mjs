@@ -188,7 +188,7 @@ for (const scenario of ['layout saved while alive', 'layout saved after the pane
       await tm1.disposeAll();
       await tm2?.disposeAll();
       env.restore();
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
     }
   });
 }
@@ -217,7 +217,7 @@ test('a split saved while the drawer was closed comes back as a split and is not
   } finally {
     await tm.disposeAll();
     env.restore();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -245,6 +245,6 @@ test('a terminal the user has typed in is never swapped for a layout that arrive
   } finally {
     await tm.disposeAll();
     env.restore();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });

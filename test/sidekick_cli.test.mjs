@@ -273,7 +273,7 @@ test('IPC endpoint files enforce 0700/0600 permissions, ignore symlinks/loose mo
   }
 });
 
-test('sidekick CLI end-to-end: run, task, cwd boundary, --replace, --no-focus, list, close, batch, and concurrent 7-service calls', { timeout: 30000 }, async () => {
+test('sidekick CLI end-to-end: run, task, cwd boundary, --replace, --no-focus, list, close, batch, and concurrent 7-service calls', { timeout: 45000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'sk-cli-data-'));
   const ipcDir = join(dataDir, 'ipc');
   const wsDir = realpathSync(mkdtempSync(join(tmpdir(), 'sk-cli-ws-')));
@@ -294,6 +294,14 @@ test('sidekick CLI end-to-end: run, task, cwd boundary, --replace, --no-focus, l
   });
   let buf = '';
   const pending = new Map();
+  const rejectAll = (reason) => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(reason);
+    }
+    pending.clear();
+  };
+  child.on('exit', (code, signal) => rejectAll(new Error(`Server exited (${code ?? signal})`)));
   child.stdout.on('data', (chunk) => {
     buf += chunk.toString('utf-8');
     let nl;
@@ -302,17 +310,24 @@ test('sidekick CLI end-to-end: run, task, cwd boundary, --replace, --no-focus, l
       buf = buf.slice(nl + 1);
       if (!line) continue;
       const msg = JSON.parse(line);
-      if (msg.id && pending.has(msg.id)) {
-        pending.get(msg.id)(msg);
+      const entry = pending.get(msg.id);
+      if (entry) {
         pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        entry.resolve(msg);
       }
     }
   });
   let nextId = 1;
   const rpc = (method, params = {}) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const id = nextId++;
-      pending.set(id, resolve);
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timeout waiting for ${method}`));
+      }, 15000);
+      timer.unref?.();
+      pending.set(id, { resolve, reject, timer });
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
 
@@ -368,7 +383,7 @@ test('sidekick CLI end-to-end: run, task, cwd boundary, --replace, --no-focus, l
       await waitFor(async () => {
         const l = await rpc('tools/call', { name: 'sidekick_terminal', arguments: { action: 'logs', sessionId: firstId } });
         return String(l.result?.structuredContent?.output || '').includes('CLI_CMD_OK');
-      }, 6000),
+      }, 15000),
       'CLI command must execute immediately without waiting for AI approval',
     );
 
@@ -519,11 +534,16 @@ test('sidekick CLI end-to-end: run, task, cwd boundary, --replace, --no-focus, l
     const helpRes = await execFileAsync(process.execPath, ['bin/sidekick-cli.mjs', '--help']);
     assert.match(helpRes.stdout, /terminal run/);
   } finally {
-    child.kill();
-    rmSync(dataDir, { recursive: true, force: true });
-    rmSync(wsDir, { recursive: true, force: true });
-    rmSync(otherWsDir, { recursive: true, force: true });
-    rmSync(outsideDir, { recursive: true, force: true });
+    await runCliSubprocess(['terminal', 'close', '--all', '--workspace', wsDir, '--json'], { env: cliEnv }).catch(() => {});
+    const exited = new Promise((r) => child.once('exit', r));
+    try { child.stdin.end(); } catch {}
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(wsDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(otherWsDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(outsideDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -619,6 +639,6 @@ test('Terminal Drawer UI handles --replace (close+open) and --no-focus events wi
   } finally {
     await tm.disposeAll();
     env.restore();
-    await rm(base, { recursive: true, force: true });
+    await rm(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });

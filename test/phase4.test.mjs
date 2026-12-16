@@ -205,7 +205,7 @@ test('TerminalManager streams PTY over authenticated local WebSocket, blocks bad
     const closed = tm.closeSession(sess.sessionId);
     assert.equal(closed.closed, true);
   } finally {
-    tm.disposeAll();
+    await tm.disposeAll();
   }
 });
 
@@ -474,7 +474,7 @@ test('classifySshChunk and TerminalManager capture real SSH connection failure l
     assert.equal(polled.sshState, 'failed');
     assert.ok(polled.connLogs.some((l) => l.status === 'error'));
   } finally {
-    tm.disposeAll();
+    await tm.disposeAll();
   }
 });
 

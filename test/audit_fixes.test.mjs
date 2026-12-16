@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
 import http from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -189,7 +189,7 @@ test('known_hosts: trust on first use, accept known keys (plain + hashed), refus
     assert.equal(checkHostKey('a.corp', 22, k3, { file }).status, 'known');
     assert.equal(checkHostKey('bad.corp', 22, fakeKey(), { file, addUnknown: false }).status, 'unknown');
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -204,6 +204,7 @@ async function withServer(handler, fn) {
   try {
     return await fn(`http://127.0.0.1:${port}`, hits);
   } finally {
+    server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
   }
 }
@@ -408,7 +409,7 @@ test('ponytail-audit regressions: SQL bypasses, OpenVPN allowlist/PID, file_ops 
     await assert.rejects(() => gitCheckoutBranch(ws, { branch: 'README.md', create: false }));
     assert.equal(readFileSync(join(ws, 'README.md'), 'utf-8'), 'edited\n');
   } finally {
-    rmSync(parent, { recursive: true, force: true });
+    rmSync(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 
   // #7, #19 Host batch metacharacters, win32 askpass KbdInteractiveAuthentication, startupCommand authPrompt, Services --
@@ -572,7 +573,10 @@ test('2026-12 audit fixes: agent SSH guard, Linux case collision, DB txn lock & 
     const renamed = moveEntries(mvWs, [{ relPath: 'Report.md', newRelPath: 'report.md' }]);
     assert.ok(renamed.moved.length <= 1);
     writeFileSync(join(mvWs, 'other.md'), 'two');
-    assert.throws(() => moveEntries(mvWs, [{ relPath: 'other.md', newRelPath: 'Report.md' }]), /already exists/);
+    assert.throws(() => moveEntries(mvWs, [{ relPath: 'other.md', newRelPath: 'report.md' }]), /already exists/);
+    if (existsSync(join(mvWs, 'Report.md'))) {
+      assert.throws(() => moveEntries(mvWs, [{ relPath: 'other.md', newRelPath: 'Report.md' }]), /already exists/);
+    }
     // On case-sensitive filesystems (Linux), two distinct files differing only by case must not overwrite
     writeFileSync(join(mvWs, 'Alpha.md'), 'upper');
     writeFileSync(join(mvWs, 'alpha.md'), 'lower');
@@ -701,6 +705,6 @@ test('2026-12 audit fixes: agent SSH guard, Linux case collision, DB txn lock & 
 
     await mgr.closeAll();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -127,6 +127,14 @@ test('MCP: the agent cannot approve itself, split input is caught, and download 
   let buf = '';
   let nextId = 1;
   const pending = new Map();
+  const rejectAll = (reason) => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(reason);
+    }
+    pending.clear();
+  };
+  child.on('exit', (code, signal) => rejectAll(new Error(`Server exited (${code ?? signal})`)));
   child.stdout.on('data', (chunk) => {
     buf += chunk;
     let nl;
@@ -135,13 +143,23 @@ test('MCP: the agent cannot approve itself, split input is caught, and download 
       buf = buf.slice(nl + 1);
       if (!line) continue;
       const msg = JSON.parse(line);
-      pending.get(msg.id)?.(msg);
+      const entry = pending.get(msg.id);
+      if (entry) {
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        entry.resolve(msg);
+      }
     }
   });
   const rpc = (method, params = {}) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const id = nextId++;
-      pending.set(id, resolve);
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timeout waiting for ${method}`));
+      }, 10000);
+      timer.unref?.();
+      pending.set(id, { resolve, reject, timer });
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
   const call = async (name, args) => (await rpc('tools/call', { name, arguments: args })).result;
@@ -176,10 +194,10 @@ test('MCP: the agent cannot approve itself, split input is caught, and download 
       assert.equal((await sent).isError, true);
     }
 
-    const always = call('sidekick_terminal', { ...runArgs, command: 'true' });
+    const always = call('sidekick_terminal', { ...runArgs, command: 'node -e 1' });
     await answerNext('always');
     assert.ok(!(await always).isError);
-    assert.ok(!(await call('sidekick_terminal', { ...runArgs, command: 'true' })).isError, 'remembered command runs directly');
+    assert.ok(!(await call('sidekick_terminal', { ...runArgs, command: 'node -e 1' })).isError, 'remembered command runs directly');
 
     const server = (await call('sidekick_explorer', { action: 'file_server' })).structuredContent;
     assert.equal(server.token, undefined);
@@ -211,6 +229,12 @@ test('MCP: the agent cannot approve itself, split input is caught, and download 
       victim.kill('SIGKILL');
     }
   } finally {
-    child.kill('SIGKILL');
+    const exited = new Promise((r) => child.once('exit', r));
+    try { child.stdin.end(); } catch {}
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1000))]);
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(ws, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });

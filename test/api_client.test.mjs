@@ -497,10 +497,12 @@ test('MCP stdio sidekick_api supports import, list, parse_curl, to_curl, send, a
       rmSync(ext, { recursive: true, force: true });
     }
   } finally {
+    const exited = new Promise((r) => child.once('exit', r));
     child.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
     await srv.close();
-    rmSync(ws, { recursive: true, force: true });
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(ws, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -733,10 +735,12 @@ test('MCP stdio sidekick_api supports ws_connect, authenticated /ws-api bridge s
     assert.equal(disc.result.structuredContent.closed, true);
   } finally {
     if (bridge) try { bridge.close(); } catch {}
+    const exited = new Promise((r) => child.once('exit', r));
     child.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
     await wsSrv.close();
-    rmSync(tmpWs, { recursive: true, force: true });
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(tmpWs, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 

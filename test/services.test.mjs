@@ -258,6 +258,14 @@ test('MCP stdio exposes model-accessible tools (db_inspect, api_client, vpn_stat
   });
   let buf = '';
   const pending = new Map();
+  const rejectAll = (reason) => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(reason);
+    }
+    pending.clear();
+  };
+  child.on('exit', (code, signal) => rejectAll(new Error(`Server exited (${code ?? signal})`)));
   child.stdout.on('data', (chunk) => {
     buf += chunk.toString('utf-8');
     let nl;
@@ -266,17 +274,24 @@ test('MCP stdio exposes model-accessible tools (db_inspect, api_client, vpn_stat
       buf = buf.slice(nl + 1);
       if (!line) continue;
       const msg = JSON.parse(line);
-      if (msg.id && pending.has(msg.id)) {
-        pending.get(msg.id)(msg);
+      const entry = pending.get(msg.id);
+      if (entry) {
         pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        entry.resolve(msg);
       }
     }
   });
   let nextId = 1;
   const rpc = (method, params = {}) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const id = nextId++;
-      pending.set(id, resolve);
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timeout waiting for ${method}`));
+      }, 15000);
+      timer.unref?.();
+      pending.set(id, { resolve, reject, timer });
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
 
@@ -409,8 +424,10 @@ test('MCP stdio exposes model-accessible tools (db_inspect, api_client, vpn_stat
     assert.ok(!gitBranchesRes.result?.isError);
     assert.ok(Array.isArray(gitBranchesRes.result?.structuredContent?.local));
   } finally {
+    const exited = new Promise((r) => child.once('exit', r));
     child.kill();
-    rmSync(dataDir, { recursive: true, force: true });
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 

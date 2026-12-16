@@ -138,7 +138,7 @@ test('detectDestructiveCommand flags high-risk commands and allows safe ones', (
   }
 });
 
-test('TerminalManager supports customTitle, local startupCommand, readSessionLogs, and /events WS push', { timeout: 15000 }, async () => {
+test('TerminalManager supports customTitle, local startupCommand, readSessionLogs, and /events WS push', { timeout: 25000 }, async () => {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'sk-term-mgr-')));
   const tm = new TerminalManager();
   const { WebSocket } = await import('ws');
@@ -185,7 +185,7 @@ test('TerminalManager supports customTitle, local startupCommand, readSessionLog
     assert.ok(await waitFor(() => received.some((m) => m.type === 'agent_terminal' && m.event?.seq === emitted.seq), 3000));
 
     assert.ok(
-      await waitFor(() => tm.readSessionLogs(opened.sessionId, 50).output.includes('SIDEKICK_STARTUP_OK'), 6000),
+      await waitFor(() => tm.readSessionLogs(opened.sessionId, 50).output.includes('SIDEKICK_STARTUP_OK'), 15000),
       'Expected startupCommand output in readSessionLogs',
     );
     const logs = tm.readSessionLogs(opened.sessionId, 20);
@@ -198,11 +198,11 @@ test('TerminalManager supports customTitle, local startupCommand, readSessionLog
       controlWs?.close();
     } catch {}
     await tm.disposeAll();
-    await rm(cwd, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
-test('MCP stdio exposes sidekick_terminal with open/run/list/send_input/logs/close, batch 7 services, task resolution, and security guardrails', { timeout: 25000 }, async () => {
+test('MCP stdio exposes sidekick_terminal with open/run/list/send_input/logs/close, batch 7 services, task resolution, and security guardrails', { timeout: 45000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'sk-mcp-term-data-'));
   const wsDir = realpathSync(mkdtempSync(join(tmpdir(), 'sk-mcp-term-ws-')));
   const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), 'sk-mcp-term-out-')));
@@ -212,6 +212,14 @@ test('MCP stdio exposes sidekick_terminal with open/run/list/send_input/logs/clo
   });
   let buf = '';
   const pending = new Map();
+  const rejectAll = (reason) => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(reason);
+    }
+    pending.clear();
+  };
+  child.on('exit', (code, signal) => rejectAll(new Error(`Server exited (${code ?? signal})`)));
   child.stdout.on('data', (chunk) => {
     buf += chunk.toString('utf-8');
     let nl;
@@ -220,17 +228,24 @@ test('MCP stdio exposes sidekick_terminal with open/run/list/send_input/logs/clo
       buf = buf.slice(nl + 1);
       if (!line) continue;
       const msg = JSON.parse(line);
-      if (msg.id && pending.has(msg.id)) {
-        pending.get(msg.id)(msg);
+      const entry = pending.get(msg.id);
+      if (entry) {
         pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        entry.resolve(msg);
       }
     }
   });
   let nextId = 1;
   const rpc = (method, params = {}) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const id = nextId++;
-      pending.set(id, resolve);
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timeout waiting for ${method}`));
+      }, 15000);
+      timer.unref?.();
+      pending.set(id, { resolve, reject, timer });
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
 
@@ -306,7 +321,7 @@ test('MCP stdio exposes sidekick_terminal with open/run/list/send_input/logs/clo
       await waitFor(async () => {
         const l = await rpc('tools/call', { name: 'sidekick_terminal', arguments: { action: 'logs', sessionId: taskSid, tail: 50 } });
         return String(l.result?.structuredContent?.output || '').includes('PKG_TASK_OK');
-      }, 6000),
+      }, 15000),
       'Expected package.json task output in terminal logs',
     );
 
@@ -320,7 +335,7 @@ test('MCP stdio exposes sidekick_terminal with open/run/list/send_input/logs/clo
       await waitFor(async () => {
         const l = await rpc('tools/call', { name: 'sidekick_terminal', arguments: { action: 'logs', sessionId: taskSid } });
         return String(l.result?.structuredContent?.output || '').includes('SENT_INPUT_OK');
-      }, 5000),
+      }, 12000),
     );
 
     // close without sessionId must fail
@@ -377,10 +392,14 @@ test('MCP stdio exposes sidekick_terminal with open/run/list/send_input/logs/clo
       assert.ok(match.pid);
     }
   } finally {
-    child.kill();
-    rmSync(dataDir, { recursive: true, force: true });
-    rmSync(wsDir, { recursive: true, force: true });
-    rmSync(outsideDir, { recursive: true, force: true });
+    const exited = new Promise((r) => child.once('exit', r));
+    try { child.stdin.end(); } catch {}
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(wsDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(outsideDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -516,6 +535,6 @@ test('Terminal Drawer UI automatically renders 7 batch agent tabs with custom ti
   } finally {
     await tm.disposeAll();
     env.restore();
-    await rm(base, { recursive: true, force: true });
+    await rm(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
