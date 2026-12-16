@@ -118,8 +118,8 @@ test(
       tm.writeSession(res.sessionId, 'false\r');
       assert.ok(await waitFor(() => /\x1b\]633;D;1\x07/.test(output())), `exit code of a failed command; output=${JSON.stringify(output())}`);
       tm.writeSession(res.sessionId, 'sleep 2\r');
-      assert.ok(await waitFor(() => s.processTitle === 'sleep', 3000), `title while running, got ${s.processTitle}`);
-      assert.ok(await waitFor(() => s.processTitle !== 'sleep', 5000), 'title back to the shell');
+      assert.ok(await waitFor(() => tm.foregroundProcess(s) === 'sleep', 4000), `title while running, got ${s.processTitle}`);
+      assert.ok(await waitFor(() => tm.foregroundProcess(s) !== 'sleep', 6000), 'title back to the shell');
     } finally {
       process.env.SHELL = prevShell;
       await tm.disposeAll();

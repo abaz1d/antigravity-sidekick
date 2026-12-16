@@ -185,7 +185,11 @@ test('sidekick_settings persists settings across MCP server restarts', async () 
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
       return await fn(rpc);
     } finally {
-      child.kill();
+      const exited = new Promise((r) => child.once('exit', r));
+      try { child.stdin.end(); } catch {}
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 1000))]);
     }
   };
 
@@ -218,7 +222,7 @@ test('sidekick_settings persists settings across MCP server restarts', async () 
       assert.equal(loaded.tabSize, 4);
     });
   } finally {
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -272,7 +276,7 @@ test('createSettingsController uses draft/Cancel/Save workflow and WorkspaceStat
     assert.equal(ctrl.hydrateSettings({ terminalTheme: 'nord' }), true);
     assert.equal(ctrl.getSettings().terminalTheme, 'nord');
   } finally {
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 

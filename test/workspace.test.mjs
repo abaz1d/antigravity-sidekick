@@ -301,7 +301,7 @@ test('git actions (stage, unstage, discard, commit, branches, graph, stash, gene
     st = await getGitStatus(dir);
     assert.ok(st.totalChanges >= 1);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -609,10 +609,14 @@ test('MCP stdio server exercises all 19 tools, search/replace, git commit & gene
     });
     assert.equal(pendingPlanRes.result.structuredContent.pendingPlan.plan.groups[0].scope, 'docs');
   } finally {
-    child.kill();
-    rmSync(dataDir, { recursive: true, force: true });
-    rmSync(projA, { recursive: true, force: true });
-    rmSync(projB, { recursive: true, force: true });
+    const exited = new Promise((r) => child.once('exit', r));
+    try { child.stdin.end(); } catch {}
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(projA, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    rmSync(projB, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -716,12 +720,11 @@ test('discoverGitRepos and open_sidekick dynamically detect all nested Git repos
       );
       assert.ok(sc.gitRepos.every((r) => r.git.isRepo && r.git.branch === 'dev'));
     } finally {
-      await new Promise((r) => {
-        if (child.exitCode !== null || child.signalCode !== null) return r();
-        child.once('exit', r);
-        child.kill();
-        setTimeout(r, 1000);
-      });
+      const exited = new Promise((r) => child.once('exit', r));
+      try { child.stdin.end(); } catch {}
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 1000))]);
     }
   } finally {
     rmSync(container, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });

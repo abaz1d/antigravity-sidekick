@@ -272,6 +272,7 @@ test('MCP stdio server exposes WS CSP connectDomains on ui resource and serves P
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
 
+  let baseDir = null;
   try {
     await rpc('initialize', {
       protocolVersion: '2025-03-26',
@@ -368,7 +369,7 @@ test('MCP stdio server exposes WS CSP connectDomains on ui resource and serves P
 
     // Multi-root conversations sharing roots or common parent project reuse the same 1 terminal,
     // while unrelated single-folder projects stay isolated
-    const baseDir = mkdtempSync(join(tmpdir(), 'sidekick-multi-'));
+    baseDir = mkdtempSync(join(tmpdir(), 'sidekick-multi-'));
     const svcA = join(baseDir, 'svc-a');
     const svcB = join(baseDir, 'svc-b');
     const svcC = join(baseDir, 'svc-c');
@@ -376,47 +377,43 @@ test('MCP stdio server exposes WS CSP connectDomains on ui resource and serves P
     const svcE = join(baseDir, 'svc-e');
     const otherSingle = join(baseDir, 'other-single');
     for (const d of [svcA, svcB, svcC, svcD, svcE, otherSingle]) mkdirSync(d, { recursive: true });
-    try {
-      const m1 = await rpc('tools/call', {
-        name: 'sidekick_term_open',
-        arguments: { kind: 'local', cwd: svcB, projectRoot: svcA, projectRoots: [svcA, svcB], cols: 80, rows: 20 },
-      });
-      const mSid = m1.result.structuredContent.sessionId;
-      assert.equal(m1.result.structuredContent.reused, false);
-      assert.notEqual(mSid, sid);
+    const m1 = await rpc('tools/call', {
+      name: 'sidekick_term_open',
+      arguments: { kind: 'local', cwd: svcB, projectRoot: svcA, projectRoots: [svcA, svcB], cols: 80, rows: 20 },
+    });
+    const mSid = m1.result.structuredContent.sessionId;
+    assert.equal(m1.result.structuredContent.reused, false);
+    assert.notEqual(mSid, sid);
 
-      // Overlapping subset with different primary root reuses same terminal
-      const m2 = await rpc('tools/call', {
-        name: 'sidekick_term_open',
-        arguments: { kind: 'local', cwd: svcC, projectRoot: svcB, projectRoots: [svcB, svcC], cols: 80, rows: 20 },
-      });
-      assert.equal(m2.result.structuredContent.reused, true);
-      assert.equal(m2.result.structuredContent.sessionId, mSid);
+    // Overlapping subset with different primary root reuses same terminal
+    const m2 = await rpc('tools/call', {
+      name: 'sidekick_term_open',
+      arguments: { kind: 'local', cwd: svcC, projectRoot: svcB, projectRoots: [svcB, svcC], cols: 80, rows: 20 },
+    });
+    assert.equal(m2.result.structuredContent.reused, true);
+    assert.equal(m2.result.structuredContent.sessionId, mSid);
 
-      // Disjoint multi-root inside same container dir (baseDir) reuses same terminal
-      const m3 = await rpc('tools/call', {
-        name: 'sidekick_term_open',
-        arguments: { kind: 'local', cwd: svcE, projectRoot: svcD, projectRoots: [svcD, svcE], cols: 80, rows: 20 },
-      });
-      assert.equal(m3.result.structuredContent.reused, true);
-      assert.equal(m3.result.structuredContent.sessionId, mSid);
+    // Disjoint multi-root inside same container dir (baseDir) reuses same terminal
+    const m3 = await rpc('tools/call', {
+      name: 'sidekick_term_open',
+      arguments: { kind: 'local', cwd: svcE, projectRoot: svcD, projectRoots: [svcD, svcE], cols: 80, rows: 20 },
+    });
+    assert.equal(m3.result.structuredContent.reused, true);
+    assert.equal(m3.result.structuredContent.sessionId, mSid);
 
-      // Unrelated single-folder project under same parent does NOT collide
-      const sOther = await rpc('tools/call', {
-        name: 'sidekick_term_open',
-        arguments: { kind: 'local', cwd: otherSingle, projectRoot: otherSingle, projectRoots: [otherSingle], cols: 80, rows: 20 },
-      });
-      assert.equal(sOther.result.structuredContent.reused, false);
-      assert.notEqual(sOther.result.structuredContent.sessionId, mSid);
+    // Unrelated single-folder project under same parent does NOT collide
+    const sOther = await rpc('tools/call', {
+      name: 'sidekick_term_open',
+      arguments: { kind: 'local', cwd: otherSingle, projectRoot: otherSingle, projectRoots: [otherSingle], cols: 80, rows: 20 },
+    });
+    assert.equal(sOther.result.structuredContent.reused, false);
+    assert.notEqual(sOther.result.structuredContent.sessionId, mSid);
 
-      await rpc('tools/call', { name: 'sidekick_term_io', arguments: { action: 'close', sessionId: mSid } });
-      await rpc('tools/call', {
-        name: 'sidekick_term_io',
-        arguments: { action: 'close', sessionId: sOther.result.structuredContent.sessionId },
-      });
-    } finally {
-      rmSync(baseDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
-    }
+    await rpc('tools/call', { name: 'sidekick_term_io', arguments: { action: 'close', sessionId: mSid } });
+    await rpc('tools/call', {
+      name: 'sidekick_term_io',
+      arguments: { action: 'close', sessionId: sOther.result.structuredContent.sessionId },
+    });
 
     const closeTerm = await rpc('tools/call', {
       name: 'sidekick_term_io',
@@ -432,13 +429,13 @@ test('MCP stdio server exposes WS CSP connectDomains on ui resource and serves P
     assert.ok(!sftpLocal.result.isError);
     assert.ok(sftpLocal.result.structuredContent.entries.some((e) => e.name === 'package.json'));
   } finally {
-    await new Promise((r) => {
-      if (child.exitCode !== null || child.signalCode !== null) return r();
-      child.once('exit', r);
-      child.kill();
-      setTimeout(r, 1000);
-    });
-    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    const exited = new Promise((r) => child.once('exit', r));
+    try { child.stdin.end(); } catch {}
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+    if (baseDir) rmSync(baseDir, { recursive: true, force: true, maxRetries: 40, retryDelay: 100 });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 40, retryDelay: 100 });
   }
 });
 

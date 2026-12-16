@@ -239,7 +239,11 @@ test(
       );
     }
   } finally {
-    child.kill();
-    rmSync(dataDir, { recursive: true, force: true });
+    const exited = new Promise((r) => child.once('exit', r));
+    try { child.stdin.end(); } catch {}
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1000))]);
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });

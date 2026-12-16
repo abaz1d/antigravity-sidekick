@@ -880,6 +880,7 @@ async function runGit(root, args, { timeout = 12000, maxBuffer = 4 * 1024 * 1024
     return await execFileAsync('git', [...prefix, ...args], {
       maxBuffer,
       timeout,
+      windowsHide: true,
     });
   } catch (err) {
     throw formatGitError(err);
