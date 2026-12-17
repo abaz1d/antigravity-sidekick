@@ -77,6 +77,35 @@ export function isBinaryBuffer(buf, length = buf.length) {
   return false;
 }
 
+/** Formats a git failure with a short toast summary and full command/stdout/stderr in err.detail. */
+export function buildGitError({ stdout = '', stderr = '', args = [], message = '', fallback = 'Git command failed', takeLast = false } = {}) {
+  const errText = typeof stderr === 'string' ? stderr.trim() : '';
+  const outText = typeof stdout === 'string' ? stdout.trim() : '';
+  const primary = errText || outText || String(message || '').trim();
+  const lines = primary
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const summary = (takeLast ? lines.slice(-3) : lines.slice(0, 4)).join(' ') || fallback;
+  const err = new Error(summary);
+  const cmd =
+    Array.isArray(args) && args.length
+      ? `$ git ${args
+          .map((a) => {
+            const s = String(a);
+            if (s.length > 80 || s.includes('\n')) return JSON.stringify(`${s.split('\n')[0].slice(0, 77)}…`);
+            return /[\s"'\\]/.test(s) ? JSON.stringify(s) : s;
+          })
+          .join(' ')}`
+      : '';
+  const body = [outText, errText].filter(Boolean).join('\n\n');
+  const detail = [cmd, body].filter(Boolean).join('\n\n').trim();
+  if (detail && detail !== summary) {
+    err.detail = detail.length > 64000 ? `${detail.slice(0, 64000)}\n… (truncated)` : detail;
+  }
+  return err;
+}
+
 const SECURITY = '/usr/bin/security';
 export const SAFE_KEYCHAIN_ID_RE = /^[a-zA-Z0-9._-]{1,80}$/;
 let linuxSecretToolAvailable = null;
