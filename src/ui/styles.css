@@ -1504,8 +1504,66 @@ textarea {
   overflow: hidden;
 }
 
+:root[data-sidebar-overlay="0"] .app-shell.ready:not(.is-narrow) .sash {
+  opacity: 1;
+  translate: 0 0;
+  transition:
+    opacity 210ms cubic-bezier(0.16, 1, 0.3, 1),
+    translate 210ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@starting-style {
+  :root[data-sidebar-overlay="0"] .app-shell.ready:not(.is-narrow) .sash:not([hidden]) {
+    opacity: 0;
+    translate: 52px 0;
+  }
+
+  :root[data-sidebar-overlay="0"][data-sidebar-side="left"] .app-shell.ready:not(.is-narrow) .sash:not([hidden]) {
+    translate: -52px 0;
+  }
+}
+
 .sidebar.collapsed {
   display: none;
+}
+
+:root[data-sidebar-overlay="0"] .app-shell.ready:not(.is-narrow) .sidebar {
+  opacity: 1;
+  translate: 0 0;
+  transition:
+    opacity 210ms cubic-bezier(0.16, 1, 0.3, 1),
+    translate 210ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@starting-style {
+  :root[data-sidebar-overlay="0"] .app-shell.ready:not(.is-narrow) .sidebar:not(.collapsed):not(.is-closing) {
+    opacity: 0.25;
+    translate: 52px 0;
+  }
+
+  :root[data-sidebar-overlay="0"][data-sidebar-side="left"] .app-shell.ready:not(.is-narrow) .sidebar:not(.collapsed):not(.is-closing) {
+    translate: -52px 0;
+  }
+}
+
+:root[data-sidebar-overlay="0"] .app-shell:not(.is-narrow) .sidebar.is-closing {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  z-index: 20;
+  pointer-events: none;
+  opacity: 0;
+  translate: 56px 0;
+  transition:
+    opacity 165ms cubic-bezier(0.22, 1, 0.36, 1),
+    translate 165ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-sidebar-overlay="0"][data-sidebar-side="left"] .app-shell:not(.is-narrow) .sidebar.is-closing {
+  right: auto;
+  left: 0;
+  translate: -56px 0;
 }
 
 .sidebar-header {
@@ -1659,7 +1717,8 @@ textarea {
 }
 
 .tree-row.muted .tree-name {
-  opacity: 0.55;
+  color: var(--sk-text-muted);
+  opacity: 1;
 }
 
 .tree-chevron {
@@ -3111,26 +3170,28 @@ textarea {
   }
 }
 
-/* Narrow Aux Pane responsive mode (< 560px): prioritize Sidebar or active Viewer, keeping Terminal drawer visible */
+/* Narrow Aux Pane responsive mode (< 560px):
+   - When non-overlay (`sidebarMode === 'docked'`): stack/toggle Sidebar vs Viewer, keeping Terminal drawer visible.
+   - When overlay (`data-sidebar-overlay="1"`, e.g. `auto` or `overlay`): keep Viewer always full width and float Sidebar above it. */
 @media (max-width: 560px) {
-  .sash {
+  :root:not([data-sidebar-overlay="1"]) .sash {
     display: none !important;
   }
 
-  .app-shell:not(.narrow-viewer) .workbench-content {
+  :root:not([data-sidebar-overlay="1"]) .app-shell:not(.narrow-viewer) .workbench-content {
     flex-direction: column;
   }
 
-  .app-shell:not(.narrow-viewer) .editor-pane {
+  :root:not([data-sidebar-overlay="1"]) .app-shell:not(.narrow-viewer) .editor-pane {
     display: contents !important;
   }
 
-  .app-shell:not(.narrow-viewer) .editor-main,
-  .app-shell:not(.narrow-viewer) .sk-groups {
+  :root:not([data-sidebar-overlay="1"]) .app-shell:not(.narrow-viewer) .editor-main,
+  :root:not([data-sidebar-overlay="1"]) .app-shell:not(.narrow-viewer) .sk-groups {
     display: none !important;
   }
 
-  .app-shell:not(.narrow-viewer) .sidebar {
+  :root:not([data-sidebar-overlay="1"]) .app-shell:not(.narrow-viewer) .sidebar {
     order: 1;
     display: flex !important;
     width: auto !important;
@@ -3140,19 +3201,19 @@ textarea {
     flex: 1 !important;
   }
 
-  .app-shell:not(.narrow-viewer) .sash-h {
+  :root:not([data-sidebar-overlay="1"]) .app-shell:not(.narrow-viewer) .sash-h {
     order: 2;
   }
 
-  .app-shell:not(.narrow-viewer) .terminal-drawer {
+  :root:not([data-sidebar-overlay="1"]) .app-shell:not(.narrow-viewer) .terminal-drawer {
     order: 3;
   }
 
-  .app-shell.narrow-viewer .sidebar {
+  :root:not([data-sidebar-overlay="1"]) .app-shell.narrow-viewer .sidebar {
     display: none !important;
   }
 
-  .app-shell.narrow-viewer .editor-pane {
+  :root:not([data-sidebar-overlay="1"]) .app-shell.narrow-viewer .editor-pane {
     display: flex !important;
     flex: 1 !important;
   }
@@ -3166,24 +3227,24 @@ textarea {
   }
 }
 
-.app-shell.is-narrow .sash {
+:root:not([data-sidebar-overlay="1"]) .app-shell.is-narrow .sash {
   display: none;
 }
 
-.app-shell.is-narrow.narrow-sidebar .workbench-content {
+:root:not([data-sidebar-overlay="1"]) .app-shell.is-narrow.narrow-sidebar .workbench-content {
   flex-direction: column;
 }
 
-.app-shell.is-narrow.narrow-sidebar .editor-pane {
+:root:not([data-sidebar-overlay="1"]) .app-shell.is-narrow.narrow-sidebar .editor-pane {
   display: contents;
 }
 
-.app-shell.is-narrow.narrow-sidebar .editor-main,
-.app-shell.is-narrow.narrow-sidebar .sk-groups {
+:root:not([data-sidebar-overlay="1"]) .app-shell.is-narrow.narrow-sidebar .editor-main,
+:root:not([data-sidebar-overlay="1"]) .app-shell.is-narrow.narrow-sidebar .sk-groups {
   display: none;
 }
 
-.app-shell.is-narrow.narrow-sidebar .sidebar {
+:root:not([data-sidebar-overlay="1"]) .app-shell.is-narrow.narrow-sidebar .sidebar {
   order: 1;
   display: flex;
   width: auto !important;
@@ -3193,16 +3254,34 @@ textarea {
   flex: 1;
 }
 
-.app-shell.is-narrow.narrow-sidebar .sash-h {
+:root:not([data-sidebar-overlay="1"]) .app-shell.is-narrow.narrow-sidebar .sash-h {
   order: 2;
 }
 
-.app-shell.is-narrow.narrow-sidebar .terminal-drawer {
+:root:not([data-sidebar-overlay="1"]) .app-shell.is-narrow.narrow-sidebar .terminal-drawer {
   order: 3;
 }
 
-.app-shell.is-narrow.narrow-viewer .sidebar {
+:root:not([data-sidebar-overlay="1"]) .app-shell.is-narrow.narrow-viewer .sidebar {
   display: none;
+}
+
+@keyframes sk-narrow-enter-r {
+  from { opacity: 0.35; translate: 28px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+@keyframes sk-narrow-enter-l {
+  from { opacity: 0.35; translate: -28px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+:root:not([data-sidebar-overlay="1"]) .app-shell.ready.is-narrow.narrow-sidebar .sidebar {
+  animation: sk-narrow-enter-r 190ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+:root:not([data-sidebar-overlay="1"]) .app-shell.ready.is-narrow.narrow-viewer .editor-pane {
+  animation: sk-narrow-enter-l 190ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .narrow-back-btn {
@@ -3235,6 +3314,7 @@ textarea {
   cursor: row-resize;
   flex-shrink: 0;
   user-select: none;
+  touch-action: none;
 }
 
 .sash-h[hidden] {
@@ -3273,8 +3353,52 @@ textarea {
   container-type: inline-size;
 }
 
+.app-shell.ready .sash-h {
+  opacity: 1;
+  translate: 0 0;
+  transition:
+    opacity 210ms cubic-bezier(0.16, 1, 0.3, 1),
+    translate 210ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@starting-style {
+  .app-shell.ready .sash-h:not([hidden]) {
+    opacity: 0;
+    translate: 0 38px;
+  }
+}
+
 .terminal-drawer[hidden] {
   display: none;
+}
+
+.app-shell.ready .terminal-drawer {
+  opacity: 1;
+  translate: 0 0;
+  transition:
+    opacity 210ms cubic-bezier(0.16, 1, 0.3, 1),
+    translate 210ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@starting-style {
+  .app-shell.ready .terminal-drawer:not([hidden]):not(.is-closing) {
+    opacity: 0.35;
+    translate: 0 38px;
+  }
+}
+
+.app-shell.ready .terminal-drawer.is-closing {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 15;
+  pointer-events: none;
+  opacity: 0;
+  translate: 0 38px;
+  transition:
+    opacity 165ms cubic-bezier(0.22, 1, 0.36, 1),
+    translate 165ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .terminal-drawer.maximized {

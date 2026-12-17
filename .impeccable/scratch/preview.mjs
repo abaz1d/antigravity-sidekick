@@ -21,6 +21,7 @@ const makeBridgeScript = (opts) => `<script>
     settings: {
       theme: opts.theme,
       workbenchLayout: opts.layout,
+      sidebarMode: opts.sidebarMode,
       sidebarSide: opts.sidebarSide,
       terminalPosition: opts.terminalDock,
       showSystemStats: true,
@@ -144,6 +145,7 @@ const server = http.createServer((req, res) => {
   const opts = {
     theme: (url.searchParams.get('theme') || 'dark').trim() || 'dark',
     layout: (url.searchParams.get('layout') || 'classic').trim() || 'classic',
+    sidebarMode: (url.searchParams.get('sidebarMode') || 'auto').trim() || 'auto',
     sidebarSide: (url.searchParams.get('sidebarSide') || 'right').trim() || 'right',
     terminalDock: (url.searchParams.get('terminalDock') || 'bottom').trim() || 'bottom',
     view: url.searchParams.get('view') || 'explorer',

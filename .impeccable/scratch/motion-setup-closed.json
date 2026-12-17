@@ -1,0 +1,1 @@
+[{"wait": 400}, {"click": ".activity-btn[data-view=\"explorer\"]"}, {"wait": 250}]

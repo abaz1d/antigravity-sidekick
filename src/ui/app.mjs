@@ -3285,7 +3285,7 @@ function evictInactiveTabs({ maxWarm = MAX_WARM_TABS } = {}) {
       t.key !== state.groups.otherKey &&
       !t.untitled &&
       !t.remote &&
-      !['ssh', 'sftp', 'vpn', 'settings', 'system', 'api', 'db-query'].includes(t.kind) &&
+      !['ssh', 'sftp', 'vpn', 'settings', 'system', 'services', 'api', 'db-query'].includes(t.kind) &&
       !codeEditorCtrl.isTabDirty(t) &&
       !dbCtrl.hasPendingChanges?.(t) &&
       isTabWarm(t),
@@ -4373,7 +4373,7 @@ const groupView = createGroupView({
   tabIcon: (t) =>
     t.kind === 'file' || t.kind === 'diff'
       ? fileIconSvg(t.relPath || t.name, t.relPath?.includes('.') ? `.${t.relPath.split('.').pop().toLowerCase()}` : '')
-      : ci(t.kind === 'ssh' || t.kind === 'terminals' ? 'terminal' : t.kind?.startsWith('db') ? 'database' : 'file'),
+      : ci(t.kind === 'ssh' || t.kind === 'terminals' ? 'terminal' : t.kind?.startsWith('db') ? 'database' : t.kind === 'services' ? 'server-process' : 'file'),
   tabBadge: (t) => (t.kind === 'ssh' ? sshTabBadgeHtml(t) : ''),
   openTabMenu: (e, key) => {
     const tab = state.tabs.find((t) => t.key === key);
@@ -6640,11 +6640,12 @@ function renderEmptyNoFolderPanel(container) {
   };
 }
 
-const VIEWER_MODES = ['editor-mode', 'sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'settings-mode'];
+const VIEWER_MODES = ['editor-mode', 'sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'svc-mode', 'settings-mode'];
 const VIEWER_MODE_BY_KIND = {
   settings: 'settings-mode',
   system: 'settings-mode',
   terminals: 'settings-mode',
+  services: 'svc-mode',
   sftp: 'sftp-mode',
   ssh: 'ssh-mode',
   vpn: 'vpn-mode',

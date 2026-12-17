@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" data-layout="classic" data-sidebar-side="right" data-terminal-dock="bottom" style="background:#111214;color-scheme:dark">
+<html lang="en" data-theme="dark" data-layout="classic" data-sidebar-mode="auto" data-sidebar-overlay="0" data-sidebar-side="right" data-terminal-dock="bottom" style="background:#111214;color-scheme:dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="color-scheme" content="dark" />
@@ -14,6 +14,14 @@
     .sk-boot-spinner{width:18px;height:18px;border:1.5px solid rgba(255,255,255,0.12);border-top-color:#3b82f6;border-radius:50%;animation:sk-boot-spin 0.75s linear infinite;}
     .sk-boot-label{font-size:12px;letter-spacing:0.02em;font-weight:500;}
     @keyframes sk-boot-spin{to{transform:rotate(360deg);}}
+    @media (prefers-color-scheme: light){
+      html[data-theme="dark"]:not([data-theme-mode]),html[data-theme="dark"]:not([data-theme-mode]) body,html[data-theme="dark"]:not([data-theme-mode]) #skBootOverlay{background:#f4f5f7;color:#525866;color-scheme:light;}
+      html[data-theme="dark"]:not([data-theme-mode]) .sk-boot-spinner{border-color:rgba(15,23,42,0.14);border-top-color:#2563eb;}
+    }
+    @media (prefers-reduced-motion: reduce){
+      #app.app-shell.ready,#skBootOverlay{transition:none;}
+      .sk-boot-spinner{animation:none;border-top-color:#60a5fa;opacity:0.85;}
+    }
   </style>
   <style>/*__INLINE_CSS__*/</style>
 </head>
@@ -218,14 +226,14 @@
     <!-- Bottom Status Bar -->
     <footer class="statusbar">
       <div class="status-group">
-        <button type="button" id="statusGit" class="status-item" title="Checkout Branch / Source Control (⇧⌘G)">
+        <button type="button" id="statusGit" class="status-item" title="Checkout Branch / Source Control (⇧⌘G)" aria-label="Checkout Branch or Open Source Control">
           <span class="codicon codicon-git-branch" aria-hidden="true"></span>
           <span id="statusBranch"></span>
         </button>
-        <button type="button" id="statusRefresh" class="status-item" title="Refresh Workspace (⇧⌘R)">
+        <button type="button" id="statusRefresh" class="status-item" title="Refresh Workspace (⇧⌘R)" aria-label="Refresh Workspace">
           <span class="codicon codicon-sync" aria-hidden="true"></span>
         </button>
-        <button type="button" id="statusChanges" class="status-item status-muted" title="Open Source Control (⇧⌘G)" hidden></button>
+        <button type="button" id="statusChanges" class="status-item status-muted" title="Open Source Control (⇧⌘G)" aria-label="Open Source Control" hidden></button>
         <button type="button" id="statusTerminal" class="status-item" title="Toggle Terminal Drawer (⌃`)" aria-label="Toggle Terminal Drawer">
           <span class="codicon codicon-terminal" aria-hidden="true"></span>
           <span id="statusTermLabel">Terminal</span>
