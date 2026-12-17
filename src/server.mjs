@@ -695,10 +695,11 @@ function modelResult(summary, data) {
 
 function errorResult(err) {
   const msg = err instanceof Error ? err.message : String(err);
+  const detail = err instanceof Error && typeof err.detail === 'string' && err.detail.trim() ? err.detail.trim() : '';
   return {
     isError: true,
     content: [{ type: 'text', text: msg }],
-    structuredContent: { error: msg },
+    structuredContent: { error: msg, ...(detail ? { detail } : {}) },
   };
 }
 
@@ -922,6 +923,9 @@ export function createSidekickServer(
   { terminalManager: extTermManager = null, sftpManager: extSftpManager = null, onReloadBackend = null } = {},
 ) {
   const stateStore = new WorkspaceStateStore(dataDir);
+  // Database / file limits follow the persisted settings (Settings → Database, Files & Preview)
+  dbLimits.setSource(() => stateStore.getSettings());
+  fileLimits.setSource(() => stateStore.getSettings());
   const searchJobs = new SearchJobs();
   const replaceUndo = new ReplaceUndoStore();
   explorerListingOptions = () => {
@@ -3109,6 +3113,7 @@ export function createSidekickServer(
           'key_generate',
           'key_import',
           'export',
+          'test_connection',
         ]),
         id: z.string().optional(),
         label: z.string().optional(),
@@ -3406,18 +3411,19 @@ export function createSidekickServer(
       title: 'Terminal Session IO',
       description: 'List, poll, write, resize, or close terminal sessions (UI internal helper + IPC fallback).',
       inputSchema: {
-        action: z.enum(['list', 'poll', 'write', 'resize', 'close', 'inject_host_password', 'agent_access', 'rename']),
+        action: z.enum(['list', 'poll', 'peek', 'write', 'resize', 'close', 'inject_host_password', 'agent_access', 'rename']),
         allow: z.boolean().optional(),
         sessionId: z.string().optional(),
         hostId: z.string().optional(),
         cursor: z.number().int().optional(),
+        tail: z.number().int().min(1).max(20).optional(),
         data: z.string().optional(),
         cols: z.number().int().optional(),
         rows: z.number().int().optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ action, sessionId, hostId, cursor = 0, data = '', cols, rows, allow }) => {
+    async ({ action, sessionId, hostId, cursor = 0, tail = 5, data = '', cols, rows, allow }) => {
       try {
         if (action === 'list') {
           const sessions = termManager.listSessions();

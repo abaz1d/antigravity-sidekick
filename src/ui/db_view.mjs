@@ -25,6 +25,7 @@ const DB_ICONS = {
   importIcon: ci('cloud-download'),
   table: ci('table'),
   view: ci('eye'),
+  eyeClosed: ci('eye-closed'),
   sql: ci('terminal'),
   erd: ci('symbol-structure'),
   edit: ci('edit'),
@@ -544,6 +545,9 @@ export function createDbController({
     formDraft: null,
     formError: null,
     formBusy: false,
+    formTesting: false,
+    formTestResult: null,
+    showFormPassword: false,
     redisAddDraft: null,
     confirmDeleteId: null,
 
@@ -739,6 +743,9 @@ export function createDbController({
   function openAddForm() {
     dbState.confirmDeleteId = null;
     dbState.formError = null;
+    dbState.formTesting = false;
+    dbState.formTestResult = null;
+    dbState.showFormPassword = false;
     dbState.sidebarPanel = 'add';
     dbState.sidebarScrollTop = 0;
     dbState.formDraft = {
@@ -768,6 +775,9 @@ export function createDbController({
   function openEditForm(conn) {
     dbState.confirmDeleteId = null;
     dbState.formError = null;
+    dbState.formTesting = false;
+    dbState.formTestResult = null;
+    dbState.showFormPassword = false;
     dbState.sidebarPanel = 'edit';
     dbState.sidebarScrollTop = 0;
     dbState.formDraft = {
@@ -805,6 +815,9 @@ export function createDbController({
   function closeInlinePanel() {
     dbState.sidebarPanel = null;
     dbState.formError = null;
+    dbState.formTesting = false;
+    dbState.formTestResult = null;
+    dbState.showFormPassword = false;
     dbState.importError = null;
     dbState.confirmDeleteId = null;
     rerenderSidebar();
@@ -1439,6 +1452,11 @@ export function createDbController({
         f.note = 'Generated column (read-only).';
       }
       fields[col.name] = f;
+    }
+    if (mode === 'inspect') {
+      Object.values(fields).forEach((f) => {
+        f.locked = true;
+      });
     }
     db.rowForm = { mode, rowIndex: ri, pkFilter, fields, saving: false, error: null };
     db.editingCell = null;
@@ -2292,7 +2310,14 @@ export function createDbController({
   function openTablePreview(conn, tableObj) {
     dbState.selectedTableKey = tableSelectionKey(conn.id, tableObj.schema, tableObj.name, tableObj.database || '');
     const tab = openDbTableTabInWorkbench(conn, tableObj);
-    if (tab && !tab.db?.data && !tab.loading) {
+    if (tab?.db && Array.isArray(tableObj.filters)) {
+      tab.db.filters = tableObj.filters;
+      tab.db.showFilters = tableObj.filters.length > 0;
+      tab.db.offset = 0;
+      tab.db.selectedCell = null;
+      tab.db.selectedRows = new Set();
+      loadTableTabData(tab, { force: true });
+    } else if (tab && !tab.db?.data && !tab.loading) {
       loadTableTabData(tab);
     }
     rerenderSidebar();
@@ -3307,6 +3332,7 @@ export function createDbController({
       if (retry) retry.onclick = () => loadSchemaDiagramTab(tab);
       return;
     }
+    if (!(q.erdExpandedTables instanceof Set)) q.erdExpandedTables = new Set();
     const schemas = Array.isArray(erd.schemas) ? erd.schemas : [];
     const schemaSelHtml =
       schemas.length > 1
@@ -3418,6 +3444,8 @@ export function createDbController({
     if (schemaSel) {
       schemaSel.onchange = () => {
         q.schema = schemaSel.value || '';
+        q.erdSelected = '';
+        q.erdFocus1Hop = false;
         loadSchemaDiagramTab(tab);
       };
     }
@@ -4480,6 +4508,7 @@ export function createDbController({
           d.srv = srvEl.checked;
           if (d.srv) d.ssl = true;
           d.uri = '';
+          dbState.formTestResult = null;
           rerenderSidebar();
         };
       }
@@ -4496,6 +4525,7 @@ export function createDbController({
           const prevDefault = defaultPortForDriver(d.driver);
           d.driver = drv.value;
           d.uri = '';
+          dbState.formTestResult = null;
           if (d.driver !== 'sqlite' && (!d.port || d.port === prevDefault)) {
             d.port = defaultPortForDriver(d.driver);
           }
@@ -4898,12 +4928,14 @@ export function createDbController({
     editingCell = null,
     canEdit = false,
     schemaColumns = [],
+    foreignKeys = [],
     selectedRows = null,
     rowSelectable = false,
     clippedSet = null,
     canFilter = false,
     readOnlyHtml = '',
     dirtySet = null,
+    canInspectRow = false,
   }) {
     if (!columns.length) {
       return '<div class="sidebar-empty">Query completed with no tabular result set.</div>';
@@ -5072,6 +5104,11 @@ export function createDbController({
             ${
               canFilter && !clipped
                 ? `<button type="button" class="btn-sm secondary" id="btnDbFilterByCell" title="Show only rows where ${esc(colName)} ${rawVal === null || rawVal === undefined ? 'is NULL' : '= this value'}">Filter</button>`
+                : ''
+            }
+            ${
+              canInspectRow
+                ? `<button type="button" class="btn-sm secondary" id="btnDbInspectRow" title="Open full Row &amp; JSON Inspector in the right rail">Inspect Row</button>`
                 : ''
             }
             ${editHtml}
@@ -6746,7 +6783,10 @@ export function createDbController({
     if (formEl && db.rowForm) {
       formEl.querySelector('#btnDbRowFormClose').onclick = () => closeRowForm(tab);
       formEl.querySelector('#btnDbRowFormCancel').onclick = () => closeRowForm(tab);
-      formEl.querySelector('#btnDbRowFormSubmit').onclick = () => submitRowForm(tab);
+      const submitBtn = formEl.querySelector('#btnDbRowFormSubmit');
+      if (submitBtn) submitBtn.onclick = () => submitRowForm(tab);
+      const switchEditBtn = formEl.querySelector('#btnDbRowFormSwitchEdit');
+      if (switchEditBtn) switchEditBtn.onclick = () => openRowForm(tab, 'edit', db.rowForm.rowIndex);
       formEl.oninput = (e) => {
         const el = e.target.closest('[data-field-input]');
         if (!el || !db.rowForm) return;

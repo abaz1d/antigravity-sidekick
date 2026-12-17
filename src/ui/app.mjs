@@ -1921,7 +1921,7 @@ function serializeTabEntry(t) {
       ...(pinned ? { pinned: true } : {}),
     };
   }
-  if (t.kind === 'file' && !t.remote && t.workspace && t.relPath) {
+  if (t.kind === 'file' && !t.remote && !t.virtual && t.workspace && t.relPath) {
     const dirty = codeEditorCtrl.isTabDirty(t);
     const draft = dirty && typeof t.editContent === 'string' && t.editContent.length <= MAX_SHARED_DRAFT_CHARS
       ? t.editContent
@@ -2043,6 +2043,9 @@ function serializeTabEntry(t) {
   }
   if (t.kind === 'system') {
     return { kind: 'system', ...(pinned ? { pinned: true } : {}) };
+  }
+  if (t.kind === 'services') {
+    return { kind: 'services', ...(pinned ? { pinned: true } : {}) };
   }
   return null;
 }

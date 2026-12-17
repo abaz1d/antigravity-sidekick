@@ -1828,11 +1828,15 @@ function inferSchemaRelations(nodes, explicitRelations) {
         const edgeKey = `${keyOf(src.schema, src.name)}->${keyOf(target.schema, target.name)}:${col.name}`;
         if (seenEdge.has(edgeKey)) continue;
         seenEdge.add(edgeKey);
+        const targetPk = (target.columns || []).find((c) => c.pk)?.name || '';
         inferred.push({
           fromSchema: src.schema,
           from: src.name,
           toSchema: target.schema,
           to: target.name,
+          fromColumns: [col.name],
+          toColumns: targetPk ? [targetPk] : [],
+          toColumn: targetPk,
           label: col.name,
           inferred: true,
         });
@@ -5097,7 +5101,12 @@ export class DbManager {
                     SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord)
                     JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
                     ORDER BY k.ord
-                  )::text[] AS columns
+                  )::text[] AS columns,
+                  ARRAY(
+                    SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord)
+                    JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum
+                    ORDER BY k.ord
+                  )::text[] AS ref_columns
            FROM pg_catalog.pg_constraint con
            JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -5126,6 +5135,9 @@ export class DbManager {
           from: r.from_table,
           toSchema: r.to_schema,
           to: r.to_table,
+          fromColumns: r.columns || [],
+          toColumns: r.ref_columns || [],
+          toColumn: (r.ref_columns || [])[0] || '',
           label: (r.columns || []).join(', ') || 'fk',
         });
       }
@@ -5147,7 +5159,8 @@ export class DbManager {
         ),
         client.query(
           `SELECT TABLE_SCHEMA AS from_schema, TABLE_NAME AS from_table, CONSTRAINT_NAME AS cname,
-                  COLUMN_NAME AS col, REFERENCED_TABLE_SCHEMA AS to_schema, REFERENCED_TABLE_NAME AS to_table
+                  COLUMN_NAME AS col, REFERENCED_TABLE_SCHEMA AS to_schema, REFERENCED_TABLE_NAME AS to_table,
+                  REFERENCED_COLUMN_NAME AS ref_col
            FROM information_schema.KEY_COLUMN_USAGE
            WHERE TABLE_SCHEMA IN (${schPlaceholders}) AND TABLE_NAME IN (${tblPlaceholders})
              AND REFERENCED_TABLE_NAME IS NOT NULL
@@ -5183,9 +5196,11 @@ export class DbManager {
             toSchema: String(r.to_schema || r.from_schema),
             to: String(r.to_table),
             columns: [],
+            refColumns: [],
           });
         }
         fkMap.get(fkKey).columns.push(String(r.col));
+        if (r.ref_col) fkMap.get(fkKey).refColumns.push(String(r.ref_col));
       }
       for (const fk of fkMap.values()) {
         rawRelations.push({
@@ -5193,6 +5208,9 @@ export class DbManager {
           from: fk.from,
           toSchema: fk.toSchema,
           to: fk.to,
+          fromColumns: fk.columns,
+          toColumns: fk.refColumns,
+          toColumn: fk.refColumns[0] || '',
           label: fk.columns.join(', ') || 'fk',
         });
       }
@@ -5215,8 +5233,9 @@ export class DbManager {
         });
         const fkMap = new Map();
         for (const f of fkRows || []) {
-          if (!fkMap.has(f.id)) fkMap.set(f.id, { to: String(f.table), columns: [] });
+          if (!fkMap.has(f.id)) fkMap.set(f.id, { to: String(f.table), columns: [], refColumns: [] });
           fkMap.get(f.id).columns.push(String(f.from));
+          if (f.to) fkMap.get(f.id).refColumns.push(String(f.to));
         }
         for (const fk of fkMap.values()) {
           rawRelations.push({
@@ -5224,6 +5243,9 @@ export class DbManager {
             from: t.name,
             toSchema: 'main',
             to: fk.to,
+            fromColumns: fk.columns,
+            toColumns: fk.refColumns,
+            toColumn: fk.refColumns[0] || '',
             label: fk.columns.join(', ') || 'fk',
           });
         }
@@ -5238,6 +5260,9 @@ export class DbManager {
         from: r.from,
         toSchema: r.toSchema,
         to: r.to,
+        fromColumns: r.fromColumns || [],
+        toColumns: r.toColumns || [],
+        toColumn: r.toColumn || '',
         label: r.label,
         inferred: false,
       }));
