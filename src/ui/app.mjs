@@ -5290,7 +5290,7 @@ function renderGitBody(container) {
           <span>Staged Changes</span>
           <span class="section-count">${g.staged.length}</span>
           <span class="row-actions">
-            <button type="button" class="row-action-btn" data-scm-unstage-all="${esc(ws)}" title="Unstage All Changes">${ICONS.minus}</button>
+            <button type="button" class="row-action-btn" data-scm-unstage-all="${esc(ws)}" title="Unstage All Changes" aria-label="Unstage All Changes">${ICONS.minus}</button>
           </span>
         </div>
       `);
@@ -5308,8 +5308,8 @@ function renderGitBody(container) {
           <span>Changes</span>
           <span class="section-count">${g.unstaged.length}</span>
           <span class="row-actions">
-            <button type="button" class="row-action-btn" data-scm-discard-all="${esc(ws)}" title="Discard All Changes">${ICONS.discard}</button>
-            <button type="button" class="row-action-btn" data-scm-stage-all="${esc(ws)}" title="Stage All Changes">${ICONS.plus}</button>
+            <button type="button" class="row-action-btn" data-scm-discard-all="${esc(ws)}" title="Discard All Changes" aria-label="Discard All Changes">${ICONS.discard}</button>
+            <button type="button" class="row-action-btn" data-scm-stage-all="${esc(ws)}" title="Stage All Changes" aria-label="Stage All Changes">${ICONS.plus}</button>
           </span>
         </div>
       `);

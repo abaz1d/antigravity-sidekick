@@ -1,5 +1,6 @@
 import { esc } from '../highlight.mjs';
 import { ci } from './codicons.mjs';
+import { createServicesWorkbenchRenderer } from './services_workbench.mjs';
 
 const SVC_ICONS = {
   play: ci('play'),
@@ -15,6 +16,7 @@ const SVC_ICONS = {
   loading: ci('loading', 'codicon-modifier-spin'),
   hotReload: ci('flame'),
   hotRestart: ci('refresh'),
+  workbench: ci('symbol-structure'),
 };
 
 /** Tasks that accept Flutter's r / R keys while running. */
@@ -86,6 +88,9 @@ export function createServicesController({
   onBadgeChange,
   openTerminalMonitor,
   openUsage,
+  openServicesWorkbench,
+  rerenderWorkbench,
+  copyText,
 }) {
   const svcState = {
     loaded: false,
@@ -96,6 +101,7 @@ export function createServicesController({
     portsError: null,
     ports: [],
     portFilter: '',
+    sidebarScope: 'all', // 'all' | 'tasks' | 'ports' | 'docker'
     showOtherPorts: false,
     confirmKillPid: null,
     confirmDockerStopId: null,
@@ -110,9 +116,25 @@ export function createServicesController({
     pins: {}, // workspace -> [task id | compose:<relPath>]
     busyTasks: new Set(), // slot keys being started / stopped
     statusSig: '',
+    workbench: {
+      mode: 'stack', // 'stack' | 'map' | 'ports'
+      selected: null, // { kind: 'task'|'compose'|'container'|'port', id: string }
+      isolate1Hop: true,
+      projectOnlyMap: true,
+      filter: '',
+      inspectorOpen: true,
+      mapZoom: 1,
+      mapPanX: 0,
+      mapPanY: 0,
+    },
   };
   let pollTimer = null;
   let disposed = false;
+
+  const rerenderAll = () => {
+    rerenderSidebar?.();
+    rerenderWorkbench?.();
+  };
 
   function getWorkspaceList() {
     const ws = getWorkspaces?.();
@@ -249,7 +271,7 @@ export function createServicesController({
       svcState.error = err.message || 'Failed to load services snapshot.';
     } finally {
       svcState.loading = false;
-      rerenderSidebar();
+      rerenderAll();
       schedulePoll();
     }
   }
@@ -286,6 +308,7 @@ export function createServicesController({
         if (res.ports) applyPorts(res.ports);
         updateBadge();
         if (visible()) rerenderSidebar();
+        rerenderWorkbench?.();
       }
     } catch {
       // Server restarting or an older server without task_status: the next poll retries
@@ -336,7 +359,7 @@ export function createServicesController({
       showToast(`Could not start "${task.name}": ${err.message || err}`, { type: 'error' });
     } finally {
       svcState.busyTasks.delete(key);
-      rerenderSidebar();
+      rerenderAll();
       schedulePoll(1500);
     }
   }
@@ -345,7 +368,7 @@ export function createServicesController({
     const run = svcState.runs.get(key);
     if (!run?.sessionId || svcState.busyTasks.has(key)) return false;
     svcState.busyTasks.add(key);
-    rerenderSidebar();
+    rerenderAll();
     let ok = false;
     try {
       const res = await callTool('sidekick_services', { action: 'task_stop', sessionId: run.sessionId });
@@ -357,7 +380,7 @@ export function createServicesController({
     } finally {
       svcState.busyTasks.delete(key);
       updateBadge();
-      rerenderSidebar();
+      rerenderAll();
       schedulePoll(800);
     }
     return ok;
@@ -463,14 +486,14 @@ export function createServicesController({
     const before = pinsOf(ws);
     const next = before.includes(id) ? before.filter((x) => x !== id) : [...before, id];
     svcState.pins = { ...svcState.pins, [ws]: next };
-    rerenderSidebar();
+    rerenderAll();
     try {
       const res = await callTool('sidekick_services', { action: 'pins_set', workspace: ws, pins: next });
       if (Array.isArray(res?.pins)) svcState.pins = { ...svcState.pins, [ws]: res.pins };
     } catch (err) {
       svcState.pins = { ...svcState.pins, [ws]: before };
       showToast(`Could not save pins: ${err.message || err}`, { type: 'error' });
-      rerenderSidebar();
+      rerenderAll();
     }
   }
 
@@ -492,7 +515,7 @@ export function createServicesController({
   async function handleDockerAction(containerId, action) {
     if (svcState.busyDockerIds.has(containerId)) return;
     svcState.busyDockerIds.add(containerId);
-    rerenderSidebar();
+    rerenderAll();
     try {
       await callTool('sidekick_services', {
         action: `docker_${action}`,
@@ -504,7 +527,7 @@ export function createServicesController({
       showToast(`Docker ${action} failed: ${err.message}`);
     } finally {
       svcState.busyDockerIds.delete(containerId);
-      rerenderSidebar();
+      rerenderAll();
     }
   }
 
@@ -531,6 +554,11 @@ export function createServicesController({
   function renderSidebarHeader(actionsEl) {
     actionsEl.innerHTML = `
       ${
+        openServicesWorkbench
+          ? `<button type="button" class="icon-btn" id="btnSvcWorkbench" title="Open Services Workbench (Stack, Map &amp; Ports)" aria-label="Open Services Workbench">${SVC_ICONS.workbench}</button>`
+          : ''
+      }
+      ${
         openUsage
           ? `<button type="button" class="icon-btn" id="btnSvcUsage" title="Open Usage (AI Quota, Tokens & System)" aria-label="Open Usage">${SVC_ICONS.usage}</button>`
           : ''
@@ -542,6 +570,8 @@ export function createServicesController({
       }
       <button type="button" class="icon-btn" id="btnSvcRefresh" title="Refresh Services, Ports & Tasks" aria-label="Refresh Services, Ports and Tasks">${ICONS.refresh}</button>
     `;
+    const wbBtn = actionsEl.querySelector('#btnSvcWorkbench');
+    if (wbBtn && openServicesWorkbench) wbBtn.onclick = () => openServicesWorkbench();
     const usageBtn = actionsEl.querySelector('#btnSvcUsage');
     if (usageBtn && openUsage) usageBtn.onclick = () => openUsage();
     const termBtn = actionsEl.querySelector('#btnSvcTermMonitor');
@@ -688,11 +718,18 @@ export function createServicesController({
           (e) => isPinned(e.ws, e.id) && (e.kind === 'task' ? !isRunning(e.key) : !composeContainers(e.cf).some((c) => c.running)),
         );
         const anyTaskRunning = entries.some((e) => e.kind === 'task' && isRunning(e.key));
+        const flutterRunning = entries.some((e) => e.kind === 'task' && isFlutterRunTask(e.task) && isRunning(e.key));
         const toolbar =
-          canStart || anyTaskRunning
+          canStart || anyTaskRunning || flutterRunning
             ? `<div class="svc-toolbar">
-                ${canStart && pinnedN ? `<button type="button" class="btn-sm" data-svc-start-all="1">${SVC_ICONS.runAll} Start All</button>` : ''}
+                ${canStart && pinnedN ? `<button type="button" class="btn-sm primary" data-svc-start-all="1">${SVC_ICONS.runAll} Start All</button>` : ''}
                 ${anyTaskRunning ? `<button type="button" class="btn-sm secondary" data-svc-stop-all="1">${SVC_ICONS.stop} Stop All</button>` : ''}
+                ${
+                  flutterRunning
+                    ? `<button type="button" class="btn-sm secondary" data-svc-flutter-all="r" title="Hot Reload running Flutter task(s)">${SVC_ICONS.hotReload} r</button>
+                       <button type="button" class="btn-sm secondary" data-svc-flutter-all="R" title="Hot Restart running Flutter task(s)">${SVC_ICONS.hotRestart} R</button>`
+                    : ''
+                }
               </div>`
             : '';
         body =
@@ -987,6 +1024,168 @@ export function createServicesController({
     return taskEntries().find((e) => e.key === key) || null;
   }
 
+  function handleActionClick(e) {
+    if (e.target.closest('[data-svc-retry]')) {
+      refresh({ silent: false });
+      return true;
+    }
+    if (e.target.closest('[data-svc-start-all]')) {
+      startAllPinned();
+      return true;
+    }
+    if (e.target.closest('[data-svc-stop-all]')) {
+      stopAllRunning();
+      return true;
+    }
+    const flutterAllBtn = e.target.closest('[data-svc-flutter-all]');
+    if (flutterAllBtn) {
+      flutterKeyAll(flutterAllBtn.dataset.svcFlutterAll);
+      return true;
+    }
+    const pinBtn = e.target.closest('[data-svc-pin-id]');
+    if (pinBtn) {
+      togglePin(pinBtn.dataset.svcPinWs, pinBtn.dataset.svcPinId);
+      return true;
+    }
+    const termBtn = e.target.closest('[data-svc-task-term]');
+    if (termBtn) {
+      const run = svcState.runs.get(termBtn.dataset.svcTaskTerm);
+      if (run?.sessionId) showTerminal?.(run.sessionId);
+      return true;
+    }
+    const keyBtn = e.target.closest('[data-svc-task-key]');
+    if (keyBtn) {
+      sendKey(keyBtn.dataset.svcTaskKeyslot, keyBtn.dataset.svcTaskKey);
+      return true;
+    }
+    const stopBtn = e.target.closest('[data-svc-task-stop]');
+    if (stopBtn) {
+      stopTask(stopBtn.dataset.svcTaskStop);
+      return true;
+    }
+    const restartBtn = e.target.closest('[data-svc-task-restart]');
+    if (restartBtn) {
+      const entry = findEntryByKey(restartBtn.dataset.svcTaskRestart);
+      if (entry) restartTask(entry.ws, entry.task);
+      return true;
+    }
+    const runBtn = e.target.closest('[data-svc-run-id]');
+    if (runBtn) {
+      const ws = runBtn.dataset.svcRunWs;
+      const taskId = runBtn.dataset.svcRunId;
+      const grp = svcState.taskGroups.find((g) => g.workspace === ws);
+      const task = grp?.tasks?.find((t) => t.id === taskId);
+      if (task) runTask(ws, task);
+      return true;
+    }
+    const openUrlBtn = e.target.closest('[data-svc-open-url]');
+    if (openUrlBtn) {
+      openExternalUrl?.(openUrlBtn.dataset.svcOpenUrl);
+      return true;
+    }
+    const askKill = e.target.closest('[data-svc-ask-kill]');
+    if (askKill) {
+      const pid = Number(askKill.dataset.svcAskKill);
+      svcState.confirmKillPid = svcState.confirmKillPid === pid ? null : pid;
+      rerenderAll();
+      return true;
+    }
+    if (e.target.closest('[data-svc-cancel-kill]')) {
+      svcState.confirmKillPid = null;
+      rerenderAll();
+      return true;
+    }
+    const doKill = e.target.closest('[data-svc-kill-pid]');
+    if (doKill) {
+      killPort(Number(doKill.dataset.svcKillPid), doKill.dataset.svcKillSig || 'SIGTERM');
+      return true;
+    }
+    const askDockerStop = e.target.closest('[data-svc-docker-ask-stop]');
+    if (askDockerStop) {
+      const id = askDockerStop.dataset.svcDockerAskStop;
+      svcState.confirmDockerStopId = svcState.confirmDockerStopId === id ? null : id;
+      rerenderAll();
+      return true;
+    }
+    if (e.target.closest('[data-svc-docker-cancel-stop]')) {
+      svcState.confirmDockerStopId = null;
+      rerenderAll();
+      return true;
+    }
+    const doDockerStop = e.target.closest('[data-svc-docker-do-stop]');
+    if (doDockerStop) {
+      const id = doDockerStop.dataset.svcDockerDoStop;
+      svcState.confirmDockerStopId = null;
+      handleDockerAction(id, 'stop');
+      return true;
+    }
+    const execBtn = e.target.closest('[data-svc-docker-exec]');
+    if (execBtn) {
+      const c = svcState.containers.find((item) => item.id === execBtn.dataset.svcDockerExec);
+      if (c) openDockerShell(c);
+      return true;
+    }
+    const askComposeDown = e.target.closest('[data-svc-compose-ask-down]');
+    if (askComposeDown) {
+      const id = askComposeDown.dataset.svcComposeAskDown;
+      svcState.confirmComposeDownId = svcState.confirmComposeDownId === id ? null : id;
+      rerenderAll();
+      return true;
+    }
+    if (e.target.closest('[data-svc-compose-cancel-down]')) {
+      svcState.confirmComposeDownId = null;
+      rerenderAll();
+      return true;
+    }
+    const doComposeDown = e.target.closest('[data-svc-compose-do-down]');
+    if (doComposeDown) {
+      const cf = svcState.composeFiles.find((item) => item.id === doComposeDown.dataset.svcComposeDoDown);
+      svcState.confirmComposeDownId = null;
+      rerenderAll();
+      if (cf) runComposeAction(cf, 'down');
+      return true;
+    }
+    const composeAct = e.target.closest('[data-svc-compose-act]');
+    if (composeAct) {
+      const cf = svcState.composeFiles.find((item) => item.id === composeAct.dataset.svcComposeId);
+      if (cf) runComposeAction(cf, composeAct.dataset.svcComposeAct);
+      return true;
+    }
+    const logsBtn = e.target.closest('[data-svc-docker-logs]');
+    if (logsBtn) {
+      const c = svcState.containers.find((item) => item.id === logsBtn.dataset.svcDockerLogs);
+      if (c) openDockerLogs(c);
+      return true;
+    }
+    const actBtn = e.target.closest('[data-svc-docker-act]');
+    if (actBtn) {
+      handleDockerAction(actBtn.dataset.svcDockerId, actBtn.dataset.svcDockerAct);
+      return true;
+    }
+    return false;
+  }
+
+  const workbenchRenderer = createServicesWorkbenchRenderer({
+    state: svcState,
+    taskEntries,
+    composeEntries,
+    projectEntries,
+    composeContainers,
+    isProjectContainer,
+    isPinned,
+    isRunning,
+    taskPorts,
+    taskNameForSlot,
+    isFlutterRunTask,
+    refresh,
+    rerenderWorkbench,
+    handleActionClick,
+    copyText: (txt) => {
+      if (copyText) copyText(txt);
+      else showToast?.(`Copied ${txt}`);
+    },
+  });
+
   function renderSidebarBody(container) {
     if (!svcState.loaded && !svcState.loading) {
       queueMicrotask(() => refresh({ silent: false }));
@@ -1052,6 +1251,18 @@ export function createServicesController({
     }
 
     container.onclick = (e) => {
+      const scopeBtn = e.target.closest('[data-svc-scope]');
+      if (scopeBtn) {
+        svcState.sidebarScope = scopeBtn.dataset.svcScope;
+        rerenderSidebar();
+        return;
+      }
+
+      if (e.target.closest('[data-svc-open-wb]')) {
+        openServicesWorkbench?.();
+        return;
+      }
+
       const toggleBtn = e.target.closest('[data-svc-toggle]');
       if (toggleBtn) {
         const id = toggleBtn.dataset.svcToggle;
@@ -1075,158 +1286,15 @@ export function createServicesController({
         return;
       }
 
-      if (e.target.closest('[data-svc-retry]')) {
-        refresh({ silent: false });
-        return;
-      }
+      if (handleActionClick(e)) return;
 
-      if (e.target.closest('[data-svc-start-all]')) {
-        startAllPinned();
-        return;
-      }
-
-      if (e.target.closest('[data-svc-stop-all]')) {
-        stopAllRunning();
-        return;
-      }
-
-      const pinBtn = e.target.closest('[data-svc-pin-id]');
-      if (pinBtn) {
-        togglePin(pinBtn.dataset.svcPinWs, pinBtn.dataset.svcPinId);
-        return;
-      }
-
-      const termBtn = e.target.closest('[data-svc-task-term]');
-      if (termBtn) {
-        const run = svcState.runs.get(termBtn.dataset.svcTaskTerm);
-        if (run?.sessionId) showTerminal?.(run.sessionId);
-        return;
-      }
-
-      const keyBtn = e.target.closest('[data-svc-task-key]');
-      if (keyBtn) {
-        sendKey(keyBtn.dataset.svcTaskKeyslot, keyBtn.dataset.svcTaskKey);
-        return;
-      }
-
-      const stopBtn = e.target.closest('[data-svc-task-stop]');
-      if (stopBtn) {
-        stopTask(stopBtn.dataset.svcTaskStop);
-        return;
-      }
-
-      const restartBtn = e.target.closest('[data-svc-task-restart]');
-      if (restartBtn) {
-        const entry = findEntryByKey(restartBtn.dataset.svcTaskRestart);
-        if (entry) restartTask(entry.ws, entry.task);
-        return;
-      }
-
-      const runBtn = e.target.closest('[data-svc-run-id]');
-      if (runBtn) {
-        const ws = runBtn.dataset.svcRunWs;
-        const taskId = runBtn.dataset.svcRunId;
-        const grp = svcState.taskGroups.find((g) => g.workspace === ws);
-        const task = grp?.tasks?.find((t) => t.id === taskId);
-        if (task) runTask(ws, task);
-        return;
-      }
-
-      const openUrlBtn = e.target.closest('[data-svc-open-url]');
-      if (openUrlBtn) {
-        openExternalUrl?.(openUrlBtn.dataset.svcOpenUrl);
-        return;
-      }
-
-      const askKill = e.target.closest('[data-svc-ask-kill]');
-      if (askKill) {
-        const pid = Number(askKill.dataset.svcAskKill);
-        svcState.confirmKillPid = svcState.confirmKillPid === pid ? null : pid;
-        rerenderSidebar();
-        return;
-      }
-
-      if (e.target.closest('[data-svc-cancel-kill]')) {
-        svcState.confirmKillPid = null;
-        rerenderSidebar();
-        return;
-      }
-
-      const doKill = e.target.closest('[data-svc-kill-pid]');
-      if (doKill) {
-        killPort(Number(doKill.dataset.svcKillPid), doKill.dataset.svcKillSig || 'SIGTERM');
-        return;
-      }
-
-      const askDockerStop = e.target.closest('[data-svc-docker-ask-stop]');
-      if (askDockerStop) {
-        const id = askDockerStop.dataset.svcDockerAskStop;
-        svcState.confirmDockerStopId = svcState.confirmDockerStopId === id ? null : id;
-        rerenderSidebar();
-        return;
-      }
-
-      if (e.target.closest('[data-svc-docker-cancel-stop]')) {
-        svcState.confirmDockerStopId = null;
-        rerenderSidebar();
-        return;
-      }
-
-      const doDockerStop = e.target.closest('[data-svc-docker-do-stop]');
-      if (doDockerStop) {
-        const id = doDockerStop.dataset.svcDockerDoStop;
-        svcState.confirmDockerStopId = null;
-        handleDockerAction(id, 'stop');
-        return;
-      }
-
-      const execBtn = e.target.closest('[data-svc-docker-exec]');
-      if (execBtn) {
-        const c = svcState.containers.find((item) => item.id === execBtn.dataset.svcDockerExec);
-        if (c) openDockerShell(c);
-        return;
-      }
-
-      const askComposeDown = e.target.closest('[data-svc-compose-ask-down]');
-      if (askComposeDown) {
-        const id = askComposeDown.dataset.svcComposeAskDown;
-        svcState.confirmComposeDownId = svcState.confirmComposeDownId === id ? null : id;
-        rerenderSidebar();
-        return;
-      }
-
-      if (e.target.closest('[data-svc-compose-cancel-down]')) {
-        svcState.confirmComposeDownId = null;
-        rerenderSidebar();
-        return;
-      }
-
-      const doComposeDown = e.target.closest('[data-svc-compose-do-down]');
-      if (doComposeDown) {
-        const cf = svcState.composeFiles.find((item) => item.id === doComposeDown.dataset.svcComposeDoDown);
-        svcState.confirmComposeDownId = null;
-        rerenderSidebar();
-        if (cf) runComposeAction(cf, 'down');
-        return;
-      }
-
-      const composeAct = e.target.closest('[data-svc-compose-act]');
-      if (composeAct) {
-        const cf = svcState.composeFiles.find((item) => item.id === composeAct.dataset.svcComposeId);
-        if (cf) runComposeAction(cf, composeAct.dataset.svcComposeAct);
-        return;
-      }
-
-      const logsBtn = e.target.closest('[data-svc-docker-logs]');
-      if (logsBtn) {
-        const c = svcState.containers.find((item) => item.id === logsBtn.dataset.svcDockerLogs);
-        if (c) openDockerLogs(c);
-        return;
-      }
-
-      const actBtn = e.target.closest('[data-svc-docker-act]');
-      if (actBtn) {
-        handleDockerAction(actBtn.dataset.svcDockerId, actBtn.dataset.svcDockerAct);
+      const inspectEl = e.target.closest('[data-svc-inspect]');
+      if (inspectEl && openServicesWorkbench) {
+        const kind = inspectEl.dataset.svcInspect;
+        const id = inspectEl.dataset.svcInspectId;
+        svcState.workbench.selected = { kind, id };
+        svcState.workbench.inspectorOpen = true;
+        openServicesWorkbench({ select: { kind, id } });
       }
     };
   }
@@ -1239,6 +1307,7 @@ export function createServicesController({
     svcState.confirmKillPid = null;
     svcState.confirmDockerStopId = null;
     svcState.confirmComposeDownId = null;
+    svcState.workbench.selected = null;
     clearTimeout(pollTimer);
     pollTimer = null;
   }
@@ -1273,6 +1342,7 @@ export function createServicesController({
     onWorkspacesChanged,
     renderSidebarHeader,
     renderSidebarBody,
+    renderWorkbenchBody: workbenchRenderer.renderWorkbenchBody,
     getState: () => svcState,
     schedulePoll: () => schedulePoll(),
     getTaskPickItems,

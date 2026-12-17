@@ -26,6 +26,7 @@ import {
   parsePubspecTasks,
 } from '../src/services.mjs';
 import { createServicesController, taskSlotKey } from '../src/ui/services_view.mjs';
+import { buildServiceTopologyGraph } from '../src/ui/services_workbench.mjs';
 import {
   TaskPinStore,
   classifyPorts,
