@@ -19,7 +19,8 @@ import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path
 import { promisify } from 'node:util';
 import { expandTilde, getHostPassword, validateHostFields } from './ssh_hosts.mjs';
 import { createHostVerifier } from './known_hosts.mjs';
-import { IMAGE_MIME_BY_EXT, MAX_IMAGE_PREVIEW_BYTES, MEDIA_MIME_BY_EXT } from './file_editor.mjs';
+import { IMAGE_MIME_BY_EXT, MEDIA_MIME_BY_EXT } from './file_editor.mjs';
+import { fileLimits, formatMb } from './file_limits.mjs';
 import { isBinaryBuffer } from './shared.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -29,7 +30,6 @@ const IDLE_TTL_MS = 20 * 60 * 1000;
 const MAX_UPLOAD_CHUNK_BYTES = 512 * 1024;
 const MAX_CONCURRENT_TRANSFERS = 2;
 const MAX_RECURSIVE_CHMOD_ITEMS = 5000;
-export const MAX_EDIT_BYTES = 5 * 1024 * 1024;
 export const ARCHIVE_EXT_RE = /\.(tar\.(?:gz|bz2|xz)|tgz|tar|zip)$/i;
 
 let ssh2Promise = null;
@@ -356,6 +356,19 @@ export class SftpManager {
 
     Object.assign(cfg, buildAuthConfig(clean, host, { password, passphrase }));
 
+    // Some SSH servers disable "password" auth and expose password prompts via PAM keyboard-interactive.
+    let kbdHandler = null;
+    if (cfg.password) {
+      cfg.tryKeyboard = true;
+      let kbdAttempted = false;
+      kbdHandler = (_name, _instructions, _lang, prompts, finish) => {
+        if (kbdAttempted || !Array.isArray(prompts) || prompts.length === 0) return finish([]);
+        kbdAttempted = true;
+        finish(prompts.map((p) => (/pass/i.test(p?.prompt || '') || prompts.length === 1 ? cfg.password : '')));
+      };
+      client.on('keyboard-interactive', kbdHandler);
+    }
+
     let jump = null;
     if (clean.proxyJump) {
       jump = await this._openJump(clean, { resolveJumpHost, timeoutMs: cfg.readyTimeout, knownHostsFile });
@@ -394,6 +407,8 @@ export class SftpManager {
             ? err.message
             : String(err);
       throw new Error(`SFTP connect failed (${clean.hostname}:${clean.port}): ${msg}`);
+    } finally {
+      if (kbdHandler) client.removeListener('keyboard-interactive', kbdHandler);
     }
   }
 
@@ -1010,7 +1025,7 @@ export class SftpManager {
     }
     const imageMime = IMAGE_MIME_BY_EXT[ext] || null;
     if (imageMime) {
-      if (size > MAX_IMAGE_PREVIEW_BYTES) {
+      if (size > fileLimits.get().imagePreviewBytes) {
         return {
           path: clean,
           content: '',
@@ -1037,7 +1052,10 @@ export class SftpManager {
         imageTooLarge: false,
       };
     }
-    if (size > MAX_EDIT_BYTES) throw new Error('File is larger than 5 MB; download it instead.');
+    const editLimit = fileLimits.get().sftpEditBytes;
+    if (size > editLimit) {
+      throw new Error(`File is larger than ${formatMb(editLimit)} MB; download it instead (limit: Settings → Files & Preview).`);
+    }
     const buf = await client.get(clean);
     const data = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
     if (isBinaryBuffer(data, data.length)) {
@@ -1072,7 +1090,8 @@ export class SftpManager {
     const { client } = this._getConn(connId);
     const clean = posix.normalize(remotePath || '');
     const data = Buffer.from(String(content ?? ''), 'utf-8');
-    if (data.length > MAX_EDIT_BYTES) throw new Error('File is larger than 5 MB.');
+    const editLimit = fileLimits.get().sftpEditBytes;
+    if (data.length > editLimit) throw new Error(`File is larger than ${formatMb(editLimit)} MB (limit: Settings → Files & Preview).`);
     if (expectedMtime && !force) {
       const st = await client.stat(clean).catch(() => null);
       if (st && Number(st.modifyTime) && Number(st.modifyTime) !== Number(expectedMtime)) {
