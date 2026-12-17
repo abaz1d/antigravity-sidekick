@@ -1988,6 +1988,23 @@ export function importCollectionFolderToWorkspace(
 }
 
 // ---- Variable Interpolation & Node fetch() HTTP Runner ----
+
+let insecureDispatcher = null;
+/**
+ * A dispatcher that skips certificate verification, for local / staging servers with self-signed certificates.
+ * Node's built-in fetch ships undici but does not export it, so build the dispatcher from the class of the
+ * global one (no extra dependency). Throws a clear error if a future Node hides it, instead of silently verifying.
+ */
+function getInsecureDispatcher() {
+  if (insecureDispatcher) return insecureDispatcher;
+  const globalAgent = globalThis[Symbol.for('undici.globalDispatcher.1')];
+  const Agent = globalAgent?.constructor;
+  if (typeof Agent !== 'function') {
+    throw new Error('Turning off TLS verification is not supported by this Node version. Turn it back on in Settings → API Client.');
+  }
+  insecureDispatcher = new Agent({ connect: { rejectUnauthorized: false } });
+  return insecureDispatcher;
+}
 export function interpolateVars(str, vars) {
   if (!str || !vars) return String(str ?? '');
   return String(str).replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (match, key) =>
@@ -2506,6 +2523,9 @@ export async function executeApiRequest(
     body = fd;
   }
 
+  // Settings → API Client → Verify TLS Certificates. Only for requests the user sends; agent requests always verify.
+  const dispatcher = !limits.verifyTls && !restrictSecretsToKnownHosts ? getInsecureDispatcher() : undefined;
+
   const safeTimeout = Math.max(1000, Math.min(limits.maxTimeoutMs, Number(timeoutMs) || limits.timeoutMs));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), safeTimeout);
@@ -2519,6 +2539,7 @@ export async function executeApiRequest(
       // Agent requests never follow redirects, so a trusted host cannot bounce secrets onward
       redirect: restrictSecretsToKnownHosts || !limits.followRedirects ? 'manual' : 'follow',
       signal: controller.signal,
+      ...(dispatcher ? { dispatcher } : {}),
     });
 
     const respHeaders = [];
