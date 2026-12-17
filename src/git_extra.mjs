@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
+import { buildGitError } from './shared.mjs';
 
 const MAX_SIDE_BYTES = 2 * 1024 * 1024;
 // Binary images get an inline preview in the diff view (kept small: bigger files only report their size)
@@ -26,18 +27,6 @@ function imageInfo(rel, buf) {
   const bytes = buf.length;
   if (bytes > MAX_IMAGE_DIFF_BYTES) return { image: { mime, bytes, tooLarge: true } };
   return { image: { mime, bytes, dataUrl: `data:${mime};base64,${buf.toString('base64')}` } };
-}
-
-function gitError(stderr, stdout, fallback) {
-  const raw = (stderr || stdout || fallback || 'Git command failed').trim();
-  return new Error(
-    raw
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .slice(0, 4)
-      .join(' ') || fallback,
-  );
 }
 
 /** Runs git with optional stdin. Resolves { stdout, stderr, code }; rejects on non-zero exit unless allowFail. */
@@ -82,7 +71,7 @@ export function git(root, args, { input = null, timeout = 15000, maxBytes = 8 * 
         return;
       }
       if (code !== 0 && !allowFail) {
-        reject(gitError(stderr, encoding === 'buffer' ? '' : stdout, `git ${args[0]} failed`));
+        reject(buildGitError({ stdout: encoding === 'buffer' ? '' : stdout, stderr, args, fallback: `git ${args[0]} failed` }));
         return;
       }
       resolve({ stdout, stderr, code });
