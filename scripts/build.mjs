@@ -3,7 +3,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import esbuild from 'esbuild';
-import { generateEmptyWavesHtml } from '../src/ui/empty_waves.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, '..');
@@ -50,11 +49,8 @@ const template = readFileSync(join(root, 'src/ui/template.html'), 'utf-8');
 const safeJs = bundledJs.replace(/<\/script/gi, '<\\/script');
 const safeCss = css.replace(/<\/style/gi, '<\\/style');
 
-const wavesHtml = generateEmptyWavesHtml();
-
 const html = template
   .replace('/*__INLINE_CSS__*/', () => safeCss)
-  .replace('<!--__EMPTY_WAVES__-->', () => wavesHtml)
   .replace('/*__INLINE_JS__*/', () => safeJs);
 
 // ---- Code editor payload (Monaco + the IDE's grammars/themes), unpacked on first file open ----
