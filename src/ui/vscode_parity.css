@@ -618,7 +618,14 @@ textarea:focus-visible,
   font-size: 12.5px;
   font-weight: 500;
   line-height: 18px;
-  transition: background-color 130ms ease;
+  transition: background-color 130ms ease, scale 90ms ease-out;
+}
+
+.explorer-open-btn:active:not(:disabled),
+.scm-primary-btn:active:not(:disabled),
+.empty-open-btn:active:not(:disabled),
+.empty-secondary-btn:active:not(:disabled) {
+  scale: 0.98;
 }
 
 .scm-primary-btn {
@@ -690,9 +697,9 @@ textarea::placeholder {
 
 /* monaco-custom-toggle (Aa / ab / .*) */
 .toggle-pill {
-  width: 20px;
-  min-width: 20px;
-  height: 20px;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
   padding: 1px;
   border: 1px solid transparent;
   border-radius: 3px;
@@ -761,6 +768,22 @@ select {
   border: 1px solid var(--sk-menu-border);
   border-radius: 5px;
   box-shadow: 0 2px 8px var(--sk-widget-shadow);
+  opacity: 1;
+  translate: 0 0;
+  scale: 1;
+  transform-origin: top left;
+  transition:
+    opacity 145ms cubic-bezier(0.16, 1, 0.3, 1),
+    translate 145ms cubic-bezier(0.16, 1, 0.3, 1),
+    scale 145ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@starting-style {
+  .sk-menu {
+    opacity: 0;
+    translate: 0 -6px;
+    scale: 0.965;
+  }
 }
 
 .sk-menu-item {
@@ -1011,12 +1034,12 @@ select {
 
 .status-item,
 .status-group > span {
-  height: 20px;
+  height: 24px;
   margin: 0 1px;
   padding: 0 7px;
   gap: 5px;
   border-radius: 4px;
-  line-height: 20px;
+  line-height: 24px;
   color: var(--sk-statusbar-fg);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;

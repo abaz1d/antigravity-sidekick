@@ -495,6 +495,26 @@ export function createDbController({
     return o;
   }
 
+  function loadPinnedTables() {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('sidekick.db.pinnedTables') : null;
+      const arr = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(arr) ? arr : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  function savePinnedTables(set) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('sidekick.db.pinnedTables', JSON.stringify([...set]));
+      }
+    } catch {
+      // Ignore storage failures in sandboxed environments
+    }
+  }
+
   const dbState = {
     loaded: false,
     loading: false,
@@ -507,6 +527,10 @@ export function createDbController({
     connFilter: '',
     tablesByConn: new Map(), // connId -> { loading, error, tables: [], durationMs, totalKeys, dbIndex, hasMore }
     tableFilterByConn: new Map(), // connId -> string
+    pinnedTables: loadPinnedTables(), // Set<tableSelectionKey>
+    peekedTables: new Set(), // Set<tableSelectionKey>
+    peekLoading: new Set(), // Set<tableSelectionKey>
+    peekData: new Map(), // tableSelectionKey -> { columns, error }
     redisSearchByConn: new Map(), // connId -> { query, pattern, loading, error, tables: [], hasMore }
     redisSearchTimers: new Map(), // connId -> timerId
     redisViewModeByConn: new Map(), // connId -> 'tree' | 'flat'
@@ -864,53 +888,88 @@ export function createDbController({
     }
   }
 
+  function buildConnDraftPayload(d) {
+    return {
+      workspaces: getWorkspaceList(),
+      id: d.id || undefined,
+      label: d.label.trim() || undefined,
+      driver: d.driver,
+      uri: d.uri.trim() || undefined,
+      host: d.host.trim(),
+      port: d.driver === 'mongodb' && (d.srv || /[,:]/.test(d.host)) ? 0 : Number(d.port) || Number(defaultPortForDriver(d.driver)),
+      srv: d.driver === 'mongodb' ? Boolean(d.srv) : undefined,
+      options: d.driver === 'mongodb' ? String(d.options || '').trim() : undefined,
+      readOnly: Boolean(d.readOnly),
+      envTag: d.envTag || '',
+      sshHostId: d.driver !== 'sqlite' ? d.sshHostId || '' : '',
+      database: d.database.trim(),
+      username: d.username.trim(),
+      password: d.password || undefined,
+      ssl: Boolean(d.ssl),
+      sslRejectUnauthorized: d.driver === 'mongodb' ? true : Boolean(d.sslRejectUnauthorized),
+      filePath: d.filePath.trim(),
+      clearPassword: Boolean(d.clearPassword),
+    };
+  }
+
+  function validateConnDraft(d) {
+    if (!d.uri?.trim()) {
+      if (d.driver === 'sqlite' && !d.filePath?.trim()) return 'SQLite file path is required.';
+      if (d.driver !== 'sqlite' && !d.host?.trim()) return `Host is required for ${driverBadgeLabel(d.driver)}.`;
+    }
+    return null;
+  }
+
+  async function testConnForm() {
+    const d = dbState.formDraft;
+    if (!d || dbState.formBusy || dbState.formTesting) return;
+    dbState.formError = null;
+    dbState.formTestResult = null;
+    const err = validateConnDraft(d);
+    if (err) {
+      dbState.formError = err;
+      rerenderSidebar();
+      return;
+    }
+    dbState.formTesting = true;
+    rerenderSidebar();
+    try {
+      const res = await callTool('sidekick_db', {
+        action: 'test_connection',
+        ...buildConnDraftPayload(d),
+      });
+      const ver = res.serverVersion ? `${res.serverVersion} · ` : '';
+      dbState.formTestResult = { ok: true, message: `Connected (${ver}${res.durationMs ?? 0} ms)` };
+    } catch (e) {
+      dbState.formTestResult = { ok: false, message: e.message || 'Connection failed' };
+    } finally {
+      dbState.formTesting = false;
+      rerenderSidebar();
+    }
+  }
+
   async function submitConnForm() {
     const d = dbState.formDraft;
     if (!d || dbState.formBusy) return;
     dbState.formError = null;
-
-    if (!d.uri?.trim()) {
-      if (d.driver === 'sqlite' && !d.filePath?.trim()) {
-        dbState.formError = 'SQLite file path is required.';
-        rerenderSidebar();
-        return;
-      }
-      if (d.driver !== 'sqlite' && !d.host?.trim()) {
-        dbState.formError = `Host is required for ${driverBadgeLabel(d.driver)}.`;
-        rerenderSidebar();
-        return;
-      }
+    const err = validateConnDraft(d);
+    if (err) {
+      dbState.formError = err;
+      rerenderSidebar();
+      return;
     }
 
     dbState.formBusy = true;
     rerenderSidebar();
     try {
-      const payload = {
+      const res = await callTool('sidekick_db', {
         action: 'save_connection',
-        workspaces: getWorkspaceList(),
-        id: d.id || undefined,
-        label: d.label.trim() || undefined,
-        driver: d.driver,
-        uri: d.uri.trim() || undefined,
-        host: d.host.trim(),
-        port: d.driver === 'mongodb' && (d.srv || /[,:]/.test(d.host)) ? 0 : Number(d.port) || Number(defaultPortForDriver(d.driver)),
-        srv: d.driver === 'mongodb' ? Boolean(d.srv) : undefined,
-        options: d.driver === 'mongodb' ? String(d.options || '').trim() : undefined,
-        readOnly: Boolean(d.readOnly),
-        envTag: d.envTag || '',
-        sshHostId: d.driver !== 'sqlite' ? d.sshHostId || '' : '',
-        database: d.database.trim(),
-        username: d.username.trim(),
-        password: d.password || undefined,
-        ssl: Boolean(d.ssl),
-        sslRejectUnauthorized: d.driver === 'mongodb' ? true : Boolean(d.sslRejectUnauthorized),
-        filePath: d.filePath.trim(),
-        clearPassword: Boolean(d.clearPassword),
-      };
-      const res = await callTool('sidekick_db', payload);
+        ...buildConnDraftPayload(d),
+      });
       dbState.connections = Array.isArray(res.connections) ? res.connections : dbState.connections;
       dbState.sidebarPanel = null;
       dbState.formDraft = null;
+      dbState.formTestResult = null;
       if (res.saved?.id) {
         dbState.tablesByConn.delete(res.saved.id);
         dbState.expandedConns.add(res.saved.id);
@@ -2433,8 +2492,9 @@ export function createDbController({
     const d = dbState.formDraft;
     if (!d) return '';
     const isEdit = dbState.sidebarPanel === 'edit';
+    const busy = dbState.formBusy || dbState.formTesting;
     return `
-      <form id="dbConnForm" class="hosts-form" novalidate>
+      <form id="dbConnForm" class="hosts-form db-conn-form" novalidate>
         <div class="hosts-form-title">${isEdit ? 'Edit Connection' : 'Add Database Connection'}</div>
 
         <label class="hosts-field">
@@ -2471,20 +2531,20 @@ export function createDbController({
           </label>`
             : `
           <div class="hosts-field-row">
-            <label class="hosts-field" style="flex:2">
+            <label class="hosts-field">
               <span>${d.driver === 'mongodb' ? (d.srv ? 'SRV Host' : 'Host(s)') : 'Host'}</span>
               <input type="text" id="dbFieldHost" class="sk-sensitive" value="${esc(d.host)}" placeholder="${d.driver === 'redis' ? '127.0.0.1' : d.driver === 'mongodb' ? (d.srv ? 'cluster0.xxxx.mongodb.net' : 'localhost or h1:27017,h2:27017') : 'localhost'}" autocomplete="off" spellcheck="false" />
             </label>
             ${
               d.driver === 'mongodb' && (d.srv || String(d.host || '').includes(','))
                 ? ''
-                : `<label class="hosts-field" style="flex:1">
+                : `<label class="hosts-field">
               <span>Port</span>
               <input type="number" id="dbFieldPort" value="${esc(d.port)}" placeholder="${defaultPortForDriver(d.driver)}" min="1" max="65535" />
             </label>`
             }
           </div>
-          <div class="hosts-field-row">
+          <div class="hosts-field-row even">
             <label class="hosts-field">
               <span>${d.driver === 'redis' ? 'DB Index' : d.driver === 'mongodb' ? 'Default Database' : 'Database'}</span>
               <input type="text" id="dbFieldDatabase" value="${esc(d.database)}" placeholder="${d.driver === 'redis' ? '0' : d.driver === 'mysql' ? 'mydb' : d.driver === 'mongodb' ? 'Optional (all databases)' : 'postgres'}" autocomplete="off" spellcheck="false" />
@@ -2502,22 +2562,16 @@ export function createDbController({
           </label>`
               : ''
           }
-          <label class="hosts-field">
-            <span>Password (stored in OS Credential Store)</span>
-            <input type="password" id="dbFieldPassword" value="${esc(d.password)}" placeholder="${d.hasPassword ? 'Saved in Credential Store (leave blank to keep)' : 'Optional'}" autocomplete="new-password" />
-          </label>
-          <div class="db-check-row">
-            <label class="db-checkbox"><input type="checkbox" id="dbFieldSsl" ${d.ssl ? 'checked' : ''} /> ${d.driver === 'mongodb' ? 'TLS' : 'Require SSL'}</label>
-            ${d.driver === 'mongodb' ? `<label class="db-checkbox"><input type="checkbox" id="dbFieldSrv" ${d.srv ? 'checked' : ''} /> DNS seed list (+srv)</label>` : ''}
-            ${
-              d.hasPassword
-                ? `<label class="db-checkbox"><input type="checkbox" id="dbFieldClearPass" ${d.clearPassword ? 'checked' : ''} /> Clear saved password</label>`
-                : ''
-            }
+          <div class="hosts-field">
+            <label for="dbFieldPassword">Password (stored in OS Credential Store)</label>
+            <div class="db-password-wrap">
+              <input type="${dbState.showFormPassword ? 'text' : 'password'}" id="dbFieldPassword" value="${esc(d.password)}" placeholder="${d.hasPassword ? 'Saved in Credential Store (leave blank to keep)' : 'Optional'}" autocomplete="new-password" />
+              <button type="button" class="db-password-toggle" id="btnDbTogglePassword" title="${dbState.showFormPassword ? 'Hide password' : 'Show password'}" aria-label="${dbState.showFormPassword ? 'Hide password' : 'Show password'}" aria-pressed="${dbState.showFormPassword ? 'true' : 'false'}">${dbState.showFormPassword ? DB_ICONS.eyeClosed : DB_ICONS.view}</button>
+            </div>
           </div>`
         }
 
-        <div class="hosts-field-row">
+        <div class="${d.driver !== 'sqlite' ? 'hosts-field-row even' : ''}">
           <label class="hosts-field">
             <span>Environment</span>
             <select id="dbFieldEnvTag" class="hosts-select">
@@ -2526,15 +2580,12 @@ export function createDbController({
                 .join('')}
             </select>
           </label>
-          <label class="db-checkbox db-checkbox-inline"><input type="checkbox" id="dbFieldReadOnly" ${d.readOnly ? 'checked' : ''} /> Read-only (block writes)</label>
-        </div>
-
-        ${
-          d.driver !== 'sqlite'
-            ? `<label class="hosts-field">
+          ${
+            d.driver !== 'sqlite'
+              ? `<label class="hosts-field">
             <span>SSH Tunnel (optional)</span>
             <select id="dbFieldSshHost" class="hosts-select">
-              <option value="">Direct (no SSH tunnel)</option>
+              <option value="">Direct</option>
               ${(getSshHosts?.() || [])
                 .map(
                   (h) =>
@@ -2543,13 +2594,35 @@ export function createDbController({
                 .join('')}
             </select>
           </label>`
+              : ''
+          }
+        </div>
+
+        <div class="db-check-row">
+          ${
+            d.driver !== 'sqlite'
+              ? `<label class="db-checkbox"><input type="checkbox" id="dbFieldSsl" ${d.ssl ? 'checked' : ''} /> ${d.driver === 'mongodb' ? 'TLS' : 'Require SSL'}</label>`
+              : ''
+          }
+          ${d.driver === 'mongodb' ? `<label class="db-checkbox"><input type="checkbox" id="dbFieldSrv" ${d.srv ? 'checked' : ''} /> DNS seed list (+srv)</label>` : ''}
+          <label class="db-checkbox"><input type="checkbox" id="dbFieldReadOnly" ${d.readOnly ? 'checked' : ''} /> Read-only (block writes)</label>
+          ${
+            d.driver !== 'sqlite' && d.hasPassword
+              ? `<label class="db-checkbox"><input type="checkbox" id="dbFieldClearPass" ${d.clearPassword ? 'checked' : ''} /> Clear saved password</label>`
+              : ''
+          }
+        </div>
+
+        ${
+          dbState.formTestResult
+            ? `<div class="db-form-test-status ${dbState.formTestResult.ok ? 'is-ok' : 'is-error'}" role="status">${esc(dbState.formTestResult.message)}</div>`
             : ''
         }
-
         ${dbState.formError ? `<div class="hosts-error" role="alert">${esc(dbState.formError)}</div>` : ''}
         <div class="hosts-form-actions">
-          <button type="submit" class="btn-sm primary" ${dbState.formBusy ? 'disabled' : ''}>${dbState.formBusy ? 'Saving...' : 'Save'}</button>
-          <button type="button" class="btn-sm secondary" id="btnDbCancelForm">Cancel</button>
+          <button type="submit" class="btn-sm primary" ${busy ? 'disabled' : ''}>${dbState.formBusy ? 'Saving…' : 'Save'}</button>
+          <button type="button" class="btn-sm secondary" id="btnDbTestForm" ${busy ? 'disabled' : ''}>${dbState.formTesting ? 'Testing…' : 'Test Connection'}</button>
+          <button type="button" class="btn-sm secondary" id="btnDbCancelForm" ${dbState.formBusy ? 'disabled' : ''}>Cancel</button>
         </div>
       </form>
     `;
@@ -3319,116 +3392,465 @@ export function createDbController({
         loadSchemaDiagramTab(tab);
       };
     }
-    const copyBtn = body.querySelector('#btnDbErdCopy');
-    if (copyBtn) copyBtn.onclick = () => copyText(erd.mermaid || '', 'Copied Mermaid erDiagram');
-    const copySvgBtn = body.querySelector('#btnDbErdCopySvg');
-    if (copySvgBtn) {
-      copySvgBtn.onclick = () => {
-        const svgEl = body.querySelector('#dbErdStage svg');
-        if (svgEl) copyText(svgEl.outerHTML, 'Copied SVG diagram');
+    const exportBtn = body.querySelector('#btnDbErdExport');
+    if (exportBtn) {
+      exportBtn.onclick = () => {
+        openMenu(exportBtn, [
+          {
+            label: 'Copy SVG Diagram',
+            onClick: () => {
+              if (layout) copyText(layout.buildExportSvg(q.erdTheme || erdTheme), 'Copied SVG diagram');
+              else {
+                const svgEl = body.querySelector('#dbErdStage svg');
+                if (svgEl) copyText(svgEl.outerHTML, 'Copied SVG diagram');
+              }
+            },
+          },
+          {
+            label: 'Copy Mermaid erDiagram',
+            onClick: () => copyText(erd.mermaid || '', 'Copied Mermaid erDiagram'),
+          },
+        ]);
       };
     }
 
     const stage = body.querySelector('#dbErdStage');
-    const lightBtn = body.querySelector('#btnDbErdThemeLight');
-    const darkBtn = body.querySelector('#btnDbErdThemeDark');
+    const themeBtn = body.querySelector('#btnDbErdTheme');
     const applyErdTheme = (next) => {
       q.erdTheme = next === 'light' ? 'light' : 'dark';
       if (stage) stage.dataset.erdTheme = q.erdTheme;
-      if (lightBtn) {
-        lightBtn.classList.toggle('primary', q.erdTheme === 'light');
-        lightBtn.classList.toggle('secondary', q.erdTheme !== 'light');
-        lightBtn.setAttribute('aria-pressed', String(q.erdTheme === 'light'));
-      }
-      if (darkBtn) {
-        darkBtn.classList.toggle('primary', q.erdTheme === 'dark');
-        darkBtn.classList.toggle('secondary', q.erdTheme !== 'dark');
-        darkBtn.setAttribute('aria-pressed', String(q.erdTheme === 'dark'));
+      if (themeBtn) {
+        themeBtn.innerHTML = erdThemeIconHtml(q.erdTheme);
+        themeBtn.title = q.erdTheme === 'dark' ? 'Diagram theme: Dark (switch to Light)' : 'Diagram theme: Light (switch to Dark)';
+        themeBtn.setAttribute('aria-pressed', String(q.erdTheme === 'dark'));
       }
     };
-    if (lightBtn) lightBtn.onclick = () => applyErdTheme('light');
-    if (darkBtn) darkBtn.onclick = () => applyErdTheme('dark');
+    if (themeBtn) themeBtn.onclick = () => applyErdTheme(q.erdTheme === 'dark' || (!q.erdTheme && erdTheme === 'dark') ? 'light' : 'dark');
+
     const svgEl = stage?.querySelector('svg');
+    const ctxBar = body.querySelector('#dbErdCtxBar');
+    const inspectorEl = body.querySelector('#dbErdInspector');
+
+    const openTableByKey = (tableKey) => {
+      const ent = layout?.entities?.get(tableKey);
+      const conn = findConnection(q.connId);
+      if (!conn || !ent) return;
+      openTablePreview(conn, {
+        ...(q.database ? { database: q.database } : {}),
+        schema: ent.schema || 'public',
+        name: ent.name,
+      });
+    };
+
+    const syncErdPanels = () => {
+      if (!ctxBar || !inspectorEl || !layout) return;
+      const selKey = q.erdSelected && layout.entities.has(q.erdSelected) ? q.erdSelected : '';
+      const selEnt = selKey ? layout.entities.get(selKey) : null;
+      const outgoing = selEnt ? layout.allRels.filter((r) => r.from === selKey) : [];
+      const incoming = selEnt ? layout.allRels.filter((r) => r.to === selKey) : [];
+      const showCtx = Boolean(selEnt || q.erdFocus1Hop || q.erdHideIsolated);
+      ctxBar.hidden = !showCtx;
+      if (showCtx) {
+        ctxBar.innerHTML = `
+          ${
+            selEnt
+              ? `<span class="db-ctx-title">${esc(selEnt.key)}</span>
+                 <span class="db-ctx-meta">${incoming.length} incoming · ${outgoing.length} outgoing · ${selEnt.columns.length} cols</span>
+                 <button type="button" class="btn-sm ${q.erdFocus1Hop ? 'primary' : 'secondary'}" id="btnDbErdFocus1Hop" aria-pressed="${Boolean(q.erdFocus1Hop)}">Focus 1-Hop</button>`
+              : '<span class="db-ctx-meta">Diagram filter active</span>'
+          }
+          <button type="button" class="btn-sm ${q.erdHideIsolated ? 'primary' : 'secondary'}" id="btnDbErdHideIso" aria-pressed="${Boolean(q.erdHideIsolated)}">Hide Isolated</button>
+          <span class="db-toolbar-spacer"></span>
+          ${
+            selEnt
+              ? `<button type="button" class="btn-sm secondary" id="btnDbErdToggleInsp">${q.erdInspectorOpen === false ? 'Show Inspector' : 'Hide Inspector'}</button>
+                 <button type="button" class="btn-sm primary" id="btnDbErdOpenSelected">Open ${esc(selEnt.name)} Data ↗</button>
+                 <button type="button" class="btn-sm secondary" id="btnDbErdClearSel">Clear</button>`
+              : ''
+          }
+        `;
+        ctxBar.querySelector('#btnDbErdFocus1Hop')?.addEventListener('click', () => {
+          q.erdFocus1Hop = !q.erdFocus1Hop;
+          rerenderViewer();
+        });
+        ctxBar.querySelector('#btnDbErdHideIso')?.addEventListener('click', () => {
+          q.erdHideIsolated = !q.erdHideIsolated;
+          rerenderViewer();
+        });
+        ctxBar.querySelector('#btnDbErdOpenSelected')?.addEventListener('click', () => openTableByKey(selKey));
+        ctxBar.querySelector('#btnDbErdToggleInsp')?.addEventListener('click', () => {
+          q.erdInspectorOpen = q.erdInspectorOpen === false ? true : false;
+          syncErdPanels();
+        });
+        ctxBar.querySelector('#btnDbErdClearSel')?.addEventListener('click', () => {
+          q.erdFocus1Hop = false;
+          applyHighlight('');
+        });
+      }
+
+      const showInsp = Boolean(selEnt && q.erdInspectorOpen !== false);
+      inspectorEl.hidden = !showInsp;
+      if (showInsp && selEnt) {
+        const outHtml = outgoing.length
+          ? outgoing
+              .map(
+                (r) => `<button type="button" class="db-erd-rel-item" data-erd-jump-table="${esc(r.to)}">
+                  <span class="db-erd-key ${r.inferred ? 'is-inferred' : 'is-fk'}">${r.inferred ? '~FK' : 'FK'}</span>
+                  <span class="db-mono">${esc(r.fromCol || r.label)} → ${esc(r.to)}${r.toCol ? `.${esc(r.toCol)}` : ''}</span>
+                </button>`,
+              )
+              .join('')
+          : '<div class="db-erd-insp-empty">No outgoing foreign keys.</div>';
+        const inHtml = incoming.length
+          ? incoming
+              .map(
+                (r) => `<button type="button" class="db-erd-rel-item" data-erd-jump-table="${esc(r.from)}">
+                  <span class="db-erd-key is-pk">REF</span>
+                  <span class="db-mono">${esc(r.from)}.${esc(r.fromCol || r.label)} → ${esc(r.toCol || 'pk')}</span>
+                </button>`,
+              )
+              .join('')
+          : '<div class="db-erd-insp-empty">Not referenced by other tables.</div>';
+        const colsHtml = selEnt.columns
+          .map(
+            (c) => `<div class="db-erd-insp-col">
+              <span class="db-erd-key ${c.pk ? 'is-pk' : c.fk ? 'is-fk' : 'is-col'}">${c.pk ? 'PK' : c.fk ? 'FK' : ''}</span>
+              <span class="db-mono db-erd-insp-cname">${esc(c.name)}</span>
+              <span class="db-mono db-erd-insp-ctype">${esc(c.type)}</span>
+            </div>`,
+          )
+          .join('');
+        inspectorEl.innerHTML = `
+          <div class="db-row-form-head">
+            <strong>Table Inspector</strong>
+            <span class="db-row-form-sub">${esc(selEnt.key)}</span>
+            <div class="db-toolbar-spacer"></div>
+            <button type="button" class="db-action" id="btnDbErdInspClose" title="Close inspector" aria-label="Close inspector">${codicon('close')}</button>
+          </div>
+          <div class="db-row-form-body scroller">
+            <div class="db-erd-insp-actions">
+              <button type="button" class="btn-sm primary" id="btnDbErdInspOpenData">Open Data ↗</button>
+              <button type="button" class="btn-sm secondary" id="btnDbErdInspSql">SELECT *</button>
+            </div>
+            <div class="db-erd-insp-sec">
+              <div class="db-erd-insp-sec-title">Outgoing Foreign Keys (${outgoing.length})</div>
+              ${outHtml}
+            </div>
+            <div class="db-erd-insp-sec">
+              <div class="db-erd-insp-sec-title">Referenced By (${incoming.length})</div>
+              ${inHtml}
+            </div>
+            <div class="db-erd-insp-sec">
+              <div class="db-erd-insp-sec-title">Columns (${selEnt.columns.length})</div>
+              <div class="db-erd-insp-cols">${colsHtml}</div>
+            </div>
+          </div>
+        `;
+        inspectorEl.querySelector('#btnDbErdInspClose').onclick = () => {
+          q.erdInspectorOpen = false;
+          syncErdPanels();
+        };
+        inspectorEl.querySelector('#btnDbErdInspOpenData').onclick = () => openTableByKey(selKey);
+        inspectorEl.querySelector('#btnDbErdInspSql').onclick = () => {
+          const conn = findConnection(q.connId);
+          if (conn) {
+            openQueryRunner(conn, buildSelectSql(conn.driver, selEnt.schema || 'public', selEnt.name, 100), q.database ? { database: q.database } : {});
+          }
+        };
+        inspectorEl.querySelectorAll('[data-erd-jump-table]').forEach((b) => {
+          b.onclick = () => {
+            const target = b.dataset.erdJumpTable;
+            if (!target) return;
+            applyHighlight(target);
+            centerOnTable(target, { animate: true });
+          };
+        });
+      }
+    };
+
+    const applyHighlight = (name, colFilter = '') => {
+      q.erdSelected = name || '';
+      if (!stage || !svgEl) return;
+      const tables = [...stage.querySelectorAll('[data-erd-table]')];
+      const edges = [...svgEl.querySelectorAll('.erd-edge')];
+      if (!q.erdSelected) {
+        svgEl.classList.remove('has-focus');
+        stage.classList.remove('has-focus');
+        for (const el of tables) el.classList.remove('is-focus', 'is-neighbor');
+        for (const el of edges) el.classList.remove('is-focus');
+        syncErdPanels();
+        return;
+      }
+      svgEl.classList.add('has-focus');
+      stage.classList.add('has-focus');
+      const neighbors = new Set([q.erdSelected]);
+      for (const el of edges) {
+        const from = el.getAttribute('data-erd-edge');
+        const to = el.getAttribute('data-erd-edge-to');
+        const fCol = el.getAttribute('data-erd-from-col') || '';
+        const tCol = el.getAttribute('data-erd-to-col') || '';
+        const tableHit = from === q.erdSelected || to === q.erdSelected;
+        const colHit = !colFilter || (from === q.erdSelected && fCol === colFilter) || (to === q.erdSelected && tCol === colFilter);
+        const hit = tableHit && colHit;
+        el.classList.toggle('is-focus', hit);
+        if (hit) {
+          neighbors.add(from);
+          neighbors.add(to);
+        }
+      }
+      for (const el of tables) {
+        const nm = el.getAttribute('data-erd-table');
+        el.classList.toggle('is-focus', nm === q.erdSelected);
+        el.classList.toggle('is-neighbor', nm !== q.erdSelected && neighbors.has(nm));
+      }
+      syncErdPanels();
+    };
+
+    let centerOnTable = () => {};
     if (stage && svgEl) {
       const natW = Number(svgEl.getAttribute('width')) || 600;
       const natH = Number(svgEl.getAttribute('height')) || 400;
-      const applyZoom = (next) => {
-        const clamped = Math.max(0.25, Math.min(2.5, Math.round(next * 100) / 100));
-        q.erdZoom = clamped;
-        svgEl.style.width = `${Math.round(natW * clamped)}px`;
-        svgEl.style.height = `${Math.round(natH * clamped)}px`;
+      const viewport = stage.querySelector('.db-erd-viewport');
+      const setViewport = (nextZoom, nextX, nextY, { animate = false } = {}) => {
+        const z = Math.max(0.2, Math.min(2.5, Math.round(nextZoom * 100) / 100));
+        const sw = stage.clientWidth || 0;
+        const sh = stage.clientHeight || 0;
+        let px = Number.isFinite(nextX) ? nextX : 24;
+        let py = Number.isFinite(nextY) ? nextY : 24;
+        if (sw > 0 && sh > 0) {
+          const margin = 96;
+          px = Math.max(-natW * z + margin, Math.min(sw - margin, px));
+          py = Math.max(-natH * z + margin, Math.min(sh - margin, py));
+        }
+        q.erdZoom = z;
+        q.erdPan = { x: Math.round(px * 10) / 10, y: Math.round(py * 10) / 10 };
+        if (viewport) {
+          viewport.classList.toggle('is-animating', Boolean(animate));
+          viewport.style.transform = `translate3d(${q.erdPan.x}px, ${q.erdPan.y}px, 0) scale(${z})`;
+        } else {
+          svgEl.style.width = `${Math.round(natW * z)}px`;
+          svgEl.style.height = `${Math.round(natH * z)}px`;
+        }
+        const dotStep = Math.max(10, Math.round(18 * z * 10) / 10);
+        stage.style.backgroundPosition = `${q.erdPan.x}px ${q.erdPan.y}px`;
+        stage.style.backgroundSize = `${dotStep}px ${dotStep}px`;
         const lbl = body.querySelector('#btnDbErdZoomReset');
-        if (lbl) lbl.textContent = `${Math.round(clamped * 100)}%`;
+        if (lbl) lbl.textContent = `${Math.round(z * 100)}%`;
       };
-      if (zoom !== 1) applyZoom(zoom);
-      body.querySelector('#btnDbErdZoomOut').onclick = () => applyZoom((q.erdZoom || 1) - 0.15);
-      body.querySelector('#btnDbErdZoomIn').onclick = () => applyZoom((q.erdZoom || 1) + 0.15);
-      body.querySelector('#btnDbErdZoomReset').onclick = () => applyZoom(1);
-      body.querySelector('#btnDbErdZoomFit').onclick = () => {
-        const availW = Math.max(240, (stage.clientWidth || natW) - 36);
-        applyZoom(Math.min(1.2, availW / natW));
+
+      const zoomAt = (nextZoom, clientX = null, clientY = null, opts = {}) => {
+        const z0 = q.erdZoom || 1;
+        const z1 = Math.max(0.2, Math.min(2.5, Math.round(nextZoom * 100) / 100));
+        const p0 = q.erdPan || { x: 24, y: 24 };
+        const rect = stage.getBoundingClientRect?.();
+        const sw = stage.clientWidth || rect?.width || 600;
+        const sh = stage.clientHeight || rect?.height || 400;
+        const ax = clientX != null && rect ? clientX - rect.left : sw / 2;
+        const ay = clientY != null && rect ? clientY - rect.top : sh / 2;
+        const worldX = (ax - p0.x) / z0;
+        const worldY = (ay - p0.y) / z0;
+        setViewport(z1, ax - worldX * z1, ay - worldY * z1, opts);
+      };
+
+      const fitDiagram = (opts = {}) => {
+        const sw = stage.clientWidth || natW;
+        const sh = stage.clientHeight || natH;
+        const availW = Math.max(200, sw - 56);
+        const availH = Math.max(200, sh - 64);
+        const z = Math.max(0.2, Math.min(1.15, availW / natW, availH / natH));
+        const cx = (sw - natW * z) / 2;
+        const cy = Math.max(20, (sh - natH * z) / 2);
+        setViewport(z, cx, cy, opts);
+      };
+
+      centerOnTable = (tableKey, opts = {}) => {
+        const p = layout?.pos?.get(tableKey);
+        if (!p) return;
+        const z = q.erdZoom || 1;
+        const sw = stage.clientWidth || 600;
+        const sh = stage.clientHeight || 400;
+        setViewport(z, sw / 2 - p.cx * z, sh / 2 - p.cy * z, opts);
+      };
+
+      if (!q.erdPan && stage.clientWidth > 0 && stage.clientHeight > 0) {
+        if (natW * zoom <= stage.clientWidth - 48 && natH * zoom <= stage.clientHeight - 48) {
+          setViewport(zoom, (stage.clientWidth - natW * zoom) / 2, Math.max(24, (stage.clientHeight - natH * zoom) / 2));
+        } else {
+          const availW = Math.max(200, stage.clientWidth - 40);
+          const availH = Math.max(200, stage.clientHeight - 56);
+          const z = Math.max(0.72, Math.min(1, Math.round(Math.min(availW / natW, availH / natH) * 100) / 100));
+          const cx = Math.max(16, (stage.clientWidth - natW * z) / 2);
+          const cy = Math.max(20, (stage.clientHeight - natH * z) / 2);
+          setViewport(z, cx, cy);
+        }
+      } else {
+        setViewport(zoom, pan.x, pan.y);
+      }
+
+      body.querySelector('#btnDbErdZoomOut').onclick = () => zoomAt((q.erdZoom || 1) - 0.15, null, null, { animate: true });
+      body.querySelector('#btnDbErdZoomIn').onclick = () => zoomAt((q.erdZoom || 1) + 0.15, null, null, { animate: true });
+      body.querySelector('#btnDbErdZoomReset').onclick = () => {
+        if (Math.abs((q.erdZoom || 1) - 1) < 0.01) {
+          const sw = stage.clientWidth || natW;
+          const sh = stage.clientHeight || natH;
+          setViewport(1, Math.max(24, (sw - natW) / 2), Math.max(24, (sh - natH) / 2), { animate: true });
+        } else {
+          zoomAt(1, null, null, { animate: true });
+        }
+      };
+      body.querySelector('#btnDbErdZoomFit').onclick = () => fitDiagram({ animate: true });
+      stage.ondblclick = (e) => {
+        if (e.target.closest('[data-erd-table]') || e.target.closest('button')) return;
+        fitDiagram({ animate: true });
       };
       stage.onwheel = (e) => {
-        if (!e.ctrlKey && !e.metaKey) return;
         e.preventDefault();
-        applyZoom((q.erdZoom || 1) + (e.deltaY < 0 ? 0.1 : -0.1));
-      };
-      let drag = null;
-      let moved = false;
-      const applyHighlight = (name) => {
-        q.erdSelected = name || '';
-        const tables = [...svgEl.querySelectorAll('[data-erd-table]')];
-        const edges = [...svgEl.querySelectorAll('.erd-edge')];
-        if (!q.erdSelected) {
-          svgEl.classList.remove('has-focus');
-          for (const el of tables) el.classList.remove('is-focus', 'is-neighbor');
-          for (const el of edges) el.classList.remove('is-focus');
+        if (e.ctrlKey || e.metaKey) {
+          const z0 = q.erdZoom || 1;
+          const factor = Math.abs(e.deltaY) >= 40 ? (e.deltaY < 0 ? 1.12 : 1 / 1.12) : Math.exp(-e.deltaY * 0.008);
+          zoomAt(z0 * factor, e.clientX, e.clientY);
           return;
         }
-        svgEl.classList.add('has-focus');
-        const neighbors = new Set([q.erdSelected]);
-        for (const el of edges) {
-          const from = el.getAttribute('data-erd-edge');
-          const to = el.getAttribute('data-erd-edge-to');
-          const hit = from === q.erdSelected || to === q.erdSelected;
-          el.classList.toggle('is-focus', hit);
-          if (hit) {
-            neighbors.add(from);
-            neighbors.add(to);
-          }
-        }
-        for (const el of tables) {
-          const nm = el.getAttribute('data-erd-table');
-          el.classList.toggle('is-focus', nm === q.erdSelected);
-          el.classList.toggle('is-neighbor', nm !== q.erdSelected && neighbors.has(nm));
-        }
+        const p0 = q.erdPan || { x: 24, y: 24 };
+        const dx = e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX;
+        const dy = e.shiftKey && !e.deltaX ? 0 : e.deltaY;
+        setViewport(q.erdZoom || 1, p0.x - dx, p0.y - dy);
       };
+
+      const searchInp = body.querySelector('#inpDbErdSearch');
+      if (searchInp) {
+        searchInp.oninput = () => {
+          q.erdSearch = searchInp.value;
+          const needle = q.erdSearch.trim().toLowerCase();
+          stage.querySelectorAll('[data-erd-table]').forEach((card) => {
+            const tbl = card.getAttribute('data-erd-table') || '';
+            const cols = [...card.querySelectorAll('[data-erd-col]')];
+            let anyCol = false;
+            for (const cEl of cols) {
+              const hit = Boolean(needle && (cEl.getAttribute('data-erd-col') || '').toLowerCase().includes(needle));
+              cEl.classList.toggle('is-search-hit', hit);
+              if (hit) anyCol = true;
+            }
+            card.classList.toggle('is-search-match', Boolean(needle && (tbl.toLowerCase().includes(needle) || anyCol)));
+          });
+        };
+        searchInp.onkeydown = (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            const firstMatch = stage.querySelector('[data-erd-table].is-search-match');
+            if (firstMatch) {
+              const name = firstMatch.getAttribute('data-erd-table');
+              applyHighlight(name);
+              centerOnTable(name, { animate: true });
+            }
+          } else if (e.key === 'Escape' && q.erdSearch) {
+            e.preventDefault();
+            searchInp.value = '';
+            searchInp.oninput();
+          }
+        };
+      }
+
+      const activePointers = new Map();
+      let drag = null;
+      let pinch = null;
+      let moved = false;
       if (q.erdSelected) applyHighlight(q.erdSelected);
+      else syncErdPanels();
+
       stage.onpointerdown = (e) => {
-        if (e.button !== 0) return;
-        moved = false;
-        drag = { x: e.clientX, y: e.clientY, sl: stage.scrollLeft, st: stage.scrollTop };
-        stage.classList.add('is-dragging');
+        if ((e.button !== 0 && e.button !== 1) || e.target.closest('button')) return;
+        if (e.button === 1) e.preventDefault();
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         stage.setPointerCapture?.(e.pointerId);
+        if (activePointers.size === 2) {
+          const pts = [...activePointers.values()];
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+          const midX = (pts[0].x + pts[1].x) / 2;
+          const midY = (pts[0].y + pts[1].y) / 2;
+          pinch = { dist, midX, midY, z0: q.erdZoom || 1, pan0: { ...(q.erdPan || { x: 24, y: 24 }) } };
+          drag = null;
+          moved = true;
+          return;
+        }
+        moved = false;
+        const p0 = q.erdPan || { x: 24, y: 24 };
+        drag = { x: e.clientX, y: e.clientY, px: p0.x, py: p0.y };
+        stage.classList.add('is-dragging');
       };
       stage.onpointermove = (e) => {
+        if (activePointers.has(e.pointerId)) {
+          activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        }
+        if (pinch && activePointers.size >= 2) {
+          const pts = [...activePointers.values()];
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+          const midX = (pts[0].x + pts[1].x) / 2;
+          const midY = (pts[0].y + pts[1].y) / 2;
+          const scale = dist / pinch.dist;
+          const z1 = Math.max(0.2, Math.min(2.5, pinch.z0 * scale));
+          const rect = stage.getBoundingClientRect?.();
+          const ax = rect ? midX - rect.left : midX;
+          const ay = rect ? midY - rect.top : midY;
+          const ox = rect ? pinch.midX - rect.left : pinch.midX;
+          const oy = rect ? pinch.midY - rect.top : pinch.midY;
+          const worldX = (ox - pinch.pan0.x) / pinch.z0;
+          const worldY = (oy - pinch.pan0.y) / pinch.z0;
+          setViewport(z1, ax - worldX * z1, ay - worldY * z1);
+          return;
+        }
         if (!drag) return;
         const dx = e.clientX - drag.x;
         const dy = e.clientY - drag.y;
         if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
-        stage.scrollLeft = drag.sl - dx;
-        stage.scrollTop = drag.st - dy;
+        setViewport(q.erdZoom || 1, drag.px + dx, drag.py + dy);
       };
-      const endDrag = () => {
+      const endDrag = (e) => {
+        if (e?.pointerId != null) activePointers.delete(e.pointerId);
+        if (activePointers.size < 2) pinch = null;
         drag = null;
         stage.classList.remove('is-dragging');
       };
       stage.onpointerup = endDrag;
       stage.onpointercancel = endDrag;
+      stage.onkeydown = (e) => {
+        if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+        if (e.key === '=' || e.key === '+') {
+          e.preventDefault();
+          zoomAt((q.erdZoom || 1) + 0.15, null, null, { animate: true });
+        } else if (e.key === '-') {
+          e.preventDefault();
+          zoomAt((q.erdZoom || 1) - 0.15, null, null, { animate: true });
+        } else if (e.key === '0') {
+          e.preventDefault();
+          zoomAt(1, null, null, { animate: true });
+        } else if (e.key === 'f' || e.key === 'F') {
+          e.preventDefault();
+          fitDiagram({ animate: true });
+        }
+      };
       stage.onclick = (e) => {
         if (moved) return;
+        const openBtn = e.target.closest('[data-erd-open-table]');
+        if (openBtn) {
+          openTableByKey(openBtn.dataset.erdOpenTable);
+          return;
+        }
+        const expBtn = e.target.closest('[data-erd-expand]');
+        if (expBtn) {
+          const k = expBtn.dataset.erdExpand;
+          if (q.erdExpandedTables.has(k)) q.erdExpandedTables.delete(k);
+          else q.erdExpandedTables.add(k);
+          rerenderViewer();
+          return;
+        }
+        const colEl = e.target.closest('[data-erd-col]');
         const box = e.target.closest('[data-erd-table]');
         const clicked = box?.getAttribute('data-erd-table') || '';
+        if (colEl && clicked && (colEl.classList.contains('is-fk') || colEl.classList.contains('is-pk'))) {
+          applyHighlight(clicked, colEl.getAttribute('data-erd-col') || '');
+          return;
+        }
         applyHighlight(clicked === q.erdSelected ? '' : clicked);
       };
     }
@@ -3547,9 +3969,69 @@ export function createDbController({
     };
   }
 
+  function sortTablesWithPins(connId, list, database = '') {
+    if (!dbState.pinnedTables.size) return list;
+    const pinned = [];
+    const rest = [];
+    for (const t of list) {
+      const k = tableSelectionKey(connId, t.schema, t.name, database);
+      if (dbState.pinnedTables.has(k)) pinned.push(t);
+      else rest.push(t);
+    }
+    return [...pinned, ...rest];
+  }
+
+  function togglePinTable(key) {
+    if (!key) return;
+    if (dbState.pinnedTables.has(key)) dbState.pinnedTables.delete(key);
+    else dbState.pinnedTables.add(key);
+    savePinnedTables(dbState.pinnedTables);
+    rerenderSidebar();
+  }
+
+  async function togglePeekTable(c, { database = '', schema = 'public', name, key }) {
+    if (!c || !name || !key) return;
+    if (dbState.peekedTables.has(key)) {
+      dbState.peekedTables.delete(key);
+      rerenderSidebar();
+      return;
+    }
+    dbState.peekedTables.add(key);
+    const cacheKey = `${c.id}|${database}|${schema}|${name}`;
+    const cached = columnCache.get(cacheKey);
+    if (cached?.columns?.length) {
+      dbState.peekData.set(key, { columns: cached.columns, error: null });
+      rerenderSidebar();
+      return;
+    }
+    dbState.peekLoading.add(key);
+    rerenderSidebar();
+    try {
+      const res = await callTool('sidekick_db', {
+        action: 'table_schema',
+        connId: c.id,
+        database: database || undefined,
+        schema,
+        table: name,
+        workspaces: getWorkspaceList(),
+      });
+      const cols = Array.isArray(res.columns) ? res.columns : [];
+      columnCache.set(cacheKey, { at: Date.now(), columns: cols });
+      dbState.peekData.set(key, { columns: cols, error: null });
+    } catch (err) {
+      dbState.peekData.set(key, { columns: [], error: err.message });
+    } finally {
+      dbState.peekLoading.delete(key);
+      rerenderSidebar();
+    }
+  }
+
   function renderPgTableRowHtml(c, t, { database = '', indent = false } = {}) {
     const key = tableSelectionKey(c.id, t.schema, t.name, database);
     const sel = dbState.selectedTableKey === key ? 'selected' : '';
+    const isPinned = dbState.pinnedTables.has(key);
+    const isPeeked = dbState.peekedTables.has(key);
+    const canPeek = c.driver !== 'redis' && c.driver !== 'mongodb';
     const display =
       t.schema && t.schema !== 'public' && t.schema !== 'main'
         ? `${t.schema}.${t.name}`
@@ -3560,12 +4042,52 @@ export function createDbController({
         : t.approxRows != null
           ? `<span class="db-row-hint">${esc(formatApproxRows(t.approxRows))}</span>`
           : '';
+    let peekHtml = '';
+    if (canPeek && isPeeked) {
+      if (dbState.peekLoading.has(key)) {
+        peekHtml = `<div class="db-col-peek ${indent ? 'is-indent' : ''}">Loading columns…</div>`;
+      } else {
+        const pd = dbState.peekData.get(key);
+        if (pd?.error) {
+          peekHtml = `<div class="db-col-peek is-err ${indent ? 'is-indent' : ''}">${esc(pd.error)}</div>`;
+        } else {
+          const cols = pd?.columns || [];
+          peekHtml = `<div class="db-col-peek ${indent ? 'is-indent' : ''}">${
+            cols.length
+              ? cols
+                  .slice(0, 18)
+                  .map(
+                    (col) => `<div class="db-col-peek-row">
+                      <span class="db-col-peek-k ${col.isPk ? 'is-pk' : ''}">${col.isPk ? 'PK' : ''}</span>
+                      <span class="db-col-peek-n">${esc(col.name)}</span>
+                      <span class="db-col-peek-t">${esc(col.type || '')}</span>
+                    </div>`,
+                  )
+                  .join('') + (cols.length > 18 ? `<div class="db-col-peek-more">+${cols.length - 18} more</div>` : '')
+              : '<div class="db-col-peek-more">No columns</div>'
+          }</div>`;
+        }
+      }
+    }
     return `
-      <button type="button" class="tree-row db-table-row ${indent ? 'db-tree-indent ' : ''}${sel}" data-db-open-table="${esc(c.id)}" ${database ? `data-db-database="${esc(database)}"` : ''} data-db-schema="${esc(t.schema || 'public')}" data-db-table="${esc(t.name)}" data-db-kind="${esc(t.type || 'table')}" title="${esc(database ? `${database}.${display}` : display)}">
-        <span class="tree-icon">${t.type === 'view' ? DB_ICONS.view : DB_ICONS.table}</span>
-        <span class="tree-name">${esc(display)}</span>
-        ${hint}
-      </button>`;
+      <div class="db-table-item ${isPinned ? 'is-pinned' : ''} ${isPeeked ? 'is-peeked' : ''}">
+        <div class="db-table-row-wrap">
+          <button type="button" class="tree-row db-table-row ${indent ? 'db-tree-indent ' : ''}${sel}" data-db-open-table="${esc(c.id)}" ${database ? `data-db-database="${esc(database)}"` : ''} data-db-schema="${esc(t.schema || 'public')}" data-db-table="${esc(t.name)}" data-db-kind="${esc(t.type || 'table')}" title="${esc(database ? `${database}.${display}` : display)}">
+            <span class="tree-icon">${t.type === 'view' ? DB_ICONS.view : DB_ICONS.table}</span>
+            <span class="tree-name">${isPinned ? '<span class="db-pin-dot" title="Pinned">★</span>' : ''}${esc(display)}</span>
+            ${hint}
+          </button>
+          ${
+            canPeek
+              ? `<div class="db-table-row-acts">
+                  <button type="button" class="row-action-btn db-row-pin-btn ${isPinned ? 'is-active' : ''}" data-db-pin="${esc(key)}" title="${isPinned ? 'Unpin table' : 'Pin table to top'}" aria-label="${isPinned ? 'Unpin' : 'Pin'} ${esc(t.name)}" aria-pressed="${isPinned}">★</button>
+                  <button type="button" class="row-action-btn db-row-peek-btn ${isPeeked ? 'is-active' : ''}" data-db-peek="${esc(key)}" data-db-conn="${esc(c.id)}" ${database ? `data-db-database="${esc(database)}"` : ''} data-db-schema="${esc(t.schema || 'public')}" data-db-table="${esc(t.name)}" title="${isPeeked ? 'Hide columns' : 'Peek columns'}" aria-label="Peek columns of ${esc(t.name)}" aria-expanded="${isPeeked}">${isPeeked ? ICONS.chevronDown : ICONS.chevronRight}</button>
+                </div>`
+              : ''
+          }
+        </div>
+        ${peekHtml}
+      </div>`;
   }
 
   function renderPgSidebarChildrenHtml(c, tState) {
@@ -3618,7 +4140,9 @@ export function createDbController({
           } else if (!filtered.length) {
             children = `<div class="db-tree-msg db-tree-indent">${filterVal ? 'No matching tables.' : 'No tables found.'}</div>`;
           } else {
-            children = filtered.map((t) => renderPgTableRowHtml(c, t, { database: d.name, indent: true })).join('');
+            children = sortTablesWithPins(c.id, filtered, d.name)
+              .map((t) => renderPgTableRowHtml(c, t, { database: d.name, indent: true }))
+              .join('');
           }
         }
         return `
@@ -3772,7 +4296,9 @@ export function createDbController({
               } else if (filtered.length === 0) {
                 childrenHtml = `${filterBox}<div class="db-tree-msg">No tables match "${esc(filterVal)}".</div>`;
               } else {
-                const rowsHtml = filtered.map((t) => renderPgTableRowHtml(c, t)).join('');
+                const rowsHtml = sortTablesWithPins(c.id, filtered)
+                  .map((t) => renderPgTableRowHtml(c, t))
+                  .join('');
                 childrenHtml = `${filterBox}${renderTableActionConfirmHtml(c)}<div class="db-table-list">${rowsHtml}</div>`;
               }
             }
@@ -3855,12 +4381,18 @@ export function createDbController({
     const form = container.querySelector('#dbConnForm');
     if (form && dbState.formDraft) {
       const d = dbState.formDraft;
+      const clearFormTestStatus = () => {
+        if (!dbState.formTestResult) return;
+        dbState.formTestResult = null;
+        form.querySelector('.db-form-test-status')?.remove();
+      };
       const syncText = (id, key, clearsUri = false) => {
         const el = form.querySelector(id);
         if (el) {
           el.oninput = () => {
             d[key] = el.value;
             if (clearsUri && d.uri) d.uri = '';
+            clearFormTestStatus();
           };
         }
       };
@@ -3871,6 +4403,20 @@ export function createDbController({
       syncText('#dbFieldDatabase', 'database', true);
       syncText('#dbFieldUsername', 'username', true);
       syncText('#dbFieldPassword', 'password');
+      const pwToggleBtn = form.querySelector('#btnDbTogglePassword');
+      const pwInput = form.querySelector('#dbFieldPassword');
+      if (pwToggleBtn && pwInput) {
+        pwToggleBtn.onclick = () => {
+          dbState.showFormPassword = !dbState.showFormPassword;
+          const show = dbState.showFormPassword;
+          pwInput.type = show ? 'text' : 'password';
+          pwToggleBtn.innerHTML = show ? DB_ICONS.eyeClosed : DB_ICONS.view;
+          const label = show ? 'Hide password' : 'Show password';
+          pwToggleBtn.title = label;
+          pwToggleBtn.setAttribute('aria-label', label);
+          pwToggleBtn.setAttribute('aria-pressed', show ? 'true' : 'false');
+        };
+      }
       syncText('#dbFieldFilePath', 'filePath', true);
       syncText('#dbFieldOptions', 'options', true);
       const hostEl = form.querySelector('#dbFieldHost');
@@ -3892,7 +4438,7 @@ export function createDbController({
       const roEl = form.querySelector('#dbFieldReadOnly');
       if (roEl) roEl.onchange = () => { d.readOnly = roEl.checked; };
       const sshEl = form.querySelector('#dbFieldSshHost');
-      if (sshEl) sshEl.onchange = () => { d.sshHostId = sshEl.value; };
+      if (sshEl) sshEl.onchange = () => { d.sshHostId = sshEl.value; clearFormTestStatus(); };
 
       const drv = form.querySelector('#dbFieldDriver');
       if (drv) {
@@ -3916,15 +4462,18 @@ export function createDbController({
           d.ssl = ssl.checked;
           if (!d.ssl) d.sslRejectUnauthorized = false;
           d.uri = '';
+          clearFormTestStatus();
         };
       }
       const clr = form.querySelector('#dbFieldClearPass');
-      if (clr) clr.onchange = () => { d.clearPassword = clr.checked; };
+      if (clr) clr.onchange = () => { d.clearPassword = clr.checked; clearFormTestStatus(); };
 
       const parseBtn = form.querySelector('#btnDbParseUri');
       if (parseBtn) {
         parseBtn.onclick = () => parseUriIntoDraft(form.querySelector('#dbFieldUri')?.value || '');
       }
+      const testBtn = form.querySelector('#btnDbTestForm');
+      if (testBtn) testBtn.onclick = () => testConnForm();
       const cancelBtn = form.querySelector('#btnDbCancelForm');
       if (cancelBtn) cancelBtn.onclick = () => closeInlinePanel();
       form.onsubmit = (e) => {
@@ -4253,6 +4802,26 @@ export function createDbController({
         rerenderSidebar();
         return;
       }
+      const pinBtn = e.target.closest('[data-db-pin]');
+      if (pinBtn) {
+        e.stopPropagation();
+        togglePinTable(pinBtn.dataset.dbPin);
+        return;
+      }
+      const peekBtn = e.target.closest('[data-db-peek]');
+      if (peekBtn) {
+        e.stopPropagation();
+        const conn = findConnection(peekBtn.dataset.dbConn);
+        if (conn) {
+          togglePeekTable(conn, {
+            database: peekBtn.dataset.dbDatabase || '',
+            schema: peekBtn.dataset.dbSchema || 'public',
+            name: peekBtn.dataset.dbTable,
+            key: peekBtn.dataset.dbPeek,
+          });
+        }
+        return;
+      }
       const tableBtn = e.target.closest('[data-db-open-table]');
       if (tableBtn) {
         const conn = findConnection(tableBtn.dataset.dbOpenTable);
@@ -4306,16 +4875,34 @@ export function createDbController({
 
     const isClipped = (ri, ci) => Boolean(clippedSet && clippedSet.has(`${ri}:${ci}`));
     const pkNames = new Set((schemaColumns || []).filter((c) => c.isPk).map((c) => c.name));
+    const fkByCol = new Map();
+    for (const fk of foreignKeys || []) {
+      const cols = Array.isArray(fk.columns) ? fk.columns : [];
+      const refCols = Array.isArray(fk.refColumns) ? fk.refColumns : [];
+      cols.forEach((cName, idx) => {
+        if (!fkByCol.has(cName) && fk.refTable) {
+          fkByCol.set(cName, {
+            refSchema: fk.refSchema || '',
+            refTable: fk.refTable,
+            refColumn: refCols[idx] || refCols[0] || '',
+          });
+        }
+      });
+    }
 
     const headCells = columns
       .map((col) => {
         const pkMark = pkNames.has(col) ? '<span class="db-th-pk" title="Primary key">PK</span>' : '';
+        const fkInfo = fkByCol.get(col);
+        const fkMark = fkInfo
+          ? `<span class="db-th-fk" title="Foreign key → ${esc(fkInfo.refTable)}${fkInfo.refColumn ? `.${esc(fkInfo.refColumn)}` : ''}">FK</span>`
+          : '';
         if (!sortable) {
-          return `<th><span class="db-th-text">${esc(col)}${pkMark}</span></th>`;
+          return `<th><span class="db-th-text">${esc(col)}${pkMark}${fkMark}</span></th>`;
         }
         const active = orderBy === col;
         const arrow = active ? (orderDir === 'DESC' ? ' ↓' : ' ↑') : '';
-        return `<th><button type="button" class="db-sort-btn ${active ? 'active' : ''}" data-db-sort="${esc(col)}" title="Sort by ${esc(col)}">${esc(col)}${pkMark}${arrow}</button></th>`;
+        return `<th><button type="button" class="db-sort-btn ${active ? 'active' : ''}" data-db-sort="${esc(col)}" title="Sort by ${esc(col)}">${esc(col)}${pkMark}${fkMark}${arrow}</button></th>`;
       })
       .join('');
 
@@ -4337,6 +4924,7 @@ export function createDbController({
                   type="text"
                   class="db-cell-inline-input ${editingCell.isNull ? 'db-null' : ''}"
                   id="dbInlineCellInput"
+                  aria-label="Edit ${esc(columns[ci] || 'cell')} value"
                   value="${esc(editVal)}"
                   ${editingCell.isNull ? 'disabled' : ''}
                   ${editingCell.saving ? 'disabled' : ''}
@@ -4347,12 +4935,22 @@ export function createDbController({
             }
             const dirtyCls = dirtySet && dirtySet.has(`${ri}:${ci}`) ? 'is-dirty' : '';
             if (val === null || val === undefined) {
-              return `<td class="db-cell db-null ${dirtyCls} ${isSel ? 'selected' : ''}" data-cell-r="${ri}" data-cell-c="${ci}">NULL</td>`;
+              return `<td class="db-cell db-null ${dirtyCls} ${isSel ? 'selected' : ''}" data-cell-r="${ri}" data-cell-c="${ci}"><span class="db-null-chip">NULL</span></td>`;
             }
-            const typeCls =
-              typeof val === 'number' ? 'db-num' : typeof val === 'boolean' ? 'db-bool' : '';
-            const clipCls = isClipped(ri, ci) ? 'db-clipped' : '';
+            const colName = columns[ci] || '';
+            const fkInfo = fkByCol.get(colName);
+            const clip = isClipped(ri, ci);
             const text = String(val);
+            if (typeof val === 'boolean') {
+              return `<td class="db-cell db-bool ${clip ? 'db-clipped ' : ''}${dirtyCls} ${isSel ? 'selected' : ''}" data-cell-r="${ri}" data-cell-c="${ci}" title="${esc(text)}"><span class="db-bool-chip ${val ? 'is-true' : 'is-false'}">${val ? 'true' : 'false'}</span></td>`;
+            }
+            const isJsonLike = !clip && typeof val === 'string' && ((val.startsWith('{') && val.endsWith('}')) || (val.startsWith('[') && val.endsWith(']')));
+            const typeCls = typeof val === 'number' ? 'db-num' : isJsonLike ? 'db-json-cell' : '';
+            const clipCls = clip ? 'db-clipped' : '';
+            if (fkInfo && !clip) {
+              const jumpPayload = `${fkInfo.refSchema}|${fkInfo.refTable}|${fkInfo.refColumn}|${text}`;
+              return `<td class="db-cell db-fk-cell ${typeCls} ${dirtyCls} ${isSel ? 'selected' : ''}" data-cell-r="${ri}" data-cell-c="${ci}" title="${esc(`${text} → ${fkInfo.refTable}${fkInfo.refColumn ? `.${fkInfo.refColumn}` : ''}`)}"><span class="db-cell-fk-wrap"><span class="db-cell-val">${esc(text)}</span><button type="button" class="db-fk-jump" data-db-fk-jump="${esc(jumpPayload)}" title="Open ${esc(fkInfo.refTable)} where ${esc(fkInfo.refColumn || 'id')} = ${esc(text)}" aria-label="Jump to ${esc(fkInfo.refTable)}">↗</button></span></td>`;
+            }
             return `<td class="db-cell ${typeCls} ${clipCls} ${dirtyCls} ${isSel ? 'selected' : ''}" data-cell-r="${ri}" data-cell-c="${ci}" title="${esc(text.slice(0, 300))}">${esc(text)}</td>`;
           })
           .join('');
@@ -4381,6 +4979,7 @@ export function createDbController({
               type="text"
               class="db-inspector-edit-input"
               id="dbInspectorEditInput"
+              aria-label="Edit ${esc(colName || 'cell')} value"
               value="${esc(editingCell.isNull ? 'NULL' : (editingCell.value ?? ''))}"
               ${editingCell.isNull ? 'disabled' : ''}
               ${editingCell.saving ? 'disabled' : ''}
@@ -4447,16 +5046,19 @@ export function createDbController({
     `;
   }
 
-  function renderRowFormHtml(db, res) {
+  function renderRowFormHtml(db, res, canRowOps = false) {
     const form = db.rowForm;
     if (!form) return '';
     const isEdit = form.mode === 'edit';
+    const isInspect = form.mode === 'inspect';
     const title =
-      form.mode === 'edit'
-        ? `Edit row ${db.offset + form.rowIndex + 1}`
-        : form.mode === 'duplicate'
-          ? 'Duplicate row'
-          : 'Insert row';
+      isInspect
+        ? `Inspect row ${db.offset + form.rowIndex + 1}`
+        : isEdit
+          ? `Edit row ${db.offset + form.rowIndex + 1}`
+          : form.mode === 'duplicate'
+            ? 'Duplicate row'
+            : 'Insert row';
     const changedCount = isEdit
       ? Object.values(form.fields).filter((f) => !f.locked && isRowFieldChanged(f)).length
       : 0;
@@ -4480,6 +5082,11 @@ export function createDbController({
         const placeholder =
           f.mode === 'null' ? 'NULL' : f.mode === 'default' ? `DEFAULT${col.defaultVal != null ? ` · ${col.defaultVal}` : ''}` : col.type || '';
         const attrs = `data-field-input="${esc(col.name)}" id="dbField_${esc(col.name)}" ${disabled ? 'disabled' : ''} spellcheck="false" autocomplete="off"`;
+        let displayValue = f.value;
+        if (isInspect && f.mode === 'value') {
+          const pretty = tryPrettyJson(f.value);
+          if (pretty) displayValue = pretty;
+        }
         let input;
         if (isBoolType(col.type) && f.mode === 'value' && !f.locked) {
           const v = String(f.value).toLowerCase();
@@ -4490,10 +5097,10 @@ export function createDbController({
               <option value="true" ${isTrue ? 'selected' : ''}>true</option>
               <option value="false" ${isFalse ? 'selected' : ''}>false</option>
             </select>`;
-        } else if (isLongTextType(col.type) || String(f.value).length > 60 || String(f.value).includes('\n')) {
-          input = `<textarea class="db-field-input is-multiline" rows="${Math.min(8, Math.max(2, String(f.value).split('\n').length))}" placeholder="${esc(placeholder)}" ${attrs}>${f.mode === 'value' ? esc(f.value) : ''}</textarea>`;
+        } else if (isLongTextType(col.type) || String(displayValue).length > 60 || String(displayValue).includes('\n')) {
+          input = `<textarea class="db-field-input is-multiline" rows="${Math.min(10, Math.max(2, String(displayValue).split('\n').length))}" placeholder="${esc(placeholder)}" ${attrs}>${f.mode === 'value' ? esc(displayValue) : ''}</textarea>`;
         } else {
-          input = `<input type="text" class="db-field-input" value="${f.mode === 'value' ? esc(f.value) : ''}" placeholder="${esc(placeholder)}" ${attrs} />`;
+          input = `<input type="text" class="db-field-input" value="${f.mode === 'value' ? esc(displayValue) : ''}" placeholder="${esc(placeholder)}" ${attrs} />`;
         }
         const nullBtn =
           col.nullable && !f.locked
@@ -4522,7 +5129,7 @@ export function createDbController({
       <aside class="db-row-form" aria-label="${esc(title)}">
         <div class="db-row-form-head">
           <strong>${esc(title)}</strong>
-          <span class="db-row-form-sub">${esc(db.table)}${isEdit && form.pkFilter ? ` · ${esc(describePkFilter(form.pkFilter))}` : ''}</span>
+          <span class="db-row-form-sub">${esc(db.table)}${(isEdit || isInspect) && form.pkFilter ? ` · ${esc(describePkFilter(form.pkFilter))}` : ''}</span>
           <div class="db-toolbar-spacer"></div>
           <button type="button" class="db-action" id="btnDbRowFormClose" aria-label="Close row editor" title="Close (Esc)">${codicon('close')}</button>
         </div>
@@ -4530,9 +5137,11 @@ export function createDbController({
         <div class="db-row-form-foot">
           ${form.error ? `<div class="db-row-form-error" role="alert">${esc(form.error)}</div>` : ''}
           <div class="db-row-form-actions">
-            <button type="button" class="btn-sm primary" id="btnDbRowFormSubmit" ${form.saving ? 'disabled' : ''}>${esc(submitLabel)}</button>
-            <button type="button" class="btn-sm secondary" id="btnDbRowFormCancel" ${form.saving ? 'disabled' : ''}>Cancel</button>
-            <span class="db-inspector-hint">⌘/Ctrl+Enter to ${isEdit ? 'save' : 'insert'} · Esc to close</span>
+            ${
+              isInspect
+                ? `${canRowOps ? '<button type="button" class="btn-sm primary" id="btnDbRowFormSwitchEdit">Edit Row</button>' : ''}<button type="button" class="btn-sm secondary" id="btnDbRowFormCancel">Close</button><span class="db-inspector-hint">Esc to close</span>`
+                : `<button type="button" class="btn-sm primary" id="btnDbRowFormSubmit" ${form.saving ? 'disabled' : ''}>${esc(submitLabel)}</button><button type="button" class="btn-sm secondary" id="btnDbRowFormCancel" ${form.saving ? 'disabled' : ''}>Cancel</button><span class="db-inspector-hint">⌘/Ctrl+Enter to ${isEdit ? 'save' : 'insert'} · Esc to close</span>`
+            }
           </div>
         </div>
       </aside>`;
@@ -5624,6 +6233,18 @@ export function createDbController({
           ${mode === 'data' && res.rows.length > 0 ? actionBtn({ id: 'btnDbExport', icon: 'export', title: 'Export…' }) : ''}
         </div>
       </div>
+      ${
+        mode === 'data' && (db.selectedRows.size > 0 || (db.selectedCell && !db.rowForm))
+          ? `<div class="db-ctx-bar">
+              <span class="db-ctx-title">${db.selectedRows.size > 0 ? `${db.selectedRows.size} row${db.selectedRows.size === 1 ? '' : 's'} selected` : `Row ${db.offset + db.selectedCell.row + 1} · ${esc(res.columns[db.selectedCell.col] || '')}`}</span>
+              ${singleRow !== null ? `<button type="button" class="btn-sm secondary" id="btnDbCtxInspect">Inspect Row</button>` : ''}
+              ${canRowOps && singleRow !== null ? `<button type="button" class="btn-sm secondary" id="btnDbCtxEdit">Edit Row</button>` : ''}
+              ${canRowOps && targetRows.length ? `<button type="button" class="btn-sm danger" id="btnDbCtxDelete">Delete (${targetRows.length})</button>` : ''}
+              <span class="db-toolbar-spacer"></span>
+              <button type="button" class="btn-sm secondary" id="btnDbCtxClear">Clear</button>
+            </div>`
+          : ''
+      }
       ${tab.error ? `<div class="db-banner-error" role="alert">${esc(tab.error)}</div>` : ''}
       ${res.truncatedReason ? `<div class="notice-banner">${esc(res.truncatedReason)}</div>` : ''}
       ${pendingHtml}
@@ -5633,17 +6254,17 @@ export function createDbController({
         <form id="dbSqlImportForm" class="db-confirm-bar" style="flex-direction:column;align-items:stretch;gap:6px" novalidate>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <strong>Import into ${esc(db.table)}</strong>
-            <select id="selDbSqlImportFmt" class="db-select">
+            <select id="selDbSqlImportFmt" class="db-select" aria-label="Import format">
               <option value="csv" ${(db.importRowsFmt || 'csv') === 'csv' ? 'selected' : ''}>CSV / TSV</option>
               <option value="json" ${db.importRowsFmt === 'json' ? 'selected' : ''}>JSON / NDJSON</option>
             </select>
-            <input id="inpDbSqlImportFile" type="file" accept=".csv,.tsv,.json,.ndjson,.txt" />
+            <input id="inpDbSqlImportFile" type="file" accept=".csv,.tsv,.json,.ndjson,.txt" aria-label="Choose import file" />
             <div style="margin-left:auto;display:flex;gap:6px">
               <button type="submit" class="btn-sm primary" ${db.importRowsBusy ? 'disabled' : ''}>${db.importRowsBusy ? 'Importing…' : 'Import Rows'}</button>
               <button type="button" class="btn-sm secondary" id="btnDbSqlImportCancel">Cancel</button>
             </div>
           </div>
-          <textarea id="txtDbSqlImport" class="hosts-textarea" rows="4" placeholder="${db.importRowsFmt === 'json' ? '[{"name":"Alice","email":"a@example.com"}]' : 'name,email\nAlice,a@example.com'}" spellcheck="false">${esc(db.importRowsText || '')}</textarea>
+          <textarea id="txtDbSqlImport" class="hosts-textarea" rows="4" aria-label="Import data rows" placeholder="${db.importRowsFmt === 'json' ? '[{"name":"Alice","email":"a@example.com"}]' : 'name,email\nAlice,a@example.com'}" spellcheck="false">${esc(db.importRowsText || '')}</textarea>
           ${db.importRowsErr ? `<div class="hosts-error" role="alert">${esc(db.importRowsErr)}</div>` : ''}
         </form>`
           : ''
@@ -5704,13 +6325,15 @@ export function createDbController({
         editingCell: db.editingCell,
         canEdit,
         schemaColumns: res.schemaColumns || [],
+        foreignKeys: res.foreignKeys || [],
         selectedRows: db.selectedRows,
         rowSelectable: canRowOps || canInsert,
         clippedSet,
         canFilter,
+        canInspectRow: (res.schemaColumns || []).length > 0,
       });
       mainHtml = db.rowForm
-        ? `<div class="db-split"><div class="db-split-main">${gridHtml}</div>${renderRowFormHtml(db, res)}</div>`
+        ? `<div class="db-split"><div class="db-split-main">${gridHtml}</div>${renderRowFormHtml(db, res, canRowOps && !isRedis)}</div>`
         : gridHtml;
     }
 
@@ -5746,6 +6369,26 @@ export function createDbController({
       rerenderViewer();
       onSessionChange?.();
     };
+    const erdModeBtn = body.querySelector('#btnDbModeErd');
+    if (erdModeBtn) {
+      erdModeBtn.onclick = () => {
+        const conn = findConnection(db.connId) || db.connSnapshot;
+        if (conn) openSchemaDiagram(conn, { ...(db.database ? { database: db.database } : {}), schema: db.schema || '' });
+      };
+    }
+    body.querySelector('#btnDbCtxInspect')?.addEventListener('click', () => {
+      if (singleRow !== null) openRowForm(tab, canRowOps && !isRedis ? 'edit' : 'inspect', singleRow);
+    });
+    body.querySelector('#btnDbCtxEdit')?.addEventListener('click', () => {
+      if (singleRow !== null && canRowOps && !isRedis) openRowForm(tab, 'edit', singleRow);
+    });
+    body.querySelector('#btnDbCtxDelete')?.addEventListener('click', () => requestDeleteRows(tab));
+    body.querySelector('#btnDbCtxClear')?.addEventListener('click', () => {
+      db.selectedRows.clear();
+      db.selectedCell = null;
+      db.editingCell = null;
+      rerenderViewer();
+    });
     body.querySelector('#btnDbTableRefresh').onclick = () => loadTableTabData(tab);
     body.querySelector('#btnDbTableOpenSql').onclick = () => {
       const conn = findConnection(db.connId) || db.connSnapshot;
@@ -6136,6 +6779,24 @@ export function createDbController({
               : null,
         })
       ) {
+        return;
+      }
+      if (e.target.closest('#btnDbInspectRow')) {
+        if (db.selectedCell) openRowForm(tab, canRowOps && !isRedis ? 'edit' : 'inspect', db.selectedCell.row);
+        return;
+      }
+      const fkJump = e.target.closest('[data-db-fk-jump]');
+      if (fkJump) {
+        const [refSchema, refTable, refCol, val] = fkJump.dataset.dbFkJump.split('|');
+        const conn = findConnection(db.connId) || db.connSnapshot;
+        if (conn && refTable) {
+          openTablePreview(conn, {
+            ...(db.database ? { database: db.database } : {}),
+            schema: refSchema || db.schema || 'public',
+            name: refTable,
+            ...(refCol ? { filters: [{ column: refCol, op: '=', value: val }] } : {}),
+          });
+        }
         return;
       }
       if (e.target.closest('#btnDbEditCell')) {
@@ -7243,6 +7904,24 @@ export function createDbController({
     body.onclick = (e) => {
       if (e.target.closest('#btnDbEditInTable')) {
         openEditTarget();
+        return;
+      }
+      if (e.target.closest('#btnDbInspectRow')) {
+        if (db.selectedCell) openRowForm(tab, canRowOps && !isRedis ? 'edit' : 'inspect', db.selectedCell.row);
+        return;
+      }
+      const fkJump = e.target.closest('[data-db-fk-jump]');
+      if (fkJump) {
+        const [refSchema, refTable, refCol, val] = fkJump.dataset.dbFkJump.split('|');
+        const conn = findConnection(db.connId) || db.connSnapshot;
+        if (conn && refTable) {
+          openTablePreview(conn, {
+            ...(db.database ? { database: db.database } : {}),
+            schema: refSchema || db.schema || 'public',
+            name: refTable,
+            ...(refCol ? { filters: [{ column: refCol, op: '=', value: val }] } : {}),
+          });
+        }
         return;
       }
       if (e.target.closest('#btnDbEditCell')) {

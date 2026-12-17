@@ -200,6 +200,10 @@ test('DbManager exercises node:sqlite end-to-end (tables, schema, pagination, so
     assert.equal(ping.ok, true);
     assert.match(ping.serverVersion, /^SQLite /);
 
+    const draftPing = await manager.testConnection('', [ws], { driver: 'sqlite', filePath: dbPath });
+    assert.equal(draftPing.ok, true);
+    assert.match(draftPing.serverVersion, /^SQLite /);
+
     const tablesRes = await manager.listTables(connId, [ws]);
     assert.equal(tablesRes.tables.length, 2);
     assert.ok(tablesRes.tables.some((t) => t.name === 'users' && t.type === 'table'));
@@ -1214,18 +1218,15 @@ test('SQL CSV/JSON import, ER diagram generation, and SSH tunnel config/guard wo
       // Click table box highlights it and connected edges
       const stage = viewerEl.querySelector('#dbErdStage');
       assert.ok(stage.dataset.erdTheme === 'light' || stage.dataset.erdTheme === 'dark');
-      const lightBtn = viewerEl.querySelector('#btnDbErdThemeLight');
-      const darkBtn = viewerEl.querySelector('#btnDbErdThemeDark');
-      assert.ok(lightBtn && darkBtn, 'ERD toolbar renders Light and Dark theme options');
-      lightBtn.click();
+      const themeBtn = viewerEl.querySelector('#btnDbErdTheme');
+      assert.ok(themeBtn, 'ERD toolbar renders single theme toggle icon button');
+      const initialTheme = stage.dataset.erdTheme;
+      themeBtn.click();
+      assert.equal(stage.dataset.erdTheme, initialTheme === 'dark' ? 'light' : 'dark');
+      themeBtn.click();
+      assert.equal(stage.dataset.erdTheme, initialTheme);
+      if (stage.dataset.erdTheme !== 'light') themeBtn.click();
       assert.equal(stage.dataset.erdTheme, 'light');
-      assert.equal(lightBtn.getAttribute('aria-pressed'), 'true');
-      assert.equal(darkBtn.getAttribute('aria-pressed'), 'false');
-      darkBtn.click();
-      assert.equal(stage.dataset.erdTheme, 'dark');
-      assert.equal(darkBtn.getAttribute('aria-pressed'), 'true');
-      assert.equal(lightBtn.getAttribute('aria-pressed'), 'false');
-      lightBtn.click();
       const box = stage.querySelector('[data-erd-table="public.users"]');
       assert.ok(box);
       stage.onclick({ target: box });

@@ -4,6 +4,7 @@
 // out to Finder), Trash + Undo/Redo, compact folders, file nesting, gitignored dimming,
 // sticky scroll, active indent guides, auto reveal, syntax "Problems" decorations and Compare.
 import { wireSashDrag } from './sash_drag.mjs';
+import { trapDialogTab } from './focus_trap.mjs';
 import {
   ROW_HEIGHT,
   activeGuideKey,
@@ -317,8 +318,10 @@ export function createExplorerController(deps) {
       if (state.expandedDirs.has(row.key)) state.expandedDirs.delete(row.key);
       else {
         state.expandedDirs.add(row.key);
+        ex.justExpandedKey = row.key;
         renderSidebar();
         await expandDir(row.ws, row.rel);
+        ex.justExpandedKey = row.key;
       }
     } else if (row.nestCount) {
       if (ex.collapsedNests.has(row.key)) ex.collapsedNests.delete(row.key);
@@ -346,7 +349,7 @@ export function createExplorerController(deps) {
     return ex.problems.get(key) || null;
   }
 
-  function rowHtml(row, idx, activeGuide) {
+  function rowHtml(row, idx, activeGuide, staggerIdx = -1) {
     if (row.placeholder) {
       const pad = 8 + row.depth * 8;
       return `<div class="tree-row muted placeholder" style="padding-left:${pad}px">${guidesHtml(row, activeGuide)}<span class="tree-chevron"></span><span class="tree-name">Loading…</span></div>`;
@@ -359,6 +362,7 @@ export function createExplorerController(deps) {
     const isCut = ex.clipboard?.mode === 'cut' && ex.clipboard.items.some((it) => treeKey(it.ws, it.rel) === row.key);
     const probs = row.isDir ? null : problemsFor(row.key);
     const dirHasProblems = row.isDir && ex.problemDirs.has(row.key);
+    const entering = staggerIdx >= 0;
     const classes = [
       'tree-row',
       isSel ? 'selected' : '',
@@ -368,9 +372,11 @@ export function createExplorerController(deps) {
       isCut ? 'cut' : '',
       probs || dirHasProblems ? 'problem-error' : '',
       row.nestParentKey ? 'nested' : '',
+      entering ? 'is-row-entering' : '',
     ]
       .filter(Boolean)
       .join(' ');
+    const staggerStyle = entering ? `--sk-stagger:${Math.min(staggerIdx, 8) * 14}ms;` : '';
     const expandable = row.isDir || row.nestCount;
     const chevron = expandable ? (row.isOpen ? ICONS.chevronDown : ICONS.chevronRight) : '';
     const icon = row.isDir ? folderIconFor(row.name, row.isOpen) : fileIconSvg(row.name, e.ext || '');
@@ -404,7 +410,7 @@ export function createExplorerController(deps) {
     } else if (gitCode) {
       decoParts.push(`<span class="git-code git-${esc(gitCode)}">${esc(gitCode)}</span>`);
     }
-    return `<div class="${classes}" role="treeitem" id="tr-${idx}" data-key="${esc(row.key)}" data-ws="${esc(row.ws)}" data-rel="${esc(row.rel)}" data-type="${row.isDir ? 'dir' : 'file'}" data-depth="${row.depth}" aria-level="${row.depth + 1}" aria-selected="${isSel ? 'true' : 'false'}"${expandable ? ` aria-expanded="${row.isOpen ? 'true' : 'false'}"` : ''} style="padding-left:${pad}px" title="${esc(tip)}">${guidesHtml(row, activeGuide)}<span class="tree-chevron">${chevron}</span><span class="tree-icon">${icon}</span><span class="tree-name">${nameHtml}</span>${row.nestCount && !row.isOpen ? `<span class="tree-nest-count">${row.nestCount}</span>` : ''}${decoParts.join('')}</div>`;
+    return `<div class="${classes}" role="treeitem" id="tr-${idx}" data-key="${esc(row.key)}" data-ws="${esc(row.ws)}" data-rel="${esc(row.rel)}" data-type="${row.isDir ? 'dir' : 'file'}" data-depth="${row.depth}" aria-level="${row.depth + 1}" aria-selected="${isSel ? 'true' : 'false'}"${expandable ? ` aria-expanded="${row.isOpen ? 'true' : 'false'}"` : ''} style="${staggerStyle}padding-left:${pad}px" title="${esc(tip)}">${guidesHtml(row, activeGuide)}<span class="tree-chevron">${chevron}</span><span class="tree-icon">${icon}</span><span class="tree-name">${nameHtml}</span>${row.nestCount && !row.isOpen ? `<span class="tree-nest-count">${row.nestCount}</span>` : ''}${decoParts.join('')}</div>`;
   }
 
   function guidesHtml(row, activeGuide) {
@@ -444,7 +450,7 @@ export function createExplorerController(deps) {
 
   function paneHeader(id, title, { actions = '', badge = '' } = {}) {
     const open = Boolean(ex.panes[id]);
-    return `<div class="section-header pane-header" data-pane-toggle="${id}" role="button" aria-expanded="${open}"><span class="tree-chevron">${open ? ICONS.chevronDown : ICONS.chevronRight}</span><span class="tree-name">${esc(title)}</span>${badge}<span class="pane-actions">${actions}</span></div>`;
+    return `<div class="section-header pane-header" data-pane-toggle="${id}" role="button" tabindex="0" aria-expanded="${open}"><span class="tree-chevron">${open ? ICONS.chevronDown : ICONS.chevronRight}</span><span class="tree-name">${esc(title)}</span>${badge}<span class="pane-actions">${actions}</span></div>`;
   }
 
   function renderOpenEditorsPane() {
@@ -452,8 +458,8 @@ export function createExplorerController(deps) {
     const dirtyCount = tabs.filter((t) => isTabDirty(t)).length;
     const badge = dirtyCount ? `<span class="pane-badge">${dirtyCount} unsaved</span>` : '';
     const actions = `
-      <button type="button" class="icon-btn" data-oe-action="saveAll" title="Save All (⌥⌘S)">${ci('save-all')}</button>
-      <button type="button" class="icon-btn" data-oe-action="closeAll" title="Close All Editors">${ci('close-all')}</button>`;
+      <button type="button" class="icon-btn" data-oe-action="saveAll" title="Save All (⌥⌘S)" aria-label="Save All">${ci('save-all')}</button>
+      <button type="button" class="icon-btn" data-oe-action="closeAll" title="Close All Editors" aria-label="Close All Editors">${ci('close-all')}</button>`;
     let body = '';
     if (ex.panes.openEditors) {
       body = tabs.length
@@ -463,7 +469,7 @@ export function createExplorerController(deps) {
               const active = t.key === state.activeTabKey;
               const desc = t.kind === 'file' && t.relPath?.includes('/') ? parentRel(t.relPath) : t.kind !== 'file' ? t.kind : '';
               return `<div class="tree-row oe-row${active ? ' selected focused' : ''}${dirty ? ' dirty' : ''}" data-oe-key="${esc(t.key)}" title="${esc(t.workspace ? `${t.workspace}/${t.relPath || t.name}` : t.name)}" style="padding-left:22px">
-                <span class="oe-close" data-oe-close="${esc(t.key)}" role="button" aria-label="Close">${dirty ? ci('circle-filled', 'oe-dirty') : ''}${ci('close', 'oe-x')}</span>
+                <button type="button" class="oe-close" data-oe-close="${esc(t.key)}" aria-label="Close ${esc(t.name || '')}">${dirty ? ci('circle-filled', 'oe-dirty') : ''}${ci('close', 'oe-x')}</button>
                 <span class="tree-icon">${fileIconSvg(t.relPath || t.name || '', '')}</span>
                 <span class="tree-name">${esc(t.name || '')}</span>
                 ${desc ? `<span class="tree-desc">${esc(desc)}</span>` : ''}
@@ -482,7 +488,7 @@ export function createExplorerController(deps) {
 
   function renderOutlinePane() {
     let body = '';
-    const actions = `<button type="button" class="icon-btn" data-outline-action="collapse" title="Collapse All">${ICONS.collapseAll}</button>`;
+    const actions = `<button type="button" class="icon-btn" data-outline-action="collapse" title="Collapse All" aria-label="Collapse All Outline">${ICONS.collapseAll}</button>`;
     if (ex.panes.outline) {
       const tab = activeFileTab();
       const src = tab ? (typeof tab.editContent === 'string' ? tab.editContent : tab.data?.content) : null;
@@ -519,7 +525,7 @@ export function createExplorerController(deps) {
 
   function renderTimelinePane() {
     let body = '';
-    const actions = `<button type="button" class="icon-btn" data-timeline-action="refresh" title="Refresh">${ICONS.refresh}</button>`;
+    const actions = `<button type="button" class="icon-btn" data-timeline-action="refresh" title="Refresh" aria-label="Refresh Timeline">${ICONS.refresh}</button>`;
     if (ex.panes.timeline) {
       const tab = activeFileTab();
       if (!tab) {
@@ -554,8 +560,8 @@ export function createExplorerController(deps) {
     return `<div class="tree-find" role="search">
       <input id="treeFindInput" type="text" value="${esc(ex.find.query)}" placeholder="Type to search" spellcheck="false" autocomplete="off" aria-label="Find in Explorer" />
       <span class="tree-find-count${ex.find.query && !count ? ' none' : ''}">${ex.find.query ? (count ? `${count}` : 'No results') : ''}</span>
-      <button type="button" class="icon-btn${ex.find.filter ? ' active' : ''}" id="treeFindFilter" title="${ex.find.filter ? 'Highlight' : 'Filter'}" aria-pressed="${ex.find.filter}">${ci('filter')}</button>
-      <button type="button" class="icon-btn" id="treeFindClose" title="Close (Escape)">${ci('close')}</button>
+      <button type="button" class="icon-btn${ex.find.filter ? ' active' : ''}" id="treeFindFilter" title="${ex.find.filter ? 'Highlight' : 'Filter'}" aria-label="${ex.find.filter ? 'Highlight matches in tree' : 'Filter tree'}" aria-pressed="${ex.find.filter}">${ci('filter')}</button>
+      <button type="button" class="icon-btn" id="treeFindClose" title="Close (Escape)" aria-label="Close Find in Explorer">${ci('close')}</button>
     </div>`;
   }
 
@@ -590,8 +596,13 @@ export function createExplorerController(deps) {
       if (ex.edit?.kind === 'new' && ex.edit.ws === root.workspace && ex.edit.parentRel === '' && !collapsed) {
         out.push(newEntryRowHtml(0, root.workspace));
       }
+      let stagger = 0;
+      const expandedKey = ex.justExpandedKey || null;
       for (const row of rows) {
-        out.push(rowHtml(row, idx++, activeGuide));
+        const isChildOfExpanded =
+          expandedKey &&
+          ((expandedKey === rootKey) || (Array.isArray(row.ancestors) && row.ancestors.includes(expandedKey)));
+        out.push(rowHtml(row, idx++, activeGuide, isChildOfExpanded ? stagger++ : -1));
         if (ex.edit?.kind === 'new' && ex.edit.ws === row.ws && row.isDir && row.isOpen && row.rel === ex.edit.parentRel) {
           out.push(newEntryRowHtml(row.depth + 1, row.ws));
         }
@@ -600,6 +611,7 @@ export function createExplorerController(deps) {
         collapsed ? '' : out.length ? out.join('') : '<div class="sidebar-empty">Folder is empty.</div>'
       }`;
     });
+    ex.justExpandedKey = null;
 
     // The folder tree only takes the remaining height while a root is expanded; with everything
     // collapsed all pane headers stack at the top.
@@ -791,8 +803,10 @@ export function createExplorerController(deps) {
       const rootHeader = e.target.closest('[data-toggle-root]');
       if (rootHeader) {
         const ws = rootHeader.dataset.toggleRoot;
-        if (state.collapsedRoots.has(ws)) state.collapsedRoots.delete(ws);
-        else state.collapsedRoots.add(ws);
+        if (state.collapsedRoots.has(ws)) {
+          state.collapsedRoots.delete(ws);
+          ex.justExpandedKey = treeKey(ws, '');
+        } else state.collapsedRoots.add(ws);
         setFocus(treeKey(ws, ''));
         ex.wantTreeFocus = true;
         renderSidebar();
@@ -912,13 +926,23 @@ export function createExplorerController(deps) {
       sash.onclick = (e) => e.stopPropagation();
     });
     container.querySelectorAll('[data-pane-toggle]').forEach((el) => {
-      el.onclick = (e) => {
-        if (e.target.closest('.pane-actions')) return;
+      const togglePane = () => {
         const id = el.dataset.paneToggle;
         ex.panes[id] = !ex.panes[id];
         savePaneState(ex.panes);
         renderSidebar();
         onSessionChange?.();
+      };
+      el.onclick = (e) => {
+        if (e.target.closest('.pane-actions')) return;
+        togglePane();
+      };
+      el.onkeydown = (e) => {
+        if (e.target !== el) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          togglePane();
+        }
       };
     });
     container.querySelectorAll('[data-oe-action]').forEach((btn) => {
@@ -1553,20 +1577,30 @@ export function createExplorerController(deps) {
           <button type="button" class="btn-sm ${danger ? 'danger' : 'primary'}" data-dlg="ok">${esc(primary)}</button>
         </div>
       </div>`;
+      const previousFocus = document.activeElement;
+      const dialog = host.querySelector('.sk-dialog');
       const finish = (ok) => {
         const ask = host.querySelector('#skDialogAsk');
         if (ok && ask?.checked && askAgainSetting) updateSetting?.(askAgainSetting, false);
         host.remove();
         document.removeEventListener('keydown', onKey, true);
-        ex.wantTreeFocus = true;
+        if (previousFocus?.isConnected) previousFocus.focus?.();
+        else ex.wantTreeFocus = true;
         resolve(ok);
       };
       const onKey = (e) => {
+        if (e.key === 'Tab') {
+          trapDialogTab(dialog, e);
+          return;
+        }
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
           finish(false);
         } else if (e.key === 'Enter') {
+          const active = document.activeElement;
+          // Let Cancel, checkbox, or other dialog buttons activate natively via Enter
+          if (active && dialog?.contains(active) && active.dataset?.dlg !== 'ok') return;
           e.preventDefault();
           e.stopPropagation();
           finish(true);
@@ -1579,7 +1613,7 @@ export function createExplorerController(deps) {
       };
       document.addEventListener('keydown', onKey, true);
       document.body.appendChild(host);
-      host.querySelector('[data-dlg="ok"]').focus();
+      host.querySelector(danger ? '[data-dlg="cancel"]' : '[data-dlg="ok"]').focus();
     });
   }
 

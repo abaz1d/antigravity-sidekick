@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -161,6 +162,8 @@ import {
   toCurl,
 } from './api_client.mjs';
 import { resolveApiLimits } from './api_limits.mjs';
+import { dbLimits } from './db_limits.mjs';
+import { fileLimits } from './file_limits.mjs';
 import { GlobalEnvStore } from './env_store.mjs';
 import {
   IMAGE_MIME_BY_EXT,
@@ -3230,6 +3233,86 @@ export function createSidekickServer(
           const snippets = snippetStore.list();
           return okResult(`Deleted snippet ${args.id}`, { ...res, snippets });
         }
+        if (args.action === 'test_connection') {
+          const saved = args.id ? hostStore.findById(args.id) : null;
+          const candidate = {
+            ...(saved || {}),
+            ...(args.label !== undefined ? { label: args.label } : {}),
+            ...(args.hostname !== undefined ? { hostname: args.hostname } : {}),
+            ...(args.port !== undefined ? { port: args.port } : {}),
+            ...(args.username !== undefined ? { username: args.username } : {}),
+            ...(args.identityFile !== undefined ? { identityFile: args.identityFile } : {}),
+            ...(args.proxyJump !== undefined ? { proxyJump: args.proxyJump } : {}),
+            ...(args.protocol !== undefined ? { protocol: args.protocol } : {}),
+            ...(args.baudRate !== undefined ? { baudRate: args.baudRate } : {}),
+          };
+          const proto = candidate.protocol || 'ssh';
+          const targetHost = String(candidate.hostname || '').trim();
+          if (!targetHost) throw new Error('Hostname / IP is required.');
+          const t0 = Date.now();
+          if (proto === 'serial') {
+            if (!existsSync(targetHost)) throw new Error(`Serial device not found: ${targetHost}`);
+            return okResult(`Serial device ready: ${targetHost}`, {
+              ok: true,
+              protocol: 'serial',
+              target: targetHost,
+              durationMs: Date.now() - t0,
+            });
+          }
+          if (proto === 'telnet' || proto === 'mosh') {
+            const portNum = Number(candidate.port) || (proto === 'telnet' ? 23 : 22);
+            await new Promise((resolveProbe, rejectProbe) => {
+              const sock = createConnection({ host: targetHost, port: portNum });
+              const timer = setTimeout(() => {
+                sock.destroy();
+                rejectProbe(new Error(`TCP probe timed out (${targetHost}:${portNum})`));
+              }, 5000);
+              sock.once('connect', () => {
+                clearTimeout(timer);
+                sock.destroy();
+                resolveProbe();
+              });
+              sock.once('error', (err) => {
+                clearTimeout(timer);
+                rejectProbe(err);
+              });
+            });
+            const durationMs = Date.now() - t0;
+            return okResult(`TCP reachable (${targetHost}:${portNum} · ${durationMs} ms)`, {
+              ok: true,
+              protocol: proto,
+              target: `${targetHost}:${portNum}`,
+              durationMs,
+            });
+          }
+          const res = await sftpManager.connect(candidate, {
+            password: args.password || '',
+            passphrase: args.passphrase || '',
+            timeoutMs: 8000,
+            resolveJumpHost: (spec) => {
+              const name = String(spec || '').replace(/^[^@]*@/, '');
+              const all = hostStore.listAll().hosts;
+              return (
+                all.find((h) => h.sshAlias === name) ||
+                all.find((h) => h.label === name) ||
+                all.find((h) => h.hostname === name) ||
+                null
+              );
+            },
+          });
+          await sftpManager.disconnect(res.connId).catch(() => {});
+          const durationMs = Date.now() - t0;
+          return okResult(
+            `SSH handshake OK (${res.target}${res.via ? ` via ${res.via}` : ''} · ${durationMs} ms)`,
+            {
+              ok: true,
+              protocol: 'ssh',
+              target: res.target,
+              via: res.via,
+              durationMs,
+            },
+          );
+        }
         throw new Error(`Unsupported ssh_hosts action: ${args.action}`);
       } catch (err) {
         return errorResult(err);
@@ -3360,6 +3443,22 @@ export function createSidekickServer(
         if (action === 'poll') {
           const res = termManager.pollSession(sessionId, cursor);
           return okResult('Polled terminal', res);
+        }
+        if (action === 'peek') {
+          const res = termManager.readSessionLogs(sessionId, tail);
+          const lines = res.output
+            ? res.output
+                .split('\n')
+                .map((l) => l.trimEnd())
+                .filter((l) => l.trim().length > 0)
+                .slice(-tail)
+            : [];
+          return okResult('Peeked terminal output', {
+            sessionId,
+            lines,
+            alive: res.alive,
+            exitCode: res.exitCode,
+          });
         }
         if (action === 'write') {
           const res = termManager.writeSession(sessionId, data);
@@ -4396,7 +4495,7 @@ export function createSidekickServer(
           return okResult(`Imported ${res.imported} database connection(s)`, { ...res, ...data });
         }
         if (args.action === 'test_connection') {
-          const res = await dbManager.testConnection(args.connId || '', ws);
+          const res = await dbManager.testConnection(args.connId || '', ws, args.driver || args.uri ? args : null);
           return okResult(`Connected to ${res.database} (${res.durationMs} ms)`, res);
         }
         if (args.action === 'list_tables') {

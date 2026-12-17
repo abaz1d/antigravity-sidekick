@@ -2,6 +2,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { esc } from '../highlight.mjs';
 import { resolveXtermTheme } from './settings_view.mjs';
+import { formatHostSshConfig } from './terminal_copy.mjs';
 import {
   buildTerminalContextMenuItems,
   copyFromTerminal,
@@ -12,6 +13,7 @@ import {
 } from './terminal_copy.mjs';
 import { vscodeXtermOptions } from './terminal_drawer.mjs';
 import { ci } from './codicons.mjs';
+import { wireSashDrag } from './sash_drag.mjs';
 
 const ANSI_STRIP_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const PASSWORD_PROMPT_RE =
@@ -25,6 +27,16 @@ const SSH_ICONS = {
   check: ci('check'),
   cross: ci('close'),
   dot: ci('circle-filled'),
+  play: ci('play'),
+  paste: ci('clippy'),
+  plug: ci('plug'),
+  sftp: ci('remote-explorer'),
+  edit: ci('edit'),
+  copy: ci('copy'),
+  railToggle:
+    '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="1.75" y="2.25" width="12.5" height="11.5" rx="1.5"/><line x1="10.5" y1="2.25" x2="10.5" y2="13.75"/></svg>',
+  sftpBelowToggle:
+    '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="1.75" y="2.25" width="12.5" height="11.5" rx="1.5"/><line x1="1.75" y1="9.25" x2="14.25" y2="9.25"/></svg>',
 };
 
 function currentXtermTheme(themeId) {
@@ -112,6 +124,14 @@ export function createSshTabController({
   getSettings,
   openContextMenu,
   openTerminalMonitor,
+  createEmbeddedSftpTab,
+  connectEmbeddedSftpTab,
+  renderSftpTabBody,
+  disconnectSftpTab,
+  getHostTunnels,
+  toggleHostTunnel,
+  testHostConnection,
+  openAdminPanel,
 }) {
   let paneSeq = 1;
   let resizeObserver = null;
@@ -252,8 +272,9 @@ export function createSshTabController({
     if (pane.sessionId) {
       const sid = pane.sessionId;
       pane.sessionId = null;
-      callTool('sidekick_term_io', { action: 'close', sessionId: sid }).catch(() => {});
+      return callTool('sidekick_term_io', { action: 'close', sessionId: sid }).catch(() => {});
     }
+    return Promise.resolve();
   }
 
   function positionPopupAtCursor(pane) {
@@ -339,10 +360,17 @@ export function createSshTabController({
       });
     }
 
+    const isLoginSave = Boolean(
+      latestHost.id && latestHost.source !== 'ssh_config' && !latestHost.hasPassword && !/\bsudo\b/i.test(pane.lastPromptLine || ''),
+    );
     items.push({
       kind: 'add_sudo',
-      label: 'Add password for sudo',
-      sub: latestHost.id ? 'Type & optionally save password' : 'Type masked password',
+      label: isLoginSave ? 'Enter & save SSH password' : 'Add password for sudo',
+      sub: isLoginSave
+        ? 'Saves to OS Credential Store for auto-login'
+        : latestHost.id
+          ? 'Type & optionally save password'
+          : 'Type masked password',
     });
     return items;
   }
@@ -453,24 +481,35 @@ export function createSshTabController({
 
     if (pane.sudoAddOpen) {
       const canSave = Boolean(pane.host?.id && pane.host?.source !== 'ssh_config');
+      const isLoginSave = Boolean(canSave && !pane.host?.hasPassword && !/\bsudo\b/i.test(pane.lastPromptLine || ''));
       el.innerHTML = `
         <form class="ssh-sudo-form" id="sshSudoForm">
-          <div class="ssh-sudo-title">Password for ${esc(pane.host.label || pane.host.hostname)}</div>
-          <input type="password" class="ssh-sudo-input" placeholder="Enter sudo password" autocomplete="current-password" required />
+          <div class="ssh-sudo-title">${isLoginSave ? 'SSH password for' : 'Password for'} ${esc(pane.host.label || pane.host.hostname)}</div>
+          <input type="password" class="ssh-sudo-input" placeholder="${isLoginSave ? 'Enter SSH password' : 'Enter sudo password'}" aria-label="${isLoginSave ? 'SSH password' : 'Sudo password'}" autocomplete="current-password" required />
           ${
             canSave
-              ? '<label class="db-checkbox"><input type="checkbox" class="ssh-sudo-save" checked /> Save password</label>'
+              ? `<label class="db-checkbox"><input type="checkbox" class="ssh-sudo-save" checked /> ${isLoginSave ? 'Save password for auto-login' : 'Save password'}</label>`
               : ''
           }
           <div class="ssh-sudo-actions">
-            <button type="submit" class="btn-sm primary">Fill</button>
+            <button type="submit" class="btn-sm primary">${isLoginSave ? 'Login & Save' : 'Fill'}</button>
             <button type="button" class="btn-sm secondary ssh-sudo-cancel">Cancel</button>
           </div>
         </form>`;
       el.hidden = false;
       positionPopupAtCursor(pane);
       const inp = el.querySelector('.ssh-sudo-input');
-      if (inp) inp.focus();
+      if (inp) {
+        inp.focus();
+        inp.onkeydown = (ev) => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            pane.sudoAddOpen = false;
+            hidePopup(pane);
+            pane.term.focus();
+          }
+        };
+      }
       const cancelBtn = el.querySelector('.ssh-sudo-cancel');
       if (cancelBtn) {
         cancelBtn.onclick = () => {
@@ -825,6 +864,7 @@ export function createSshTabController({
         pane.term.focus();
       }
       if (tab?.ssh) tab.ssh.lastIndicatorKey = getSshTabIndicator(tab)?.state || 'idle';
+      updateWorkbenchCtx(tab);
       rerenderChrome?.();
     }
   }
@@ -865,8 +905,12 @@ export function createSshTabController({
           rerenderChrome?.();
           return;
         }
-      } catch {
+      } catch (err) {
         stopPaneTransport(pane);
+        if (/was closed|not found/i.test(String(err?.message || ''))) {
+          pane.sessionId = null;
+          closePane(tab, pane.id);
+        }
         return;
       }
       if (pane.sessionId && pane.alive && pane.transport === 'ipc') {
@@ -947,7 +991,7 @@ export function createSshTabController({
     }
   }
 
-  async function startPaneSession(tab, pane, { keepReconnect = false } = {}) {
+  async function startPaneSession(tab, pane, { keepReconnect = false, existingSessionId = '' } = {}) {
     if (!keepReconnect) {
       clearReconnect(pane);
       pane.reconnectCancelled = false;
@@ -964,12 +1008,14 @@ export function createSshTabController({
     pane.tailBuf = '';
     pane.passwordPromptActive = false;
     pane.dismissedPromptLine = '';
-    pane.connLogs = [
-      {
-        status: 'info',
-        text: `Starting a new connection to "${pane.host.hostname || pane.host.sshAlias || ''}" port "${pane.host.port || 22}"`,
-      },
-    ];
+    pane.connLogs = existingSessionId
+      ? [{ status: 'info', text: `Attaching to existing SSH session ${existingSessionId}…` }]
+      : [
+          {
+            status: 'info',
+            text: `Starting a new connection to "${pane.host.hostname || pane.host.sshAlias || ''}" port "${pane.host.port || 22}"`,
+          },
+        ];
     hidePopup(pane);
     renderPaneOverlay(tab, pane);
     if (tab?.ssh) tab.ssh.lastIndicatorKey = getSshTabIndicator(tab)?.state || 'idle';
@@ -978,24 +1024,37 @@ export function createSshTabController({
     try {
       const latestHost = (pane.host.id && getHostById?.(pane.host.id)) || pane.host;
       pane.host = latestHost;
-      const res = await callTool('sidekick_term_open', {
-        kind: 'ssh',
-        hostId: latestHost.id || undefined,
-        host: !latestHost.id ? latestHost : undefined,
-        title: latestHost.label || latestHost.hostname,
-        cwd: pane.initialCwd || undefined,
-        cols: pane.term.cols || 100,
-        rows: pane.term.rows || 24,
-      });
+      const res = existingSessionId
+        ? await callTool('sidekick_term_open', {
+            kind: 'ssh',
+            sessionId: existingSessionId,
+            attachOnly: true,
+            cols: pane.term.cols || 100,
+            rows: pane.term.rows || 24,
+          })
+        : await callTool('sidekick_term_open', {
+            kind: 'ssh',
+            hostId: latestHost.id || undefined,
+            host: !latestHost.id ? latestHost : undefined,
+            title: latestHost.label || latestHost.hostname,
+            cwd: pane.initialCwd || undefined,
+            cols: pane.term.cols || 100,
+            rows: pane.term.rows || 24,
+          });
       if (pane.disposed) {
-        if (res?.sessionId) callTool('sidekick_term_io', { action: 'close', sessionId: res.sessionId }).catch(() => {});
+        if (!existingSessionId && res?.sessionId) {
+          callTool('sidekick_term_io', { action: 'close', sessionId: res.sessionId }).catch(() => {});
+        }
         return;
       }
       pane.sessionId = res.sessionId;
+      pane.alive = res.alive !== false;
+      pane.exitCode = res.exitCode ?? null;
       pane.connLogs = res.connLogs || pane.connLogs;
       pane.sshState = res.sshState || 'connecting';
       pane.sshError = res.sshError || null;
       renderPaneOverlay(tab, pane);
+      rerenderChrome?.();
       if (res.wsUrl) {
         attachPaneWs(tab, pane, res.wsUrl);
       } else {
@@ -1252,12 +1311,11 @@ export function createSshTabController({
 
   function closePane(tab, paneId) {
     const ssh = tab?.ssh;
-    if (!ssh) return;
+    if (!ssh) return Promise.resolve();
     const idx = ssh.panes.findIndex((p) => p.id === paneId);
-    if (idx === -1) return;
+    if (idx === -1) return Promise.resolve();
     const [removed] = ssh.panes.splice(idx, 1);
     clearReconnect(removed);
-    closePaneBackend(removed);
     try {
       removed.term.dispose();
     } catch {}
@@ -1265,17 +1323,24 @@ export function createSshTabController({
 
     if (ssh.panes.length === 0) {
       closeWorkbenchTab?.(tab.key);
-      return;
+    } else {
+      if (ssh.activePaneId === paneId) {
+        ssh.activePaneId = ssh.panes[Math.max(0, idx - 1)].id;
+      }
+      updatePaneClasses(tab);
+      scheduleFit(tab);
+      rerenderChrome?.();
     }
-    if (ssh.activePaneId === paneId) {
-      ssh.activePaneId = ssh.panes[Math.max(0, idx - 1)].id;
-    }
-    updatePaneClasses(tab);
-    scheduleFit(tab);
-    rerenderChrome?.();
+    return closePaneBackend(removed);
   }
 
-  async function openSshTab(host, { customName = null, cwd = '' } = {}) {
+  function closeSshSession(tab, sessionId) {
+    const pane = tab?.ssh?.panes?.find((p) => p.sessionId === sessionId);
+    if (!pane) return Promise.resolve(false);
+    return closePane(tab, pane.id).then(() => true);
+  }
+
+  async function openSshTab(host, { customName = null, cwd = '', existingSessionId = '' } = {}) {
     const rootEl = document.createElement('div');
     rootEl.className = 'ssh-panes split-v';
     const sshStateObj = {
@@ -1288,6 +1353,13 @@ export function createSshTabController({
       renaming: false,
       unread: false,
       lastIndicatorKey: null,
+      wbMode: 'terminal',
+      railOpen: false,
+      sftpBelowOpen: false,
+      sftpBelowPct: 48,
+      embeddedSftp: null,
+      probeResult: null,
+      wbShellEl: null,
     };
     const tab = openSshTabInWorkbench(host, sshStateObj);
     const pane = createPane(tab, host);
@@ -1297,8 +1369,28 @@ export function createSshTabController({
     rootEl.appendChild(pane.el);
     updatePaneClasses(tab);
     scheduleFit(tab);
-    await startPaneSession(tab, pane);
+    await startPaneSession(tab, pane, { existingSessionId });
     return tab;
+  }
+
+  async function attachSshSession(sessionMeta) {
+    if (!sessionMeta?.sessionId) return null;
+    const rawTarget = String(sessionMeta.sshTarget || '').replace(/:\d+$/, '');
+    const atIdx = rawTarget.indexOf('@');
+    const parsedUser = atIdx > 0 ? rawTarget.slice(0, atIdx) : '';
+    const parsedHost = atIdx > 0 ? rawTarget.slice(atIdx + 1) : rawTarget;
+    const host =
+      (sessionMeta.hostId && getHostById?.(sessionMeta.hostId)) || {
+        id: sessionMeta.hostId || null,
+        label: sessionMeta.title || parsedHost || 'SSH',
+        hostname: parsedHost || sessionMeta.title || 'SSH',
+        username: parsedUser,
+        port: 22,
+      };
+    return openSshTab(host, {
+      customName: sessionMeta.title || null,
+      existingSessionId: sessionMeta.sessionId,
+    });
   }
 
   async function duplicateTab(tab) {
@@ -1313,29 +1405,522 @@ export function createSshTabController({
       return;
     }
     tab.ssh.splitDir = direction === 'vertical' ? 'vertical' : 'horizontal';
+    if (tab.ssh.wbMode !== 'terminal') {
+      tab.ssh.wbMode = 'terminal';
+    }
     const pane = createPane(tab, tab.ssh.host);
     tab.ssh.panes.push(pane);
     tab.ssh.activePaneId = pane.id;
     tab.ssh.rootEl.appendChild(pane.el);
     updatePaneClasses(tab);
+    if (tab.ssh.wbShellEl) renderWorkbench(tab);
     scheduleFit(tab);
     await startPaneSession(tab, pane);
+  }
+
+  function currentHost(tab) {
+    const h = tab?.ssh?.host;
+    if (!h) return null;
+    return (h.id && getHostById?.(h.id)) || h;
+  }
+
+  function ensureEmbeddedSftp(tab) {
+    const ssh = tab?.ssh;
+    if (!ssh || !createEmbeddedSftpTab) return null;
+    if (!ssh.embeddedSftp) {
+      const host = currentHost(tab) || ssh.host;
+      ssh.embeddedSftp = createEmbeddedSftpTab(host);
+      connectEmbeddedSftpTab?.(ssh.embeddedSftp).catch(() => {});
+    }
+    return ssh.embeddedSftp;
+  }
+
+  function updateWorkbenchCtx(tab) {
+    const statusEl = tab?.ssh?.wbShellEl?.querySelector('[data-ssh-wb-status]');
+    if (!statusEl) return;
+    const ssh = tab.ssh;
+    const host = currentHost(tab) || ssh.host || {};
+    const activePane = ssh.panes.find((p) => p.id === ssh.activePaneId) || ssh.panes[0];
+    const st = activePane?.sshState || 'connecting';
+    const dotCls = st === 'connected' ? 'is-live' : st === 'failed' ? 'is-error' : st === 'connecting' ? 'is-connecting' : '';
+    const stateLabel =
+      st === 'connected'
+        ? host.proxyJump
+          ? `Connected via ${host.proxyJump}`
+          : `Connected · ${host.label || host.hostname || 'SSH'}`
+        : st === 'failed'
+          ? 'Connection failed'
+          : st === 'disconnected'
+            ? 'Disconnected'
+            : `Connecting to ${host.hostname || host.sshAlias || 'host'}…`;
+    const tunnels = host.id && getHostTunnels ? getHostTunnels(host.id) : [];
+    const activeCount = tunnels.filter((t) => t.runtime && (t.runtime.status === 'active' || t.runtime.status === 'starting')).length;
+    const probe = ssh.probeResult;
+    const probeHtml = probe
+      ? `<span class="ssh-wb-probe ${probe.busy ? '' : probe.ok ? 'is-ok' : 'is-err'}" title="${esc(probe.message)}">${esc(probe.busy ? 'Testing…' : probe.message)}</span>`
+      : '';
+    statusEl.innerHTML = `
+      <span class="hosts-dot ${dotCls}" title="${esc(stateLabel)}" aria-label="${esc(stateLabel)}"></span>
+      ${host.proxyJump ? `<span class="ssh-wb-jump sk-sensitive" title="${esc(stateLabel)}">via ${esc(host.proxyJump)}</span>` : ''}
+      ${activeCount ? `<span class="host-meta-tag is-on">${activeCount} live</span>` : ''}
+      ${probeHtml}
+      <button type="button" class="btn-sm secondary ssh-wb-probe-btn" data-ssh-wb-probe title="Test SSH connection" ${probe?.busy ? 'disabled' : ''}>${probe?.busy ? 'Testing…' : 'Test'}</button>
+    `;
+    const probeBtn = statusEl.querySelector('[data-ssh-wb-probe]');
+    if (probeBtn) probeBtn.onclick = () => runHostProbe(tab);
+  }
+
+  async function runHostProbe(tab) {
+    const ssh = tab?.ssh;
+    if (!ssh || !testHostConnection || ssh.probeResult?.busy) return;
+    const host = currentHost(tab) || ssh.host;
+    ssh.probeResult = { busy: true, ok: true, message: 'Testing…' };
+    updateWorkbenchCtx(tab);
+    try {
+      const res = await testHostConnection(host);
+      const msg = res?.via
+        ? `Handshake OK via ${res.via} (${res.durationMs} ms)`
+        : `Handshake OK (${res?.durationMs ?? 0} ms)`;
+      ssh.probeResult = { busy: false, ok: true, message: msg };
+    } catch (err) {
+      ssh.probeResult = { busy: false, ok: false, message: err.message };
+    }
+    updateWorkbenchCtx(tab);
+    if (ssh.wbMode === 'config') renderWorkbenchAlt(tab);
+  }
+
+  function renderTunnelsAndTopologyHtml(host, tunnels) {
+    const hasJump = Boolean(host.proxyJump);
+    const t0 = tunnels[0];
+    const t1 = tunnels[1];
+    const isTunnelOn = (t) => Boolean(t?.runtime && (t.runtime.status === 'active' || t.runtime.status === 'starting'));
+    const rulesHtml = tunnels.length
+      ? tunnels
+          .map(({ rule, index, runtime, busy }) => {
+            const on = isTunnelOn({ runtime });
+            const status = busy ? 'working…' : runtime ? runtime.status : 'stopped';
+            const desc =
+              rule.type === 'dynamic'
+                ? `SOCKS ${rule.bindAddress || '127.0.0.1'}:${rule.bindPort}`
+                : `${rule.type === 'local' ? 'L' : 'R'} ${rule.bindAddress || '127.0.0.1'}:${rule.bindPort} → ${rule.destHost}:${rule.destPort}`;
+            return `
+              <div class="ssh-tun-card">
+                <div class="ssh-tun-info">
+                  <div class="ssh-tun-title">${esc(rule.label || rule.type.toUpperCase())}</div>
+                  <div class="ssh-tun-desc sk-sensitive">${esc(desc)}</div>
+                </div>
+                <span class="pf-tunnel-status ${runtime?.status === 'failed' ? 'is-error' : on ? 'is-on' : ''}">${esc(status)}</span>
+                <button type="button" class="btn-sm ${on ? 'secondary' : 'primary'}" data-wb-tunnel-toggle="${index}" ${busy ? 'disabled' : ''}>${on ? 'Stop' : 'Start'}</button>
+              </div>`;
+          })
+          .join('')
+      : `<div class="sidebar-empty" style="padding:10px 0">No port forwarding rules configured on this host.${host.id && host.source === 'local' ? ' Add rules via Edit Host.' : ''}</div>`;
+
+    return `
+      <div class="ssh-wb-tunnels-wrap">
+        <div class="ssh-wb-tunnels-list">
+          <div class="ssh-wb-section-hdr">
+            <span>Port Forwarding Rules (${tunnels.length})</span>
+            ${host.id && host.source === 'local' ? `<button type="button" class="btn-sm secondary" data-wb-edit-host>Edit Rules…</button>` : ''}
+          </div>
+          ${rulesHtml}
+        </div>
+        <div class="ssh-topo-canvas" aria-label="SSH connection topology">
+          <div class="ssh-topo-stage">
+            <svg class="ssh-topo-svg" viewBox="0 0 740 340" aria-hidden="true">
+              <path d="M 210 88 C 235 88, 235 88, 260 88" fill="none" stroke="var(--sk-git-added)" stroke-width="2" />
+              ${
+                hasJump
+                  ? `<path d="M 450 88 C 475 88, 475 88, 500 88" fill="none" stroke="var(--sk-focus)" stroke-width="2" />`
+                  : `<path d="M 210 88 C 350 88, 360 88, 500 88" fill="none" stroke="var(--sk-focus)" stroke-width="2" />`
+              }
+              ${
+                t0
+                  ? `<path d="M 600 144 C 600 185, 360 185, 340 218" fill="none" stroke="${isTunnelOn(t0) ? 'var(--sk-git-added)' : 'var(--sk-warning-fg)'}" stroke-width="2" ${isTunnelOn(t0) ? '' : 'stroke-dasharray="5 3"'} />`
+                  : ''
+              }
+              ${
+                t1
+                  ? `<path d="M 600 144 C 600 185, 600 185, 600 218" fill="none" stroke="${isTunnelOn(t1) ? 'var(--sk-git-added)' : 'var(--sk-warning-fg)'}" stroke-width="1.8" ${isTunnelOn(t1) ? '' : 'stroke-dasharray="5 3"'} />`
+                  : ''
+              }
+            </svg>
+            <div class="ssh-topo-node" style="left:16px;top:36px">
+              <div class="ssh-topo-nh"><span>This Mac</span><span class="host-meta-tag is-on">Local</span></div>
+              <div class="ssh-topo-nr"><span>Client</span><span>Sidekick SSH</span></div>
+              <div class="ssh-topo-nr"><span>Agent</span><span>${host.agentForwarding ? 'Forwarding On' : 'Off'}</span></div>
+            </div>
+            ${
+              hasJump
+                ? `<div class="ssh-topo-node" style="left:260px;top:36px">
+                    <div class="ssh-topo-nh"><span class="sk-sensitive">${esc(host.proxyJump)}</span><span class="host-meta-tag">Jump</span></div>
+                    <div class="ssh-topo-nr"><span>Role</span><span>ProxyJump</span></div>
+                    <div class="ssh-topo-nr"><span>Auth</span><span>${esc(host.identityFile ? 'Key' : 'Agent/Pw')}</span></div>
+                  </div>`
+                : ''
+            }
+            <div class="ssh-topo-node is-target" style="left:500px;top:36px">
+              <div class="ssh-topo-nh"><span>${esc(host.label || host.hostname)}</span><span class="host-meta-tag">${esc((host.protocol || 'ssh').toUpperCase())}</span></div>
+              <div class="ssh-topo-nr sk-sensitive"><span>Host</span><span>${esc(host.username ? `${host.username}@` : '')}${esc(host.hostname || '')}:${host.port || 22}</span></div>
+              <div class="ssh-topo-nr sk-sensitive"><span>Key</span><span>${esc(host.identityFile || 'Default / Pw')}</span></div>
+            </div>
+            ${
+              t0
+                ? `<div class="ssh-topo-node" style="left:250px;top:218px">
+                    <div class="ssh-topo-nh"><span>${esc(t0.rule.label || t0.rule.type)}</span><span class="host-meta-tag ${isTunnelOn(t0) ? 'is-on' : ''}">${isTunnelOn(t0) ? 'Active' : 'Stopped'}</span></div>
+                    <div class="ssh-topo-nr sk-sensitive"><span>Bind</span><span>${esc(t0.rule.bindAddress || '127.0.0.1')}:${t0.rule.bindPort}</span></div>
+                    <div class="ssh-topo-nr sk-sensitive"><span>Target</span><span>${t0.rule.type === 'dynamic' ? 'SOCKS5' : `${esc(t0.rule.destHost)}:${t0.rule.destPort}`}</span></div>
+                  </div>`
+                : ''
+            }
+            ${
+              t1
+                ? `<div class="ssh-topo-node" style="left:500px;top:218px">
+                    <div class="ssh-topo-nh"><span>${esc(t1.rule.label || t1.rule.type)}</span><span class="host-meta-tag ${isTunnelOn(t1) ? 'is-on' : ''}">${isTunnelOn(t1) ? 'Active' : 'Stopped'}</span></div>
+                    <div class="ssh-topo-nr sk-sensitive"><span>Bind</span><span>${esc(t1.rule.bindAddress || '127.0.0.1')}:${t1.rule.bindPort}</span></div>
+                    <div class="ssh-topo-nr sk-sensitive"><span>Target</span><span>${t1.rule.type === 'dynamic' ? 'SOCKS5' : `${esc(t1.rule.destHost)}:${t1.rule.destPort}`}</span></div>
+                  </div>`
+                : ''
+            }
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderWorkbenchAlt(tab) {
+    const ssh = tab?.ssh;
+    const altSlot = ssh?.wbShellEl?.querySelector('[data-ssh-wb-alt]');
+    if (!altSlot) return;
+    const host = currentHost(tab) || ssh.host || {};
+    if (ssh.wbMode === 'sftp') {
+      const emb = ensureEmbeddedSftp(tab);
+      if (emb && renderSftpTabBody) {
+        renderSftpTabBody(emb, altSlot);
+      } else {
+        altSlot.innerHTML = '<div class="sidebar-empty">SFTP is unavailable.</div>';
+      }
+      return;
+    }
+    altSlot.classList.remove('sftp-mode');
+    if (ssh.wbMode === 'tunnels') {
+      const tunnels = host.id && getHostTunnels ? getHostTunnels(host.id) : [];
+      altSlot.innerHTML = renderTunnelsAndTopologyHtml(host, tunnels);
+      const canvas = altSlot.querySelector('.ssh-topo-canvas');
+      const stage = altSlot.querySelector('.ssh-topo-stage');
+      const fitTopo = () => {
+        if (!canvas || !stage) return;
+        const cw = canvas.clientWidth || 0;
+        if (cw > 120 && cw < 764) {
+          const scale = Math.max(0.62, Math.min(1, (cw - 24) / 740));
+          stage.style.transform = `scale(${scale.toFixed(3)})`;
+          stage.style.transformOrigin = 'top left';
+          stage.style.width = `${Math.round(740 * scale)}px`;
+          stage.style.height = `${Math.round(340 * scale)}px`;
+        } else {
+          stage.style.transform = '';
+          stage.style.transformOrigin = '';
+          stage.style.width = '';
+          stage.style.height = '';
+        }
+      };
+      requestAnimationFrame(fitTopo);
+      altSlot.querySelectorAll('[data-wb-tunnel-toggle]').forEach((btn) => {
+        btn.onclick = async () => {
+          await toggleHostTunnel?.(host, Number(btn.dataset.wbTunnelToggle));
+          renderWorkbench(tab);
+        };
+      });
+      const editBtn = altSlot.querySelector('[data-wb-edit-host]');
+      if (editBtn && host.id) editBtn.onclick = () => openEditHost?.(host.id);
+      return;
+    }
+    if (ssh.wbMode === 'config') {
+      const target = `${host.username ? `${host.username}@` : ''}${host.hostname || host.sshAlias || ''}:${host.port || 22}`;
+      const probe = ssh.probeResult;
+      altSlot.innerHTML = `
+        <div class="ssh-wb-config-wrap scroller">
+          <div class="ssh-wb-config-card">
+            <div class="ssh-wb-section-hdr">
+              <span>Host Configuration · ${esc(host.label || host.hostname)}</span>
+              <span class="host-meta-tag">${esc((host.protocol || 'ssh').toUpperCase())}</span>
+            </div>
+            <div class="ssh-wb-kv-grid">
+              <div><span class="muted">Target</span><div class="sk-sensitive mono">${esc(target)}</div></div>
+              <div><span class="muted">Jump Host</span><div class="sk-sensitive mono">${esc(host.proxyJump || 'Direct')}</div></div>
+              <div><span class="muted">Identity File</span><div class="sk-sensitive mono">${esc(host.identityFile || 'Default / Password')}</div></div>
+              <div><span class="muted">Group</span><div>${esc(host.group || 'General')}</div></div>
+              <div><span class="muted">Keepalive</span><div class="mono">${host.keepAliveInterval ? `${host.keepAliveInterval}s` : 'Off'}</div></div>
+              <div><span class="muted">Options</span><div>${host.agentForwarding ? 'Agent Fwd · ' : ''}${host.autoReconnect !== false ? 'Auto-Reconnect' : 'Manual Reconnect'}</div></div>
+            </div>
+            ${probe && !probe.busy ? `<div class="db-form-test-status ${probe.ok ? 'is-ok' : 'is-error'}">${esc(probe.message)}</div>` : ''}
+            <div class="hosts-form-actions" style="flex-wrap:wrap">
+              ${host.id && host.source !== 'ssh_config' ? `<button type="button" class="btn-sm primary" data-wb-cfg-edit>Edit Host in Sidebar</button>` : ''}
+              <button type="button" class="btn-sm secondary" data-wb-cfg-probe>${probe?.busy ? 'Testing…' : 'Test Connection'}</button>
+              <button type="button" class="btn-sm secondary" data-wb-cfg-copy>${SSH_ICONS.copy} Copy SSH Config</button>
+              ${openAdminPanel ? `<button type="button" class="btn-sm secondary" data-wb-cfg-keys>${SSH_ICONS.key} SSH Keys…</button>` : ''}
+              ${openAdminPanel ? `<button type="button" class="btn-sm secondary" data-wb-cfg-known>Known Hosts…</button>` : ''}
+            </div>
+          </div>
+        </div>`;
+      altSlot.querySelector('[data-wb-cfg-edit]')?.addEventListener('click', () => openEditHost?.(host.id));
+      altSlot.querySelector('[data-wb-cfg-probe]')?.addEventListener('click', () => runHostProbe(tab));
+      altSlot.querySelector('[data-wb-cfg-copy]')?.addEventListener('click', async () => {
+        const ok = await copyTextReliable(formatHostSshConfig(host));
+        showToast?.(ok ? `Copied SSH config for "${host.label || host.hostname}"` : 'Could not copy SSH config');
+      });
+      altSlot.querySelector('[data-wb-cfg-keys]')?.addEventListener('click', () => openAdminPanel?.('keys'));
+      altSlot.querySelector('[data-wb-cfg-known]')?.addEventListener('click', () => openAdminPanel?.('known'));
+    }
+  }
+
+  function renderWorkbenchRail(tab) {
+    const ssh = tab?.ssh;
+    const railEl = ssh?.wbShellEl?.querySelector('[data-ssh-wb-rail-pane]');
+    if (!railEl) return;
+    railEl.hidden = !ssh.railOpen;
+    if (!ssh.railOpen) return;
+    const host = currentHost(tab) || ssh.host || {};
+    const snippets = getSnippets?.() || [];
+    const tunnels = host.id && getHostTunnels ? getHostTunnels(host.id) : [];
+    const activeCount = tunnels.filter((t) => t.runtime && (t.runtime.status === 'active' || t.runtime.status === 'starting')).length;
+    const snippetsHtml = snippets.length
+      ? snippets
+          .slice(0, 8)
+          .map(
+            (sn) => `
+          <div class="ssh-rail-snip" data-rail-snip-run="${esc(sn.id)}" role="button" tabindex="0" title="Click to run in active terminal">
+            <div class="ssh-rail-snip-main">
+              <strong>${esc(sn.title)}</strong>
+              <code class="sk-sensitive">${esc(String(sn.command || '').split('\n')[0])}</code>
+            </div>
+            <button type="button" class="row-action-btn" data-rail-snip-paste="${esc(sn.id)}" title="Paste without Enter" aria-label="Paste ${esc(sn.title)}">${SSH_ICONS.paste}</button>
+          </div>`,
+          )
+          .join('')
+      : '<div class="muted" style="font-size:11.5px">No snippets saved yet.</div>';
+
+    const tunnelsHtml = tunnels.length
+      ? tunnels
+          .map(({ rule, index, runtime, busy }) => {
+            const on = runtime && (runtime.status === 'active' || runtime.status === 'starting');
+            const label = rule.type === 'dynamic' ? `D :${rule.bindPort}` : `${rule.type === 'local' ? 'L' : 'R'} :${rule.bindPort}`;
+            return `
+              <div class="ssh-rail-tun">
+                <span class="mono sk-sensitive" title="${esc(rule.destHost ? `${rule.destHost}:${rule.destPort}` : 'SOCKS5')}">${esc(label)}</span>
+                <button type="button" class="btn-sm ${on ? 'secondary' : 'primary'}" data-rail-tun-toggle="${index}" ${busy ? 'disabled' : ''}>${busy ? '…' : on ? 'Stop' : 'Start'}</button>
+              </div>`;
+          })
+          .join('')
+      : '<div class="muted" style="font-size:11.5px">No port forward rules.</div>';
+
+    railEl.innerHTML = `
+      <div class="ssh-rail-head">
+        <span>Host Context Rail</span>
+        <span class="mono" style="color:var(--sk-link)">${esc(host.label || host.hostname)}</span>
+      </div>
+      <div class="ssh-rail-sec">
+        <div class="ssh-rail-sec-title"><span>Quick Snippets</span><span class="muted">${snippets.length}</span></div>
+        ${snippetsHtml}
+      </div>
+      <div class="ssh-rail-sec">
+        <div class="ssh-rail-sec-title"><span>Port Forwarding</span><span>${activeCount} live</span></div>
+        ${tunnelsHtml}
+      </div>
+      <div class="ssh-rail-sec" style="border-bottom:none">
+        <div class="ssh-rail-sec-title"><span>Route &amp; Identity</span></div>
+        <div class="ssh-rail-meta sk-sensitive">
+          Target: ${esc(host.username ? `${host.username}@` : '')}${esc(host.hostname || host.sshAlias || '')}:${host.port || 22}<br/>
+          Jump: ${esc(host.proxyJump || 'Direct')}<br/>
+          Key: ${esc(host.identityFile || 'Default / Password')}
+        </div>
+      </div>
+    `;
+
+    railEl.querySelectorAll('[data-rail-snip-run]').forEach((card) => {
+      card.onclick = (e) => {
+        if (e.target.closest('[data-rail-snip-paste]')) return;
+        const sn = snippets.find((x) => x.id === card.dataset.railSnipRun);
+        if (sn) {
+          if (ssh.wbMode !== 'terminal') {
+            ssh.wbMode = 'terminal';
+            renderWorkbench(tab);
+          }
+          sendSnippet(sn.command, { run: true });
+          showToast?.(`Ran "${sn.title}"`);
+        }
+      };
+    });
+    railEl.querySelectorAll('[data-rail-snip-paste]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const sn = snippets.find((x) => x.id === btn.dataset.railSnipPaste);
+        if (sn) {
+          if (ssh.wbMode !== 'terminal') {
+            ssh.wbMode = 'terminal';
+            renderWorkbench(tab);
+          }
+          sendSnippet(sn.command, { run: false });
+          showToast?.(`Pasted "${sn.title}"`);
+        }
+      };
+    });
+    railEl.querySelectorAll('[data-rail-tun-toggle]').forEach((btn) => {
+      btn.onclick = async () => {
+        await toggleHostTunnel?.(host, Number(btn.dataset.railTunToggle));
+        renderWorkbench(tab);
+      };
+    });
+  }
+
+  function renderWorkbench(tab) {
+    const ssh = tab?.ssh;
+    if (!ssh) return;
+    if (!ssh.wbShellEl) {
+      const shell = document.createElement('div');
+      shell.className = 'ssh-wb-shell';
+      shell.innerHTML = `
+        <div class="ssh-wb-hdr" data-ssh-wb-hdr></div>
+        <div class="ssh-wb-work">
+          <div class="ssh-wb-center">
+            <div class="ssh-wb-term-slot" data-ssh-wb-term-slot></div>
+            <div class="ssh-wb-sftp-sash" data-ssh-wb-sftp-sash role="separator" aria-orientation="horizontal" title="Drag to resize Terminal / SFTP (double-click to reset)" hidden></div>
+            <div class="ssh-wb-sftp-below" data-ssh-wb-sftp-below-box hidden>
+              <div class="ssh-wb-sftp-below-hdr">
+                <span>Dual-Pane SFTP</span>
+                <button type="button" class="icon-btn" data-ssh-wb-sftp-below-close title="Close SFTP Panel" aria-label="Close SFTP Panel">${SSH_ICONS.cross}</button>
+              </div>
+              <div class="ssh-wb-sftp-below-body" data-ssh-wb-sftp-below-body></div>
+            </div>
+            <div class="ssh-wb-alt-slot" data-ssh-wb-alt hidden></div>
+          </div>
+          <aside class="ssh-wb-rail scroller" data-ssh-wb-rail-pane aria-label="Host Context Rail"></aside>
+        </div>
+      `;
+      shell.querySelector('[data-ssh-wb-term-slot]').appendChild(ssh.rootEl);
+      shell.querySelector('[data-ssh-wb-sftp-below-close]').onclick = () => {
+        ssh.sftpBelowOpen = false;
+        renderWorkbench(tab);
+      };
+      const belowSash = shell.querySelector('[data-ssh-wb-sftp-sash]');
+      const centerEl = shell.querySelector('.ssh-wb-center');
+      if (belowSash && centerEl) {
+        const applyPct = (pct) => {
+          const clamped = Math.max(20, Math.min(78, Math.round(pct * 10) / 10));
+          ssh.sftpBelowPct = clamped;
+          centerEl.style.setProperty('--ssh-sftp-below', `${clamped}%`);
+          scheduleFit(tab);
+        };
+        wireSashDrag(belowSash, {
+          move: (e) => {
+            const rect = centerEl.getBoundingClientRect();
+            if (rect.height <= 0) return;
+            const fromBottom = rect.bottom - e.clientY;
+            applyPct((fromBottom / rect.height) * 100);
+          },
+        });
+        belowSash.ondblclick = () => applyPct(48);
+      }
+      ssh.wbShellEl = shell;
+    }
+
+    const host = currentHost(tab) || ssh.host || {};
+    const tunnels = host.id && getHostTunnels ? getHostTunnels(host.id) : [];
+    const targetAddr = `${host.username ? `${host.username}@` : ''}${host.hostname || host.sshAlias || ''}:${host.port || 22}`;
+    const canSftp = (host.protocol || 'ssh') === 'ssh' && Boolean(createEmbeddedSftpTab);
+    const hdrEl = ssh.wbShellEl.querySelector('[data-ssh-wb-hdr]');
+    hdrEl.innerHTML = `
+      <div class="ssh-wb-seg" role="tablist" aria-label="SSH Workbench Mode">
+        <button type="button" role="tab" aria-selected="${ssh.wbMode === 'terminal'}" class="${ssh.wbMode === 'terminal' ? 'is-active' : ''}" data-ssh-wb-mode="terminal">Terminal</button>
+        ${canSftp ? `<button type="button" role="tab" aria-selected="${ssh.wbMode === 'sftp'}" class="${ssh.wbMode === 'sftp' ? 'is-active' : ''}" data-ssh-wb-mode="sftp">SFTP</button>` : ''}
+        <button type="button" role="tab" aria-selected="${ssh.wbMode === 'tunnels'}" class="${ssh.wbMode === 'tunnels' ? 'is-active' : ''}" data-ssh-wb-mode="tunnels">Tunnels (${tunnels.length})</button>
+        <button type="button" role="tab" aria-selected="${ssh.wbMode === 'config'}" class="${ssh.wbMode === 'config' ? 'is-active' : ''}" data-ssh-wb-mode="config">Config</button>
+      </div>
+      <div class="ssh-wb-hdr-right">
+        <div class="ssh-wb-status" data-ssh-wb-status></div>
+        ${
+          ssh.wbMode === 'terminal' && canSftp
+            ? `<button type="button" class="icon-btn ${ssh.sftpBelowOpen ? 'is-active' : ''}" data-ssh-wb-sftp-below title="${ssh.sftpBelowOpen ? 'Hide SFTP Below Terminal' : 'Show SFTP Below Terminal'}" aria-label="Toggle SFTP Below Terminal" aria-pressed="${ssh.sftpBelowOpen ? 'true' : 'false'}">${SSH_ICONS.sftpBelowToggle}</button>`
+            : ''
+        }
+        <button type="button" class="icon-btn ${ssh.railOpen ? 'is-active' : ''}" data-ssh-wb-rail title="${ssh.railOpen ? 'Hide Host Context Rail' : 'Show Host Context Rail'}" aria-label="Toggle Host Context Rail" aria-pressed="${ssh.railOpen ? 'true' : 'false'}">${SSH_ICONS.railToggle}</button>
+      </div>
+    `;
+    hdrEl.querySelectorAll('[data-ssh-wb-mode]').forEach((btn) => {
+      btn.onclick = () => {
+        ssh.wbMode = btn.dataset.sshWbMode;
+        renderWorkbench(tab);
+      };
+    });
+    const belowBtn = hdrEl.querySelector('[data-ssh-wb-sftp-below]');
+    if (belowBtn) {
+      belowBtn.onclick = () => {
+        ssh.sftpBelowOpen = !ssh.sftpBelowOpen;
+        renderWorkbench(tab);
+      };
+    }
+    const railBtn = hdrEl.querySelector('[data-ssh-wb-rail]');
+    if (railBtn) {
+      railBtn.onclick = () => {
+        ssh.railOpen = !ssh.railOpen;
+        renderWorkbench(tab);
+      };
+    }
+
+    const centerEl = ssh.wbShellEl.querySelector('.ssh-wb-center');
+    const termSlot = ssh.wbShellEl.querySelector('[data-ssh-wb-term-slot]');
+    const belowSash = ssh.wbShellEl.querySelector('[data-ssh-wb-sftp-sash]');
+    const belowBox = ssh.wbShellEl.querySelector('[data-ssh-wb-sftp-below-box]');
+    const belowBody = ssh.wbShellEl.querySelector('[data-ssh-wb-sftp-below-body]');
+    const altSlot = ssh.wbShellEl.querySelector('[data-ssh-wb-alt]');
+
+    const isTermMode = ssh.wbMode === 'terminal';
+    const showBelow = isTermMode && ssh.sftpBelowOpen && canSftp;
+    centerEl?.classList.toggle('has-sftp-below', showBelow);
+    centerEl?.style.setProperty('--ssh-sftp-below', `${ssh.sftpBelowPct || 48}%`);
+    termSlot.hidden = !isTermMode;
+    if (belowSash) belowSash.hidden = !showBelow;
+    belowBox.hidden = !showBelow;
+    altSlot.hidden = isTermMode;
+
+    if (showBelow) {
+      const emb = ensureEmbeddedSftp(tab);
+      if (emb && renderSftpTabBody) renderSftpTabBody(emb, belowBody);
+    } else if (!isTermMode) {
+      renderWorkbenchAlt(tab);
+    }
+
+    updateWorkbenchCtx(tab);
+    renderWorkbenchRail(tab);
+    if (isTermMode) scheduleFit(tab);
+  }
+
+  function refreshEmbeddedSftp(tab) {
+    const ssh = tab?.ssh;
+    if (!ssh?.wbShellEl || !ssh.embeddedSftp || !renderSftpTabBody) return;
+    if (ssh.wbMode === 'sftp') {
+      const altSlot = ssh.wbShellEl.querySelector('[data-ssh-wb-alt]');
+      if (altSlot && !altSlot.hidden) renderSftpTabBody(ssh.embeddedSftp, altSlot);
+    } else if (ssh.wbMode === 'terminal' && ssh.sftpBelowOpen) {
+      const belowBody = ssh.wbShellEl.querySelector('[data-ssh-wb-sftp-below-body]');
+      if (belowBody) renderSftpTabBody(ssh.embeddedSftp, belowBody);
+    }
   }
 
   function renderSshTabBody(tab, body) {
     clearTabUnread(tab);
     body.classList.add('ssh-mode');
     if (!tab?.ssh?.rootEl) return;
-    if (tab.ssh.rootEl.parentElement !== body) {
+    renderWorkbench(tab);
+    if (tab.ssh.wbShellEl.parentElement !== body) {
       body.innerHTML = '';
-      body.appendChild(tab.ssh.rootEl);
+      body.appendChild(tab.ssh.wbShellEl);
     }
     updatePaneClasses(tab);
 
     if (!resizeObserver && typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => {
         const active = getActiveTab?.();
-        if (active?.kind === 'ssh') scheduleFit(active);
+        if (active?.kind === 'ssh' && active.ssh?.wbMode === 'terminal') scheduleFit(active);
       });
     }
     try {
@@ -1343,16 +1928,22 @@ export function createSshTabController({
       resizeObserver?.observe(body);
     } catch {}
 
-    scheduleFit(tab);
-    const activePane =
-      tab.ssh.panes.find((p) => p.id === tab.ssh.activePaneId) || tab.ssh.panes[0];
-    if (activePane && activePane.sshState === 'connected') {
-      activePane.term.focus();
+    if (tab.ssh.wbMode === 'terminal') {
+      scheduleFit(tab);
+      const activePane =
+        tab.ssh.panes.find((p) => p.id === tab.ssh.activePaneId) || tab.ssh.panes[0];
+      if (activePane && activePane.sshState === 'connected') {
+        activePane.term.focus();
+      }
     }
   }
 
   function disposeSshTab(tab) {
     if (!tab?.ssh) return;
+    if (tab.ssh.embeddedSftp) {
+      disconnectSftpTab?.(tab.ssh.embeddedSftp).catch?.(() => {});
+      tab.ssh.embeddedSftp = null;
+    }
     for (const p of tab.ssh.panes) {
       clearReconnect(p);
       closePaneBackend(p);
@@ -1446,6 +2037,8 @@ export function createSshTabController({
 
   return {
     openSshTab,
+    attachSshSession,
+    closeSshSession,
     duplicateTab,
     splitTab,
     renderSshTabBody,
@@ -1457,6 +2050,10 @@ export function createSshTabController({
     openFind: () => findCtrl.open(),
     getTabStatusSummary,
     clearTabUnread,
+    refreshEmbeddedSftp,
+    refreshWorkbench: (tab) => {
+      if (tab?.kind === 'ssh') renderWorkbench(tab);
+    },
     copyActivePane: (tab) => {
       const panes = tab?.ssh?.panes || [];
       const active = panes.find((p) => p.id === tab.ssh.activePaneId) || panes[0];

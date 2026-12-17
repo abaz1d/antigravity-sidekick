@@ -8,6 +8,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { createHostVerifier } from './known_hosts.mjs';
 import { buildAuthConfig } from './sftp.mjs';
 import { validateHostFields } from './ssh_hosts.mjs';
+import { dbLimits } from './db_limits.mjs';
 import {
   SAFE_KEYCHAIN_ID_RE,
   deleteKeychainSecret,
@@ -46,11 +47,8 @@ const KEYCHAIN_SERVICE = 'sidekick.db';
 const SAFE_ID_RE = SAFE_KEYCHAIN_ID_RE;
 const MAX_PREVIEW_LIMIT = 500;
 const DEFAULT_PREVIEW_LIMIT = 100;
-const MAX_CELL_CHARS = 2000;
 const MAX_PAYLOAD_BYTES = 700 * 1024; // stay safely under MCP App 1 MiB CallToolResult cap
-const IDLE_DISCONNECT_MS = 5 * 60 * 1000;
-const PG_CONNECT_TIMEOUT_MS = 8000;
-const PG_STATEMENT_TIMEOUT_MS = 15000;
+// Cell size, timeouts and idle disconnect follow Settings → Database: dbLimits.get() (see db_limits.mjs)
 
 const SQLITE_EXTS = new Set(['.sqlite', '.sqlite3', '.db']);
 const ENV_TAGS = new Set(['', 'local', 'dev', 'staging', 'production']);
@@ -266,10 +264,12 @@ function serializeCell(val) {
     } catch {
       s = String(val);
     }
-    return s.length > MAX_CELL_CHARS ? `${s.slice(0, MAX_CELL_CHARS)}...` : s;
+    const max = dbLimits.get().maxCellChars;
+    return s.length > max ? `${s.slice(0, max)}...` : s;
   }
   if (typeof val === 'string') {
-    return val.length > MAX_CELL_CHARS ? `${val.slice(0, MAX_CELL_CHARS)}...` : val;
+    const max = dbLimits.get().maxCellChars;
+    return val.length > max ? `${val.slice(0, max)}...` : val;
   }
   return val;
 }
@@ -277,10 +277,10 @@ function serializeCell(val) {
 function isClippedCell(raw) {
   if (raw === null || raw === undefined) return false;
   if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) return true;
-  if (typeof raw === 'string') return raw.length > MAX_CELL_CHARS;
+  if (typeof raw === 'string') return raw.length > dbLimits.get().maxCellChars;
   if (typeof raw === 'object' && !(raw instanceof Date)) {
     try {
-      return JSON.stringify(raw).length > MAX_CELL_CHARS;
+      return JSON.stringify(raw).length > dbLimits.get().maxCellChars;
     } catch {
       return true;
     }
@@ -1210,6 +1210,66 @@ export function parseImportPayload(format, rawText) {
 }
 
 // ---- Saved connections persistence (no plaintext passwords on disk) ----
+function normalizeConnectionSpec(input) {
+  let spec = {
+    driver: input.driver,
+    host: input.host || '',
+    port: Number(input.port) || 0,
+    database: input.database || '',
+    username: input.username || '',
+    password: input.password || '',
+    ssl: Boolean(input.ssl),
+    sslRejectUnauthorized: Boolean(input.sslRejectUnauthorized),
+    filePath: input.filePath || '',
+    srv: Boolean(input.srv),
+    options: String(input.options || '').replace(/^\?/, ''),
+  };
+
+  if (input.uri && String(input.uri).trim()) {
+    const parsed = parseConnectionUri(input.uri);
+    spec = {
+      ...parsed,
+      password: input.password || parsed.password || '',
+    };
+  }
+
+  if (!['postgres', 'sqlite', 'mysql', 'redis', 'mongodb'].includes(spec.driver)) {
+    throw new Error('Driver must be "postgres", "mysql", "mongodb", "redis", or "sqlite".');
+  }
+
+  if (spec.driver === 'mongodb') {
+    spec.host = String(spec.host || '').trim() || 'localhost';
+    const multiHost = spec.srv || spec.host.includes(',') || /:\d+$/.test(spec.host);
+    spec.port = multiHost ? 0 : Number(spec.port) || 27017;
+    if (spec.port && (spec.port < 1 || spec.port > 65535)) throw new Error('Port must be between 1 and 65535.');
+    spec.database = String(spec.database || '').trim();
+    spec.username = String(spec.username || '').trim();
+    spec.filePath = '';
+    parseMongoUri(buildMongoUri({ ...spec, password: '' }));
+  } else if (spec.driver === 'postgres' || spec.driver === 'mysql' || spec.driver === 'redis') {
+    const defaultPort = spec.driver === 'mysql' ? 3306 : spec.driver === 'redis' ? 6379 : 5432;
+    spec.host = String(spec.host || '').trim() || (spec.driver === 'redis' ? '127.0.0.1' : 'localhost');
+    spec.port = Number(spec.port) || defaultPort;
+    if (spec.port < 1 || spec.port > 65535) throw new Error('Port must be between 1 and 65535.');
+    spec.database =
+      String(spec.database || '').trim() ||
+      (spec.driver === 'postgres' ? 'postgres' : spec.driver === 'redis' ? '0' : '');
+    spec.username = String(spec.username || '').trim();
+    spec.filePath = '';
+  } else {
+    const fp = String(spec.filePath || '').trim();
+    if (!fp) throw new Error('SQLite file path is required.');
+    spec.filePath = resolve(fp);
+    spec.database = basename(spec.filePath);
+    spec.host = '';
+    spec.port = 0;
+    spec.username = '';
+    spec.ssl = false;
+  }
+
+  return spec;
+}
+
 export class DbConnectionStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -1276,62 +1336,7 @@ export class DbConnectionStore {
   }
 
   saveConnection(input) {
-    let spec = {
-      driver: input.driver,
-      host: input.host || '',
-      port: Number(input.port) || 0,
-      database: input.database || '',
-      username: input.username || '',
-      password: input.password || '',
-      ssl: Boolean(input.ssl),
-      sslRejectUnauthorized: Boolean(input.sslRejectUnauthorized),
-      filePath: input.filePath || '',
-      srv: Boolean(input.srv),
-      options: String(input.options || '').replace(/^\?/, ''),
-    };
-
-    if (input.uri && String(input.uri).trim()) {
-      const parsed = parseConnectionUri(input.uri);
-      spec = {
-        ...parsed,
-        password: input.password || parsed.password || '',
-      };
-    }
-
-    if (!['postgres', 'sqlite', 'mysql', 'redis', 'mongodb'].includes(spec.driver)) {
-      throw new Error('Driver must be "postgres", "mysql", "mongodb", "redis", or "sqlite".');
-    }
-
-    if (spec.driver === 'mongodb') {
-      spec.host = String(spec.host || '').trim() || 'localhost';
-      const multiHost = spec.srv || spec.host.includes(',') || /:\d+$/.test(spec.host);
-      spec.port = multiHost ? 0 : Number(spec.port) || 27017;
-      if (spec.port && (spec.port < 1 || spec.port > 65535)) throw new Error('Port must be between 1 and 65535.');
-      spec.database = String(spec.database || '').trim();
-      spec.username = String(spec.username || '').trim();
-      spec.filePath = '';
-      // Validate the assembled URI early so a typo fails on Save instead of on first connect
-      parseMongoUri(buildMongoUri({ ...spec, password: '' }));
-    } else if (spec.driver === 'postgres' || spec.driver === 'mysql' || spec.driver === 'redis') {
-      const defaultPort = spec.driver === 'mysql' ? 3306 : spec.driver === 'redis' ? 6379 : 5432;
-      spec.host = String(spec.host || '').trim() || (spec.driver === 'redis' ? '127.0.0.1' : 'localhost');
-      spec.port = Number(spec.port) || defaultPort;
-      if (spec.port < 1 || spec.port > 65535) throw new Error('Port must be between 1 and 65535.');
-      spec.database =
-        String(spec.database || '').trim() ||
-        (spec.driver === 'postgres' ? 'postgres' : spec.driver === 'redis' ? '0' : '');
-      spec.username = String(spec.username || '').trim();
-      spec.filePath = '';
-    } else {
-      const fp = String(spec.filePath || '').trim();
-      if (!fp) throw new Error('SQLite file path is required.');
-      spec.filePath = resolve(fp);
-      spec.database = basename(spec.filePath);
-      spec.host = '';
-      spec.port = 0;
-      spec.username = '';
-      spec.ssl = false;
-    }
+    const spec = normalizeConnectionSpec(input);
 
     const label =
       String(input.label || '').trim() ||
@@ -1990,7 +1995,7 @@ export class DbManager {
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
       this.disconnect(connId).catch(() => {});
-    }, IDLE_DISCONNECT_MS);
+    }, dbLimits.get().idleDisconnectMs);
     entry.timer.unref?.();
   }
 
@@ -2019,7 +2024,7 @@ export class DbManager {
       host: clean.hostname,
       port: clean.port,
       username: clean.username || userInfo().username,
-      readyTimeout: PG_CONNECT_TIMEOUT_MS,
+      readyTimeout: dbLimits.get().connectTimeoutMs,
       hostVerifier: check.verifier,
       ...buildAuthConfig(clean, host),
     };
@@ -2141,9 +2146,9 @@ export class DbManager {
       user: conn.username || undefined,
       password: conn.password ?? '',
       ssl: conn.ssl ? { rejectUnauthorized: Boolean(conn.sslRejectUnauthorized) } : false,
-      connectionTimeoutMillis: PG_CONNECT_TIMEOUT_MS,
-      statement_timeout: PG_STATEMENT_TIMEOUT_MS,
-      query_timeout: PG_STATEMENT_TIMEOUT_MS,
+      connectionTimeoutMillis: dbLimits.get().connectTimeoutMs,
+      statement_timeout: dbLimits.get().statementTimeoutMs,
+      query_timeout: dbLimits.get().statementTimeoutMs,
       types: {
         // date, time, timestamp, timestamptz, timetz: show exactly what the server stores
         getTypeParser: (oid, format) =>
@@ -2334,7 +2339,7 @@ export class DbManager {
       user: conn.username || undefined,
       password: conn.password ?? '',
       ssl: conn.ssl ? { rejectUnauthorized: Boolean(conn.sslRejectUnauthorized) } : undefined,
-      connectTimeout: PG_CONNECT_TIMEOUT_MS,
+      connectTimeout: dbLimits.get().connectTimeoutMs,
       multipleStatements,
       dateStrings: true,
     });
@@ -2381,7 +2386,7 @@ export class DbManager {
         database: target.database || '0',
         tls: Boolean(target.ssl),
         rejectUnauthorized: Boolean(target.sslRejectUnauthorized),
-        timeoutMs: PG_CONNECT_TIMEOUT_MS,
+        timeoutMs: dbLimits.get().connectTimeoutMs,
       });
       const entry = { driver: 'redis', client, tunnel, timer: null, broken: false, connectedAt: Date.now() };
       client.onError = () => {
@@ -2406,8 +2411,8 @@ export class DbManager {
       const tunnel = await this._openSshTunnel(conn);
       const target = this._tunneledConn(conn, tunnel);
       const opts = {
-        serverSelectionTimeoutMS: PG_CONNECT_TIMEOUT_MS,
-        connectTimeoutMS: PG_CONNECT_TIMEOUT_MS,
+        serverSelectionTimeoutMS: dbLimits.get().connectTimeoutMs,
+        connectTimeoutMS: dbLimits.get().connectTimeoutMs,
         appName: 'sidekick',
         maxPoolSize: 4,
         ignoreUndefined: true,
@@ -2487,7 +2492,7 @@ export class DbManager {
       database: '0',
       tls: Boolean(target.ssl),
       rejectUnauthorized: Boolean(target.sslRejectUnauthorized),
-      timeoutMs: PG_CONNECT_TIMEOUT_MS,
+      timeoutMs: dbLimits.get().connectTimeoutMs,
     });
     const session = {
       id: sessionId,
@@ -2616,8 +2621,30 @@ export class DbManager {
     return { sessionId, status: 'stopped' };
   }
 
-  async testConnection(connId, workspaces = []) {
+  async testConnection(connId, workspaces = [], draft = null) {
+    if (draft && (draft.driver || draft.uri)) {
+      const spec = normalizeConnectionSpec(draft);
+      let password = spec.password || '';
+      if (!password && !draft.clearPassword && draft.id && SAFE_ID_RE.test(draft.id)) {
+        password = getDbPassword(draft.id) || '';
+      }
+      const probeConn = {
+        ...spec,
+        id: `__probe_${randomBytes(5).toString('hex')}`,
+        password,
+        sshHostId: spec.driver !== 'sqlite' ? String(draft.sshHostId || '') : '',
+      };
+      try {
+        return await this._probeConnection(probeConn);
+      } finally {
+        await this.disconnect(probeConn.id).catch(() => {});
+      }
+    }
     const conn = this._resolveConnection(connId, workspaces);
+    return this._probeConnection(conn);
+  }
+
+  async _probeConnection(conn) {
     const t0 = Date.now();
     if (conn.driver === 'postgres') {
       const client = await this._getPgClient(conn);
@@ -2999,6 +3026,91 @@ export class DbManager {
     return { connId: conn.id, schema: 'main', table, columns, durationMs: Date.now() - t0 };
   }
 
+  async _getTableForeignKeys(conn, { database = '', schema = 'public', table }) {
+    try {
+      if (conn.driver === 'postgres') {
+        const targetDb = this._pgDbName(conn, database);
+        const client = await this._getPgClient(conn, targetDb);
+        const targetSchema = schema || 'public';
+        const res = await client.query(
+          `SELECT
+             ARRAY(
+               SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord)
+               JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+               ORDER BY k.ord
+             )::text[] AS columns,
+             fn.nspname AS ref_schema,
+             ft.relname AS ref_table,
+             ARRAY(
+               SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord)
+               JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum
+               ORDER BY k.ord
+             )::text[] AS ref_columns
+           FROM pg_catalog.pg_constraint con
+           JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_catalog.pg_class ft ON ft.oid = con.confrelid
+           JOIN pg_catalog.pg_namespace fn ON fn.oid = ft.relnamespace
+           WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2
+           ORDER BY con.conname`,
+          [targetSchema, table],
+        );
+        return (res.rows || []).map((r) => ({
+          columns: r.columns || [],
+          refSchema: r.ref_schema || 'public',
+          refTable: r.ref_table,
+          refColumns: r.ref_columns || [],
+        }));
+      }
+      if (conn.driver === 'mysql') {
+        const client = await this._getMysqlClient(conn);
+        const targetSchema = schema && schema !== 'public' ? schema : conn.database || '';
+        const [rows] = await client.query(
+          `SELECT CONSTRAINT_NAME AS cname, COLUMN_NAME AS col,
+                  REFERENCED_TABLE_SCHEMA AS ref_schema, REFERENCED_TABLE_NAME AS ref_table,
+                  REFERENCED_COLUMN_NAME AS ref_col
+           FROM information_schema.KEY_COLUMN_USAGE
+           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL
+           ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION`,
+          [targetSchema, table],
+        );
+        const byName = new Map();
+        for (const r of rows || []) {
+          const k = String(r.cname || '');
+          if (!byName.has(k)) {
+            byName.set(k, {
+              columns: [],
+              refSchema: String(r.ref_schema || targetSchema),
+              refTable: String(r.ref_table || ''),
+              refColumns: [],
+            });
+          }
+          const entry = byName.get(k);
+          entry.columns.push(String(r.col));
+          if (r.ref_col) entry.refColumns.push(String(r.ref_col));
+        }
+        return [...byName.values()];
+      }
+      if (conn.driver === 'sqlite') {
+        const db = await this._getSqliteDb(conn);
+        const fkRows = await db.prepare(`PRAGMA foreign_key_list(${quoteIdent(table)})`).all();
+        const byId = new Map();
+        for (const f of fkRows || []) {
+          if (!byId.has(f.id)) {
+            byId.set(f.id, { columns: [], refSchema: 'main', refTable: String(f.table), refColumns: [] });
+          }
+          const entry = byId.get(f.id);
+          entry.columns.push(String(f.from));
+          if (f.to) entry.refColumns.push(String(f.to));
+        }
+        return [...byId.values()];
+      }
+    } catch {
+      // Optional metadata: ignore permission/introspection errors in data preview
+    }
+    return [];
+  }
+
   async getTableSchema(connId, { database = '', schema = 'public', table }, workspaces = []) {
     if (!table) throw new Error('Table name is required.');
     const conn = this._resolveConnection(connId, workspaces);
@@ -3160,6 +3272,13 @@ export class DbManager {
         // Ignore count failures
       }
 
+      let foreignKeys = [];
+      try {
+        foreignKeys = await this._getTableForeignKeys(conn, { database, schema: targetSchema, table });
+      } catch {
+        // Ignore FK fetch errors
+      }
+
       return {
         connId: conn.id,
         driver: 'mysql',
@@ -3167,6 +3286,7 @@ export class DbManager {
         table,
         columns: colNames,
         schemaColumns: schemaRes.columns,
+        foreignKeys,
         rows: packed.rows,
         rowCount: packed.rows.length,
         totalCount,
@@ -3207,6 +3327,13 @@ export class DbManager {
         // Count may time out on huge tables; keep totalCount null
       }
 
+      let foreignKeys = [];
+      try {
+        foreignKeys = await this._getTableForeignKeys(conn, { database: targetDb, schema: targetSchema, table });
+      } catch {
+        // Ignore FK fetch errors
+      }
+
       return {
         connId: conn.id,
         driver: 'postgres',
@@ -3215,6 +3342,7 @@ export class DbManager {
         table,
         columns: colNames,
         schemaColumns: schemaRes.columns,
+        foreignKeys,
         rows: packed.rows,
         rowCount: packed.rows.length,
         totalCount,
@@ -3260,6 +3388,13 @@ export class DbManager {
       // Ignore count failures on virtual tables
     }
 
+    let foreignKeys = [];
+    try {
+      foreignKeys = await this._getTableForeignKeys(conn, { schema: 'main', table });
+    } catch {
+      // Ignore FK fetch errors
+    }
+
     return {
       connId: conn.id,
       driver: 'sqlite',
@@ -3267,6 +3402,7 @@ export class DbManager {
       table,
       columns: colNames,
       schemaColumns: schemaRes.columns,
+      foreignKeys,
       rows: packed.rows,
       rowCount: packed.rows.length,
       totalCount,
@@ -4012,7 +4148,7 @@ export class DbManager {
     }
     const safeLimit = clampLimit(limit, DEFAULT_PREVIEW_LIMIT);
     const safeOffset = clampOffset(offset);
-    let cursor = coll.find(filter, { maxTimeMS: PG_STATEMENT_TIMEOUT_MS });
+    let cursor = coll.find(filter, { maxTimeMS: dbLimits.get().statementTimeoutMs });
     if (Object.keys(proj).length) cursor = cursor.project(proj);
     if (Object.keys(sortSpec).length) cursor = cursor.sort(sortSpec);
     const rows = await cursor.skip(safeOffset).limit(safeLimit).toArray();
@@ -4932,6 +5068,7 @@ export class DbManager {
     const qualifyNames = selectedSchemas.size > 1 || [...nameCounts.values()].some((n) => n > 1);
     const keyOf = (sch, tbl) => `${sch || defaultSchema}.${tbl}`;
     const labelOf = (sch, tbl) => (qualifyNames && sch ? `${sch}.${tbl}` : tbl);
+    const approxRowsByKey = new Map(tables.map((t) => [keyOf(t.schema || defaultSchema, t.name), t.approxRows ?? null]));
 
     if (tables.length > 0 && conn.driver === 'postgres') {
       const targetDb = this._pgDbName(conn, database);
@@ -4980,7 +5117,8 @@ export class DbManager {
       }
       for (const t of tables) {
         const tblSchema = t.schema || 'public';
-        nodes.push({ schema: tblSchema, name: t.name, columns: colsByTable.get(keyOf(tblSchema, t.name)) || [] });
+        const k = keyOf(tblSchema, t.name);
+        nodes.push({ schema: tblSchema, name: t.name, approxRows: approxRowsByKey.get(k) ?? null, columns: colsByTable.get(k) || [] });
       }
       for (const r of fkRes.rows || []) {
         rawRelations.push({
@@ -5030,7 +5168,8 @@ export class DbManager {
       }
       for (const t of tables) {
         const tblSchema = t.schema || conn.database || '';
-        nodes.push({ schema: tblSchema, name: t.name, columns: colsByTable.get(keyOf(tblSchema, t.name)) || [] });
+        const k = keyOf(tblSchema, t.name);
+        nodes.push({ schema: tblSchema, name: t.name, approxRows: approxRowsByKey.get(k) ?? null, columns: colsByTable.get(k) || [] });
       }
       const fkMap = new Map();
       for (const r of fkRes[0] || []) {
@@ -5067,6 +5206,7 @@ export class DbManager {
         nodes.push({
           schema: 'main',
           name: t.name,
+          approxRows: approxRowsByKey.get(keyOf('main', t.name)) ?? null,
           columns: (colRows || []).map((c) => ({
             name: String(c.name),
             type: String(c.type || 'ANY'),
