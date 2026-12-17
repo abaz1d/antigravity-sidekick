@@ -92,6 +92,10 @@ test('loadSettings and saveSettings persist values and sync legacy wordWrap key'
   assert.equal(sanitizeSettings({ workbenchLayout: 'focus' }).workbenchLayout, 'focus');
   assert.equal(sanitizeSettings({ workbenchLayout: 'classic' }).workbenchLayout, 'classic');
   assert.equal(sanitizeSettings({ workbenchLayout: 'bogus' }).workbenchLayout, 'classic');
+  assert.equal(DEFAULT_SETTINGS.sidebarMode, 'auto');
+  assert.equal(sanitizeSettings({ sidebarMode: 'docked' }).sidebarMode, 'docked');
+  assert.equal(sanitizeSettings({ sidebarMode: 'overlay' }).sidebarMode, 'overlay');
+  assert.equal(sanitizeSettings({ sidebarMode: 'bogus' }).sidebarMode, 'auto');
   assert.equal(sanitizeSettings({ sidebarSide: 'left' }).sidebarSide, 'left');
   assert.equal(sanitizeSettings({ sidebarSide: 'top' }).sidebarSide, 'right');
   assert.equal(sanitizeSettings({ terminalPosition: 'right' }).terminalPosition, 'right');

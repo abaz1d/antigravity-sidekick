@@ -43,11 +43,13 @@ import {
 } from './tab_actions.mjs';
 import {
   SETTINGS_STORAGE_KEY,
+  SIDEBAR_MODE_CHOICES,
   WORKBENCH_LAYOUT_CHOICES,
   computeCodeLineHeight,
   createSettingsController,
   resolveXtermTheme,
 } from './settings_view.mjs';
+import { fileLimits } from '../file_limits.mjs';
 import { LIGHT_UI_THEMES } from './monaco_host.mjs';
 import { copyTextReliable, installClipboardBridge, isTerminalFindShortcut } from './terminal_copy.mjs';
 import { ci } from './codicons.mjs';
@@ -59,11 +61,13 @@ import {
   isCommandPaletteShortcut,
 } from './command_palette.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
+import { trapDialogTab, wireTabBarKeys } from './focus_trap.mjs';
 import { createAgentApprovalDialog } from './agent_approval.mjs';
 import { buildIssueUrl } from './error_report.mjs';
 import { createErrorCenter, createServerWatch, describeCalls, describeError, isConnectionError } from './error_center.mjs';
 import { createRefreshGuard } from './refresh_guard.mjs';
 import { installScrollMemory } from './scroll_memory.mjs';
+import { createPanelVisibilitySync } from './motion.mjs';
 
 const $ = (id) => document.getElementById(id);
 const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || '');
@@ -300,7 +304,9 @@ function callTool(name, args = {}, opts = {}) {
         }
         if (res?.isError) {
           const msg = res?.structuredContent?.error || res?.content?.[0]?.text || 'Tool call failed';
-          finish(reject, new Error(msg));
+          const err = new Error(msg);
+          if (res?.structuredContent?.detail) err.detail = res.structuredContent.detail;
+          finish(reject, err);
         } else {
           finish(resolve, res?.structuredContent ?? {});
         }
@@ -510,19 +516,34 @@ function openSftpTabInWorkbench(host, sftpState) {
   return tab;
 }
 
+function isSidebarOverlay(s = typeof settingsCtrl !== 'undefined' ? settingsCtrl.getSettings() : null) {
+  const mode = s?.sidebarMode || document.documentElement.dataset.sidebarMode || 'auto';
+  const layout = s?.workbenchLayout || document.documentElement.dataset.layout || 'classic';
+  if (mode === 'overlay') return true;
+  if (mode === 'docked') return false;
+  return layout === 'focus' || state.isNarrow;
+}
+
 function applyLayoutToDocument(s) {
   const layout = s?.workbenchLayout || 'classic';
+  const sidebarMode = s?.sidebarMode || 'auto';
   const sidebarSide = s?.sidebarSide || 'right';
   const terminalDock = s?.terminalPosition || 'bottom';
+  if (typeof window !== 'undefined') state.isNarrow = window.innerWidth < 560;
+  const overlay = isSidebarOverlay(s);
   const rootEl = document.documentElement;
   rootEl.dataset.layout = layout;
+  rootEl.dataset.sidebarMode = sidebarMode;
+  rootEl.dataset.sidebarOverlay = overlay ? '1' : '0';
   rootEl.dataset.sidebarSide = sidebarSide;
   rootEl.dataset.terminalDock = terminalDock;
   const layoutBtn = $('btnLayoutSwitch');
   if (layoutBtn) {
     const label = WORKBENCH_LAYOUT_CHOICES.find((x) => x.value === layout)?.label || layout;
-    layoutBtn.title = `Switch Workbench Layout (${label})`;
+    const modeLabel = SIDEBAR_MODE_CHOICES.find((x) => x.value === sidebarMode)?.label || sidebarMode;
+    layoutBtn.title = `Switch Workbench Layout (${label} · Sidebar: ${modeLabel})`;
   }
+  if ($('app')) updateResponsiveClass();
 }
 
 function applySettingsToUi(s) {
@@ -586,6 +607,8 @@ const settingsCtrl = createSettingsController({
   renderAll: () => renderAll(),
   showToast,
 });
+// The preview viewers and the SFTP size check read their limits from the live settings (Settings → Files & Preview)
+fileLimits.setSource(() => settingsCtrl.getSettings());
 
 let lastLiveTermCount = 0;
 const agentApprovals = createAgentApprovalDialog({
@@ -687,12 +710,31 @@ const hostsCtrl = createHostsAndSftpController({
     (typeof sshTabCtrl !== 'undefined' ? sshTabCtrl.getLiveSshCount() : 0),
   openSftpTabInWorkbench,
   openRemoteFile: (opts) => openRemoteFile(opts),
+  getHostSessionStates: () => {
+    const map = new Map();
+    for (const t of state.tabs) {
+      if (t.kind === 'ssh' && t.ssh?.host?.id) {
+        const hid = t.ssh.host.id;
+        const panes = t.ssh.panes || [];
+        const hasConn = panes.some((p) => p.sshState === 'connected' && p.alive);
+        const hasConnecting = panes.some((p) => p.sshState === 'connecting');
+        const hasFail = panes.some((p) => p.sshState === 'failed');
+        const prev = map.get(hid)?.state;
+        const next = hasConn ? 'connected' : hasConnecting ? 'connecting' : hasFail ? 'failed' : prev || 'disconnected';
+        if (prev !== 'connected') map.set(hid, { state: next });
+      } else if (t.kind === 'sftp' && t.sftp?.host?.id && t.sftp.connId) {
+        map.set(t.sftp.host.id, { state: 'connected' });
+      }
+    }
+    return map;
+  },
   rerenderSidebar: () => {
     if (state.activeView === 'hosts') renderSidebar();
   },
   rerenderViewer: () => {
     const activeTab = state.tabs.find((t) => t.key === state.activeTabKey);
     if (activeTab?.kind === 'sftp') renderViewer();
+    else if (activeTab?.kind === 'ssh') sshTabCtrl.refreshEmbeddedSftp(activeTab);
   },
 });
 
@@ -755,10 +797,24 @@ const sshTabCtrl = createSshTabController({
     renderStatusBar();
     if (state.activeView === 'hosts' && !hostsCtrl.hasInlinePanel()) renderSidebar();
   },
-  onHostsUpdated: () => hostsCtrl.loadHosts({ silent: true }),
+  onHostsUpdated: () => hostsCtrl.loadHosts({ force: true, silent: true }),
   getSettings: () => settingsCtrl.getSettings(),
   openContextMenu,
   openTerminalMonitor: () => termMonitorCtrl.openTerminalMonitorTab(),
+  createEmbeddedSftpTab: (host) => hostsCtrl.createEmbeddedSftpTab(host),
+  connectEmbeddedSftpTab: (embTab) => hostsCtrl.connectEmbeddedSftpTab(embTab),
+  renderSftpTabBody: (embTab, bodyEl) => hostsCtrl.renderSftpTabBody(embTab, bodyEl),
+  disconnectSftpTab: (embTab) => hostsCtrl.disconnectSftpTab(embTab),
+  getHostTunnels: (hostId) => hostsCtrl.getHostTunnels(hostId),
+  toggleHostTunnel: (host, index) => hostsCtrl.toggleHostTunnel(host, index),
+  testHostConnection: (host) => hostsCtrl.testHostConnection(host),
+  openAdminPanel: (mode) => {
+    state.activeView = 'hosts';
+    state.sidebarCollapsed = false;
+    if (state.isNarrow) state.narrowMode = 'sidebar';
+    hostsCtrl.openAdminPanel(mode);
+    renderAll();
+  },
 });
 
 const termMonitorCtrl = createTerminalMonitorController({
@@ -780,6 +836,20 @@ const termMonitorCtrl = createTerminalMonitorController({
     if (state.isNarrow) state.narrowMode = 'viewer';
     renderAll();
     pane?.term?.focus?.();
+  },
+  closeSshSession: (tab, sid) => sshTabCtrl.closeSshSession(tab, sid),
+  attachSession: async (session) => {
+    if (!session?.sessionId) return;
+    if (session.kind === 'ssh') {
+      await sshTabCtrl.attachSshSession(session);
+    } else {
+      await terminalCtrl.openTerminal({
+        kind: 'local',
+        existingSessionId: session.sessionId,
+        attachOnly: true,
+        open: true,
+      });
+    }
   },
 });
 
@@ -1063,6 +1133,37 @@ const systemMonitor = createSystemMonitor({
   getAiRoot: () => (state.isGlobalView ? '' : state.workspace || ''),
 });
 
+function openServicesWorkbenchTab(opts = {}) {
+  const key = 'services';
+  let tab = state.tabs.find((t) => t.key === key);
+  if (!tab) {
+    tab = {
+      key,
+      kind: 'services',
+      workspace: null,
+      workspaceName: 'Sidekick',
+      relPath: 'Services & Ports',
+      name: 'Services Workbench',
+      loading: false,
+      error: null,
+    };
+    state.tabs.push(tab);
+  }
+  const wb = servicesCtrl?.getState?.()?.workbench;
+  if (wb) {
+    if (opts.mode) wb.mode = opts.mode;
+    if (opts.select) {
+      wb.selected = opts.select;
+      wb.inspectorOpen = true;
+    }
+  }
+  state.activeTabKey = key;
+  if (state.isNarrow) state.narrowMode = 'viewer';
+  renderAll();
+  scheduleUiSessionSave();
+  return tab;
+}
+
 const servicesCtrl = createServicesController({
   callTool,
   ICONS,
@@ -1096,11 +1197,22 @@ const servicesCtrl = createServicesController({
     if (terminalCtrl.hasSession(sessionId)) terminalCtrl.selectSession(sessionId);
     else await terminalCtrl.openTerminal({ kind: 'local', existingSessionId: sessionId, attachOnly: true });
   },
-  isVisible: () => state.activeView === 'services' && !state.sidebarCollapsed && !document.hidden,
+  isVisible: () =>
+    (state.activeView === 'services' && !state.sidebarCollapsed && !document.hidden) ||
+    (state.activeTabKey === 'services' && !document.hidden),
   openExternalUrl,
   showToast,
   openTerminalMonitor: () => termMonitorCtrl.openTerminalMonitorTab(),
   openUsage: () => systemMonitor.openTab(),
+  openServicesWorkbench: (opts) => openServicesWorkbenchTab(opts),
+  rerenderWorkbench: () => {
+    const activeTab = state.tabs.find((t) => t.key === state.activeTabKey);
+    if (activeTab?.kind === 'services') {
+      renderViewer();
+      renderStatusBar();
+    }
+  },
+  copyText: (text) => copyTextToClipboard(text, `Copied ${text}`),
   rerenderSidebar: () => {
     if (state.activeView === 'services') renderSidebar();
   },
@@ -1498,6 +1610,20 @@ function buildRestoredTab(entry, validWorkspaces) {
 function buildRestoredEntry(entry, nextWorkspaces) {
   if (!entry || typeof entry !== 'object') return null;
   const pinned = Boolean(entry.pinned);
+  if (entry.kind === 'services') {
+    return {
+      key: 'services',
+      kind: 'services',
+      workspace: null,
+      workspaceName: 'Sidekick',
+      relPath: 'Services & Ports',
+      name: 'Services Workbench',
+      loading: false,
+      error: null,
+      stale: false,
+      ...(pinned ? { pinned: true } : {}),
+    };
+  }
   if (entry.kind === 'system') {
     return {
       key: 'system',
@@ -3227,10 +3353,10 @@ async function loadCompareSpec(spec) {
   return null;
 }
 
-const NON_RELOADABLE_TAB_KINDS = new Set(['settings', 'system', 'terminals', 'sftp', 'ssh', 'vpn', 'db-query']);
+const NON_RELOADABLE_TAB_KINDS = new Set(['settings', 'system', 'services', 'terminals', 'sftp', 'ssh', 'vpn', 'db-query']);
 
 function isReloadableTab(tab) {
-  return Boolean(tab) && !tab.untitled && !NON_RELOADABLE_TAB_KINDS.has(tab.kind);
+  return Boolean(tab) && !tab.untitled && !tab.virtual && !NON_RELOADABLE_TAB_KINDS.has(tab.kind);
 }
 
 function reloadTabData(tab) {
@@ -4000,7 +4126,12 @@ async function runGitAction(ws, payload, { clearMsg = false, reloadLog = false, 
     if (clearMsg) scheduleUiSessionSave();
     return res;
   } catch (err) {
-    showToast(err.message);
+    if (err.detail) {
+      showToast(err.message, { type: 'error', action: { label: 'Open Log', onClick: () => openGitErrorTab(ws, err) } });
+      openGitErrorTab(ws, err);
+    } else {
+      showToast(err.message, 'error');
+    }
     onError?.(err);
     return null;
   } finally {
@@ -4363,6 +4494,63 @@ window.addEventListener('blur', () => {
     autoSaveTab(state.tabs.find((t) => t.key === state.activeTabKey));
   }
 });
+
+function openGitErrorTab(ws, err) {
+  const detail = String(err?.detail || err?.message || '').trim();
+  if (!detail) return;
+  const text = `${detail}\n`;
+  const key = `git-error:${ws}`;
+  const rootObj = findGitRoot(ws);
+  const workspaceName = rootObj?.name || (ws ? ws.split('/').pop() : '') || state.workspaceName || '';
+  const data = {
+    content: text,
+    binary: false,
+    truncated: false,
+    readOnly: true,
+    language: 'plaintext',
+    lineCount: text.split('\n').length,
+    size: text.length,
+  };
+  let tab = state.tabs.find((t) => t.key === key);
+  if (!tab) {
+    tab = {
+      key,
+      kind: 'file',
+      virtual: true,
+      workspace: ws,
+      workspaceName,
+      relPath: '',
+      name: 'Git Error',
+      badge: 'LOG',
+      tooltip: `Git Error · ${workspaceName || ws}`,
+      loading: false,
+      error: null,
+      stale: false,
+      data,
+      savedContent: text,
+      savedLines: text.split('\n'),
+      editContent: text,
+      dirty: false,
+      cursorLine: 1,
+      cursorCol: 1,
+      ...(state.groups.open ? { group: state.groups.focus } : {}),
+    };
+    state.tabs.push(tab);
+  } else {
+    tab.data = data;
+    tab.savedContent = text;
+    tab.savedLines = text.split('\n');
+    tab.editContent = text;
+    tab.dirty = false;
+    tab.stale = false;
+    tab.cursorLine = 1;
+    tab.cursorCol = 1;
+  }
+  if (state.groups.open) state.groups.focus = tab.group === 1 ? 1 : 0;
+  state.activeTabKey = key;
+  if (state.isNarrow) state.narrowMode = 'viewer';
+  renderAll();
+}
 
 async function openVirtualDiffTab({ key, name, workspace = null, relPath = '', badge = 'COMPARE', tooltip = '', compareSpec = null, load = null }) {
   let tab = state.tabs.find((t) => t.key === key);
@@ -4740,9 +4928,36 @@ async function modifyWorkspaceRoots(targetPath, mode = 'replace') {
 }
 
 // ---- Rendering ----
+let lastAppliedNarrowMode = state.narrowMode;
+let autoCollapsedForNarrow = false;
+
 function updateResponsiveClass() {
   const w = window.innerWidth;
+  const wasNarrow = state.isNarrow;
   state.isNarrow = w < 560;
+  const overlay = isSidebarOverlay();
+  document.documentElement.dataset.sidebarOverlay = overlay ? '1' : '0';
+  if (state.isNarrow && overlay) {
+    if (!wasNarrow && state.tabs.length > 0) {
+      autoCollapsedForNarrow = !state.sidebarCollapsed;
+      state.sidebarCollapsed = true;
+      state.narrowMode = 'viewer';
+      lastAppliedNarrowMode = 'viewer';
+    } else if (state.narrowMode !== lastAppliedNarrowMode) {
+      state.sidebarCollapsed = state.narrowMode === 'viewer';
+      lastAppliedNarrowMode = state.narrowMode;
+      autoCollapsedForNarrow = false;
+    } else {
+      state.narrowMode = state.sidebarCollapsed ? 'viewer' : 'sidebar';
+      lastAppliedNarrowMode = state.narrowMode;
+    }
+  } else {
+    if (wasNarrow && !state.isNarrow && autoCollapsedForNarrow) {
+      state.sidebarCollapsed = false;
+      autoCollapsedForNarrow = false;
+    }
+    lastAppliedNarrowMode = state.narrowMode;
+  }
   const shell = $('app');
   shell.classList.toggle('is-narrow', state.isNarrow);
   shell.classList.toggle('narrow-sidebar', state.isNarrow && state.narrowMode === 'sidebar');
@@ -4754,7 +4969,8 @@ function renderAll() {
   updateResponsiveClass();
   syncSidebarForActiveTab(state, sidebarTabSync);
   renderActivityBar();
-  renderSidebar();
+  const shouldHideSidebar = state.sidebarCollapsed && (!state.isNarrow || isSidebarOverlay());
+  if (!shouldHideSidebar || !$('sidebarBody')?.hasChildNodes()) renderSidebar();
   renderViewer();
   renderStatusBar();
   scheduleUiSessionSave();
@@ -4764,9 +4980,13 @@ function totalGitChangesAcrossRoots() {
   return getGitRepoRoots().reduce((sum, r) => sum + (r.git?.totalChanges || 0), 0);
 }
 
+const sidebarVisibility = createPanelVisibilitySync({ hiddenClass: 'collapsed', hideMode: 'class', timeoutMs: 150 });
+windowAbort.signal.addEventListener('abort', () => sidebarVisibility.cancel($('sidebar')));
+
 function renderActivityBar() {
+  const overlay = isSidebarOverlay();
   document.querySelectorAll('.activity-btn[data-view]').forEach((btn) => {
-    const active = !(state.sidebarCollapsed && !state.isNarrow) && btn.dataset.view === state.activeView;
+    const active = !(state.sidebarCollapsed && (!state.isNarrow || overlay)) && btn.dataset.view === state.activeView;
     btn.classList.toggle('active', active);
   });
   $('btnSettings')?.classList.toggle('active', state.activeTabKey === 'settings');
@@ -4796,16 +5016,23 @@ function renderActivityBar() {
   const sidebar = $('sidebar');
   const sash = $('resizeSash');
   const focusBackdrop = $('focusBackdrop');
-  const isFocusOverlay = document.documentElement.dataset.layout === 'focus' && !state.isNarrow;
-  sidebar.classList.toggle('collapsed', state.sidebarCollapsed && !state.isNarrow);
-  if (focusBackdrop) focusBackdrop.hidden = !(isFocusOverlay && !state.sidebarCollapsed);
-  sash.hidden = state.sidebarCollapsed || state.isNarrow || isFocusOverlay;
-  if (!state.isNarrow) {
-    sidebar.style.width = `${state.sidebarWidth}px`;
-  }
+  const isOverlay = isSidebarOverlay();
+  const shouldCollapse = state.sidebarCollapsed && (!state.isNarrow || isOverlay);
+  sidebarVisibility.sync(sidebar, shouldCollapse, { animateClose: !isOverlay && !state.isNarrow });
+  if (focusBackdrop) focusBackdrop.hidden = !(isOverlay && !state.sidebarCollapsed);
+  sash.hidden = state.sidebarCollapsed || (state.isNarrow && !isOverlay);
+  document.documentElement.style.setProperty('--sk-overlay-sidebar-w', `${state.sidebarWidth}px`);
+  sidebar.style.width = state.isNarrow || isOverlay ? '' : `${state.sidebarWidth}px`;
 }
 
 let lastRenderedSidebarView = null;
+
+function triggerEnter(el) {
+  if (!el) return;
+  el.classList.remove('is-entering');
+  void el.offsetWidth;
+  el.classList.add('is-entering');
+}
 
 function renderSidebar() {
   const titleEl = $('sidebarTitle');
@@ -4816,9 +5043,9 @@ function renderSidebar() {
   bodyEl.onclick = null;
   bodyEl.dataset.scrollScope = `side:${state.activeView}`;
   if (switchedView) {
-    bodyEl.classList.remove('is-entering');
-    void bodyEl.offsetWidth;
-    bodyEl.classList.add('is-entering');
+    triggerEnter(titleEl);
+    triggerEnter(actionsEl);
+    triggerEnter(bodyEl);
   }
 
   if (state.activeView === 'explorer') {
@@ -5686,13 +5913,32 @@ function getAttachButtonLabel(activeTab) {
   return lo === hi ? `Attach L${lo}` : `Attach L${lo}–${hi}`;
 }
 
+const NARROW_BACK_LABELS = {
+  explorer: 'Files',
+  search: 'Search',
+  git: 'Git',
+  vpn: 'VPN',
+  hosts: 'Hosts',
+  api: 'API',
+  db: 'DB',
+  services: 'Services',
+};
+
+let knownTabKeys = new Set();
+let lastTabsActiveKey = null;
+
 function renderTabs() {
   normalizeGroups(state);
   const tabsBar = $('tabsBar');
-  const backBtn = `<button type="button" class="tab-item narrow-back-btn" id="narrowBackBtn" title="Back to Sidebar">← Files</button>`;
+  const groupTabs = tabsInGroup(state);
+  const activeChanged = lastTabsActiveKey !== null && lastTabsActiveKey !== state.activeTabKey;
+  lastTabsActiveKey = state.activeTabKey;
+  const canAnimateNewTab = knownTabKeys.size > 0;
+  const backLabel = NARROW_BACK_LABELS[state.activeView] || 'Sidebar';
+  const backBtn = `<button type="button" class="tab-item narrow-back-btn" id="narrowBackBtn" title="Back to ${esc(backLabel)}" aria-label="Back to ${esc(backLabel)}">← ${esc(backLabel)}</button>`;
   tabsBar.innerHTML =
     backBtn +
-    tabsInGroup(state)
+    groupTabs
       .map((t) => {
         const ext = t.relPath.includes('.') ? `.${t.relPath.split('.').pop().toLowerCase()}` : '';
         const apiMethod = t.kind === 'api' ? String(t.api?.request?.method || t.restoredMethod || 'GET').toUpperCase() : '';
@@ -5792,8 +6038,11 @@ function renderTabs() {
         const actionBtnHtml = t.pinned
           ? `<button type="button" class="tab-close tab-pin" data-unpin-tab="${esc(t.key)}" title="Unpin Tab" aria-label="Unpin ${esc(t.name)}">${ci('pinned')}</button>`
           : `<button type="button" class="tab-close" data-close-tab="${esc(t.key)}" title="${isDirty ? 'Unsaved changes • Click to close' : 'Close (⌃W)'}" aria-label="Close ${esc(t.name)}">${ICONS.dismiss}</button>`;
+        const isTabActive = t.key === state.activeTabKey;
+        const isTabNew = canAnimateNewTab && !knownTabKeys.has(t.key);
+        const isTabActivating = isTabActive && activeChanged;
         return `
-        <div class="tab-item ${t.key === state.activeTabKey ? 'active' : ''} ${isDirty ? 'is-dirty' : ''} ${t.pinned ? 'is-pinned' : ''} ${t.preview ? 'is-preview' : ''} ${tabGitCls}" draggable="true" data-tab-key="${esc(t.key)}" role="tab" aria-selected="${t.key === state.activeTabKey}" title="${esc(tabTip + (t.pinned ? ' • Pinned' : '') + (isDirty ? ' • Modified' : ''))}">
+        <div class="tab-item ${isTabActive ? 'active' : ''} ${isTabActivating ? 'is-tab-activating' : ''} ${isTabNew ? 'is-tab-entering' : ''} ${isDirty ? 'is-dirty' : ''} ${t.pinned ? 'is-pinned' : ''} ${t.preview ? 'is-preview' : ''} ${tabGitCls}" draggable="true" data-tab-key="${esc(t.key)}" role="tab" aria-selected="${isTabActive}" tabindex="${isTabActive ? '0' : '-1'}" title="${esc(tabTip + (t.pinned ? ' • Pinned' : '') + (isDirty ? ' • Modified' : ''))}">
           <span class="tree-icon">${iconHtml}</span>
           <span class="tab-label">${esc(t.name)}</span>
           ${badgeHtml}
@@ -5802,6 +6051,7 @@ function renderTabs() {
         </div>`;
       })
       .join('');
+  knownTabKeys = new Set(groupTabs.map((t) => t.key));
 
   const backEl = $('narrowBackBtn');
   if (backEl) {
@@ -5875,6 +6125,21 @@ function renderTabs() {
       e.preventDefault();
     }
   };
+  wireTabBarKeys(tabsBar, {
+    onActivate: async (key) => {
+      state.activeTabKey = key;
+      const tab = state.tabs.find((t) => t.key === state.activeTabKey);
+      if (tab?.stale) {
+        renderViewer();
+        await reloadTabData(tab);
+        if (state.activeTabKey !== tab.key) return;
+      }
+      renderViewer();
+      renderStatusBar();
+      scheduleUiSessionSave();
+    },
+    onClose: (key) => closeTab(key),
+  });
   tabsBar.querySelector('.tab-item.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
@@ -5884,6 +6149,16 @@ function renderBreadcrumbs(activeTab) {
       ? ['Sidekick', 'Settings']
       : activeTab.kind === 'system'
       ? ['Sidekick', 'Usage']
+      : activeTab.kind === 'services'
+      ? [
+          'Sidekick',
+          'Services Workbench',
+          servicesCtrl.getState().workbench.mode === 'map'
+            ? 'Runtime Map'
+            : servicesCtrl.getState().workbench.mode === 'ports'
+              ? 'Port Radar'
+              : 'Stack',
+        ]
       : activeTab.kind === 'terminals'
       ? ['Sidekick', 'Terminal Sessions']
       : activeTab.kind === 'ssh'
@@ -5910,7 +6185,9 @@ function renderBreadcrumbs(activeTab) {
             ? [activeTab.workspaceName || 'git', activeTab.relPath]
             : activeTab.untitled
               ? [activeTab.name, 'Unsaved']
-              : state.roots.length > 1 && activeTab.workspaceName
+              : activeTab.virtual
+                ? [activeTab.workspaceName || 'Git', activeTab.name]
+                : state.roots.length > 1 && activeTab.workspaceName
                 ? [activeTab.workspaceName, ...activeTab.relPath.split('/')]
                 : activeTab.relPath.split('/');
 
@@ -5926,6 +6203,7 @@ function renderBreadcrumbs(activeTab) {
   if (
     activeTab.kind === 'settings' ||
     activeTab.kind === 'system' ||
+    activeTab.kind === 'services' ||
     activeTab.kind === 'terminals' ||
     activeTab.kind === 'vpn' ||
     activeTab.kind === 'api' ||
@@ -6046,10 +6324,10 @@ function renderBreadcrumbs(activeTab) {
   if (activeTab.kind === 'file' && !activeTab.untitled && activeTab.workspace && activeTab.relPath) {
     actions.push(`<button type="button" class="action-chip editor-action" id="btnOpenDefaultApp" title="Open in Default Application" aria-label="Open in Default Application">${ci('link-external')}</button>`);
   }
-  if (state.hostCaps?.updateModelContext && activeTab.data && !activeTab.untitled) {
+  if (state.hostCaps?.updateModelContext && activeTab.data && !activeTab.untitled && !activeTab.virtual) {
     actions.push(`<button type="button" class="action-chip editor-action" id="btnAttachChat" title="${esc(getAttachButtonLabel(activeTab))} (⇧⌘A)" aria-label="${esc(getAttachButtonLabel(activeTab))}">${ci('attach')}</button>`);
   }
-  if (!activeTab.untitled) {
+  if (!activeTab.untitled && !activeTab.virtual) {
     actions.push(
       `<button type="button" class="action-chip editor-action" id="btnCopyPath" title="${activeTab.kind === 'commit' ? 'Copy Commit Hash (⌥⌘C)' : 'Copy Path (⌥⌘C)'}" aria-label="${activeTab.kind === 'commit' ? 'Copy Commit Hash' : 'Copy Path'}">${ci('copy')}</button>`,
     );
@@ -6364,6 +6642,8 @@ const VIEWER_MODE_BY_KIND = {
   'db-query': 'db-mode',
 };
 
+let lastRenderedViewerTabKey = null;
+
 function renderViewer() {
   if (syncSidebarForActiveTab(state, sidebarTabSync)) {
     renderActivityBar();
@@ -6407,6 +6687,7 @@ function renderViewer() {
   body.onclick = null;
   body.ondragstart = null;
   if (!activeTab) {
+    lastRenderedViewerTabKey = null;
     body.classList.remove(...VIEWER_MODES);
     delete body.dataset.scrollScope;
     tabsBar.hidden = true;
@@ -6446,6 +6727,9 @@ function renderViewer() {
   renderBreadcrumbs(activeTab);
 
   notice.hidden = true;
+  const switchedViewerTab = lastRenderedViewerTabKey !== null && lastRenderedViewerTabKey !== activeTab.key;
+  lastRenderedViewerTabKey = activeTab.key;
+  if (switchedViewerTab) triggerEnter(body);
   const keepMode = VIEWER_MODE_BY_KIND[activeTab.kind];
   body.classList.remove(...VIEWER_MODES.filter((mode) => mode !== keepMode));
   if (keepMode) body.classList.add(keepMode);
@@ -6457,6 +6741,10 @@ function renderViewer() {
   }
   if (activeTab.kind === 'system') {
     systemMonitor.renderTabBody(activeTab, body);
+    return;
+  }
+  if (activeTab.kind === 'services') {
+    servicesCtrl.renderWorkbenchBody(activeTab, body);
     return;
   }
   if (activeTab.kind === 'terminals') {
@@ -6660,6 +6948,12 @@ function renderStatusBar() {
           ? ` · ${tab.api.response.status}`
           : '';
     $('statusFileInfo').textContent = `API · ${m}${st}`;
+  } else if (tab?.kind === 'services') {
+    const s = servicesCtrl.getState();
+    const runN = [...s.runs.values()].filter((r) => r.running).length;
+    const projPorts = s.ports.filter((p) => p.scope === 'project').length;
+    const upDocker = s.containers.filter((c) => c.running).length;
+    $('statusFileInfo').textContent = `Services · ${runN} running · ${projPorts} project port(s) · ${upDocker}/${s.containers.length} containers`;
   } else if (tab?.kind === 'vpn') {
     const v = vpnCtrl.getState();
     const cur = v.tunnels.find((t) => t.id === tab.vpnId);
@@ -6757,7 +7051,8 @@ function activateSidebarView(targetView, { toggleIfActive = false } = {}) {
     const v = vpnCtrl.getState();
     if (v.loaded && !v.supported) return;
   }
-  if (state.isNarrow) {
+  const overlay = isSidebarOverlay();
+  if (state.isNarrow && !overlay) {
     if (!toggleIfActive || state.narrowMode === 'viewer' || state.activeView !== targetView) {
       state.activeView = targetView;
       state.sidebarCollapsed = false;
@@ -6767,9 +7062,19 @@ function activateSidebarView(targetView, { toggleIfActive = false } = {}) {
     }
   } else if (toggleIfActive && state.activeView === targetView && !state.sidebarCollapsed) {
     state.sidebarCollapsed = true;
+    autoCollapsedForNarrow = false;
+    if (state.isNarrow) {
+      state.narrowMode = 'viewer';
+      lastAppliedNarrowMode = 'viewer';
+    }
   } else {
     state.activeView = targetView;
     state.sidebarCollapsed = false;
+    autoCollapsedForNarrow = false;
+    if (state.isNarrow) {
+      state.narrowMode = 'sidebar';
+      lastAppliedNarrowMode = 'sidebar';
+    }
   }
   renderAll();
   if (state.activeView === 'vpn' && !state.sidebarCollapsed) {
@@ -6809,12 +7114,18 @@ function openCommandPalette(initialQuery = '') {
     actions: {
       showView: (view) => activateSidebarView(view),
       toggleSidebar: () => {
-        if (state.isNarrow) {
+        const overlay = isSidebarOverlay();
+        if (state.isNarrow && !overlay) {
           if (state.tabs.length > 0) {
             state.narrowMode = state.narrowMode === 'sidebar' ? 'viewer' : 'sidebar';
           }
         } else {
           state.sidebarCollapsed = !state.sidebarCollapsed;
+          autoCollapsedForNarrow = false;
+          if (state.isNarrow) {
+            state.narrowMode = state.sidebarCollapsed ? 'viewer' : 'sidebar';
+            lastAppliedNarrowMode = state.narrowMode;
+          }
         }
         renderAll();
       },
@@ -6907,9 +7218,25 @@ function openCommandPalette(initialQuery = '') {
       newTerminal: () => terminalCtrl.openTerminal({ kind: 'local', forceNew: true }),
       monitorTerminals: () => termMonitorCtrl.openTerminalMonitorTab(),
       openUsage: () => systemMonitor.openTab(),
+      openServicesWorkbench: () => openServicesWorkbenchTab(),
       openSettings: () => settingsCtrl.openSettingsTab(),
       setTheme: (theme) => settingsCtrl.updateSetting('theme', theme),
-      setLayout: (layout) => settingsCtrl.updateSetting('workbenchLayout', layout),
+      setLayout: (layout) => {
+        if (layout === 'focus' && settingsCtrl.getSettings().sidebarMode === 'docked') {
+          settingsCtrl.updateSetting('sidebarMode', 'auto');
+        }
+        settingsCtrl.updateSetting('workbenchLayout', layout);
+      },
+      setSidebarMode: (mode) => {
+        if (mode === 'docked' && settingsCtrl.getSettings().workbenchLayout === 'focus') {
+          settingsCtrl.updateSetting('workbenchLayout', 'compact');
+        }
+        settingsCtrl.updateSetting('sidebarMode', mode);
+        if (mode === 'docked' && state.sidebarCollapsed) {
+          state.sidebarCollapsed = false;
+          renderAll();
+        }
+      },
       setSidebarSide: (side) => settingsCtrl.updateSetting('sidebarSide', side),
       setTerminalPosition: (pos) => settingsCtrl.updateSetting('terminalPosition', pos),
       checkUpdates: () => checkForUpdates({ force: true, silent: false }),
@@ -7464,8 +7791,13 @@ function wireEvents() {
   }
   if ($('focusBackdrop')) {
     $('focusBackdrop').onclick = () => {
-      if (document.documentElement.dataset.layout === 'focus' && !state.isNarrow && !state.sidebarCollapsed) {
+      if (isSidebarOverlay() && !state.sidebarCollapsed) {
         state.sidebarCollapsed = true;
+        autoCollapsedForNarrow = false;
+        if (state.isNarrow) {
+          state.narrowMode = 'viewer';
+          lastAppliedNarrowMode = 'viewer';
+        }
         renderAll();
       }
     };
@@ -7475,6 +7807,9 @@ function wireEvents() {
     $('btnLayoutSwitch').onclick = () => {
       const cur = settingsCtrl.getSettings().workbenchLayout || 'classic';
       const next = order[(order.indexOf(cur) + 1) % order.length];
+      if (next === 'focus' && settingsCtrl.getSettings().sidebarMode === 'docked') {
+        settingsCtrl.updateSetting('sidebarMode', 'auto');
+      }
       settingsCtrl.updateSetting('workbenchLayout', next);
       const label = WORKBENCH_LAYOUT_CHOICES.find((x) => x.value === next)?.label || next;
       showToast(`Layout: ${label}`);
@@ -7485,8 +7820,29 @@ function wireEvents() {
       const s = settingsCtrl.getSettings();
       const items = WORKBENCH_LAYOUT_CHOICES.map((opt) => ({
         label: `${s.workbenchLayout === opt.value ? '✓ ' : '   '}${opt.label}`,
-        onClick: () => settingsCtrl.updateSetting('workbenchLayout', opt.value),
+        onClick: () => {
+          if (opt.value === 'focus' && s.sidebarMode === 'docked') {
+            settingsCtrl.updateSetting('sidebarMode', 'auto');
+          }
+          settingsCtrl.updateSetting('workbenchLayout', opt.value);
+        },
       }));
+      items.push({ sep: true });
+      for (const m of SIDEBAR_MODE_CHOICES) {
+        items.push({
+          label: `${(s.sidebarMode || 'auto') === m.value ? '✓ ' : '   '}Sidebar: ${m.label}`,
+          onClick: () => {
+            if (m.value === 'docked' && s.workbenchLayout === 'focus') {
+              settingsCtrl.updateSetting('workbenchLayout', 'compact');
+            }
+            settingsCtrl.updateSetting('sidebarMode', m.value);
+            if (m.value === 'docked' && state.sidebarCollapsed) {
+              state.sidebarCollapsed = false;
+              renderAll();
+            }
+          },
+        });
+      }
       items.push({ sep: true });
       items.push({
         label: s.sidebarSide === 'left' ? 'Move Sidebar to Right' : 'Move Sidebar to Left',
@@ -7531,13 +7887,24 @@ function wireEvents() {
 
   wireSashDrag($('resizeSash'), {
     move: (e) => {
-      const layout = document.documentElement.dataset.layout || 'classic';
       const side = document.documentElement.dataset.sidebarSide || 'right';
-      const activityWidth = layout === 'classic' ? 46 : 0;
-      const rawWidth = side === 'left' ? e.clientX - activityWidth : window.innerWidth - e.clientX - activityWidth;
-      const nextWidth = Math.max(200, Math.min(560, rawWidth));
+      const isOverlay = document.documentElement.dataset.sidebarOverlay === '1';
+      const wbRect = $('workbenchContent')?.getBoundingClientRect();
+      const rawWidth = wbRect
+        ? side === 'left'
+          ? e.clientX - wbRect.left
+          : wbRect.right - e.clientX
+        : window.innerWidth - e.clientX;
+      const minW = state.isNarrow && isOverlay ? 180 : 200;
+      const maxW = isOverlay
+        ? Math.max(minW, Math.min(560, Math.floor((wbRect?.width || window.innerWidth) - 24)))
+        : 560;
+      const nextWidth = Math.max(minW, Math.min(maxW, Math.round(rawWidth)));
       state.sidebarWidth = nextWidth;
-      $('sidebar').style.width = `${nextWidth}px`;
+      document.documentElement.style.setProperty('--sk-overlay-sidebar-w', `${nextWidth}px`);
+      if (!isOverlay && !state.isNarrow) {
+        $('sidebar').style.width = `${nextWidth}px`;
+      }
       document.querySelectorAll('.scm-msg-input').forEach(autoGrowTextarea);
     },
     end: () => scheduleUiSessionSave(),
@@ -7546,6 +7913,14 @@ function wireEvents() {
   $('paletteClose').onclick = closePalette;
   $('paletteBackdrop').onclick = (e) => {
     if (e.target === $('paletteBackdrop')) closePalette();
+  };
+  $('paletteBackdrop').onkeydown = (e) => {
+    if (e.key === 'Tab') {
+      trapDialogTab($('paletteBackdrop').querySelector('.palette-box'), e);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closePalette();
+    }
   };
   $('paletteInput').oninput = () => {
     if (state.paletteMode === 'commands') {
@@ -7940,11 +8315,15 @@ function wireEvents() {
       if (dbCtrl.hasInlinePanel()) dbCtrl.closeInlinePanel();
       if (
         !hadPalette &&
-        document.documentElement.dataset.layout === 'focus' &&
-        !state.isNarrow &&
+        isSidebarOverlay() &&
         !state.sidebarCollapsed
       ) {
         state.sidebarCollapsed = true;
+        autoCollapsedForNarrow = false;
+        if (state.isNarrow) {
+          state.narrowMode = 'viewer';
+          lastAppliedNarrowMode = 'viewer';
+        }
         renderAll();
       }
     }

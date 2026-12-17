@@ -1,5 +1,7 @@
 import { esc } from '../highlight.mjs';
-import { API_FOLLOW_REDIRECTS_DEFAULT, API_LIMIT_SPECS } from '../api_limits.mjs';
+import { API_FOLLOW_REDIRECTS_DEFAULT, API_LIMIT_SPECS, API_VERIFY_TLS_DEFAULT } from '../api_limits.mjs';
+import { DB_LIMIT_SPECS } from '../db_limits.mjs';
+import { FILE_LIMIT_SPECS } from '../file_limits.mjs';
 
 export const SETTINGS_STORAGE_KEY = 'sidekick:settings';
 export const WORD_WRAP_STORAGE_KEY = 'sidekick:wordWrap';
@@ -7,6 +9,7 @@ export const WORD_WRAP_STORAGE_KEY = 'sidekick:wordWrap';
 export const DEFAULT_SETTINGS = Object.freeze({
   theme: 'auto',
   workbenchLayout: 'classic',
+  sidebarMode: 'auto',
   sidebarSide: 'right',
   terminalPosition: 'bottom',
   privacyMode: true,
@@ -49,6 +52,16 @@ export const DEFAULT_SETTINGS = Object.freeze({
   apiTimeoutSeconds: API_LIMIT_SPECS.apiTimeoutSeconds.def,
   apiResponsePreviewKb: API_LIMIT_SPECS.apiResponsePreviewKb.def,
   apiFollowRedirects: API_FOLLOW_REDIRECTS_DEFAULT,
+  apiVerifyTls: API_VERIFY_TLS_DEFAULT,
+  dbStatementTimeoutSeconds: DB_LIMIT_SPECS.dbStatementTimeoutSeconds.def,
+  dbConnectTimeoutSeconds: DB_LIMIT_SPECS.dbConnectTimeoutSeconds.def,
+  dbIdleDisconnectMinutes: DB_LIMIT_SPECS.dbIdleDisconnectMinutes.def,
+  dbMaxCellChars: DB_LIMIT_SPECS.dbMaxCellChars.def,
+  filePdfMaxMb: FILE_LIMIT_SPECS.filePdfMaxMb.def,
+  fileDocxMaxMb: FILE_LIMIT_SPECS.fileDocxMaxMb.def,
+  fileXlsxMaxMb: FILE_LIMIT_SPECS.fileXlsxMaxMb.def,
+  fileSftpEditMb: FILE_LIMIT_SPECS.fileSftpEditMb.def,
+  fileImagePreviewKb: FILE_LIMIT_SPECS.fileImagePreviewKb.def,
   // 2: editor matches Antigravity IDE (Monaco); the old 13.5px default moves to 12px once
   // 3: terminal matches the IDE's integrated terminal; the old 12.5px default moves to 12px once
   settingsVersion: 3,
@@ -414,6 +427,12 @@ export const WORKBENCH_LAYOUT_CHOICES = Object.freeze([
   { value: 'focus', label: 'Focus Drawer (100% Canvas + Overlay)' },
 ]);
 
+export const SIDEBAR_MODE_CHOICES = Object.freeze([
+  { value: 'auto', label: 'Auto (Overlay When Narrow)' },
+  { value: 'docked', label: 'Docked (Non-Overlay)' },
+  { value: 'overlay', label: 'Overlay (Slide-Over Drawer)' },
+]);
+
 export const SIDEBAR_SIDE_CHOICES = Object.freeze([
   { value: 'right', label: 'Right' },
   { value: 'left', label: 'Left' },
@@ -548,6 +567,13 @@ export const SETTINGS_SCHEMA = [
         description: 'Compact moves the navigation rail to a 34px top bar; Focus gives full-width canvas with slide-over sidebar.',
         type: 'select',
         options: WORKBENCH_LAYOUT_CHOICES,
+      },
+      {
+        key: 'sidebarMode',
+        label: 'Sidebar Behavior',
+        description: 'Keep sidebar docked side-by-side, float as an overlay drawer, or auto-switch to overlay when the panel is narrow.',
+        type: 'select',
+        options: SIDEBAR_MODE_CHOICES,
       },
       {
         key: 'sidebarSide',
@@ -825,6 +851,13 @@ export const SETTINGS_SCHEMA = [
         description: 'Follow 3xx redirects automatically when you send a request. Agent requests never follow redirects.',
         type: 'toggle',
       },
+      {
+        key: 'apiVerifyTls',
+        label: 'Verify TLS Certificates',
+        description:
+          'Turn off only for local or staging servers with a self-signed certificate. Applies to requests you send yourself; agent requests always verify.',
+        type: 'toggle',
+      },
     ],
   },
   {
@@ -838,6 +871,84 @@ export const SETTINGS_SCHEMA = [
         type: 'select',
         numeric: true,
         options: [50, 100, 200, 500].map((n) => ({ value: String(n), label: `${n} rows` })),
+      },
+      {
+        key: 'dbStatementTimeoutSeconds',
+        label: 'Query Timeout',
+        description: 'How long a query may run before it is cancelled (PostgreSQL and MongoDB). Raise it for slow reports.',
+        type: 'number',
+        unit: 's',
+        ...DB_LIMIT_SPECS.dbStatementTimeoutSeconds,
+      },
+      {
+        key: 'dbConnectTimeoutSeconds',
+        label: 'Connect Timeout',
+        description: 'How long to wait for a connection, SSH tunnel included, before giving up. Raise it for slow VPN or remote hosts.',
+        type: 'number',
+        unit: 's',
+        ...DB_LIMIT_SPECS.dbConnectTimeoutSeconds,
+      },
+      {
+        key: 'dbIdleDisconnectMinutes',
+        label: 'Idle Disconnect',
+        description: 'Close an unused connection after this many minutes. It reconnects on the next query.',
+        type: 'number',
+        unit: 'min',
+        ...DB_LIMIT_SPECS.dbIdleDisconnectMinutes,
+      },
+      {
+        key: 'dbMaxCellChars',
+        label: 'Max Cell Length',
+        description: 'Longer text and JSON values are cut off in result grids and marked as clipped.',
+        type: 'number',
+        unit: 'chars',
+        ...DB_LIMIT_SPECS.dbMaxCellChars,
+      },
+    ],
+  },
+  {
+    id: 'files',
+    title: 'Files & Preview',
+    items: [
+      {
+        key: 'filePdfMaxMb',
+        label: 'PDF Preview Limit',
+        description: 'Largest PDF opened in the built-in viewer.',
+        type: 'number',
+        unit: 'MB',
+        ...FILE_LIMIT_SPECS.filePdfMaxMb,
+      },
+      {
+        key: 'fileDocxMaxMb',
+        label: 'Word Preview Limit',
+        description: 'Largest .docx opened in the built-in viewer.',
+        type: 'number',
+        unit: 'MB',
+        ...FILE_LIMIT_SPECS.fileDocxMaxMb,
+      },
+      {
+        key: 'fileXlsxMaxMb',
+        label: 'Spreadsheet Preview Limit',
+        description: 'Largest .xlsx opened in the built-in viewer.',
+        type: 'number',
+        unit: 'MB',
+        ...FILE_LIMIT_SPECS.fileXlsxMaxMb,
+      },
+      {
+        key: 'fileSftpEditMb',
+        label: 'Remote Edit Limit',
+        description: 'Largest remote (SFTP) file that can be opened and saved in the editor. Larger files can still be downloaded.',
+        type: 'number',
+        unit: 'MB',
+        ...FILE_LIMIT_SPECS.fileSftpEditMb,
+      },
+      {
+        key: 'fileImagePreviewKb',
+        label: 'Image Preview Limit',
+        description: 'Largest image shown inline. It travels through a 1 MiB channel, which sets the maximum.',
+        type: 'number',
+        unit: 'KB',
+        ...FILE_LIMIT_SPECS.fileImagePreviewKb,
       },
     ],
   },

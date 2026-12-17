@@ -3505,7 +3505,16 @@ textarea {
   background: var(--sk-hover);
 }
 
-.host-card-main,
+.host-card-main {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+}
+
 .snippet-card-main {
   flex: 1;
   min-width: 0;
@@ -3515,10 +3524,38 @@ textarea {
   gap: 4px;
 }
 
+.host-card-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hosts-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--sk-text-muted);
+}
+
+.hosts-dot.is-live {
+  background: var(--sk-git-added);
+}
+
+.hosts-dot.is-connecting {
+  background: var(--sk-warning-fg);
+}
+
+.hosts-dot.is-error {
+  background: var(--sk-git-deleted);
+}
+
 .host-card-title {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   font-size: 12.5px;
   font-weight: 500;
@@ -3544,7 +3581,7 @@ textarea {
 
 .host-meta-tag {
   font-family: var(--sk-font-sans);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 15px;
   color: var(--sk-text-muted);
   border: 1px solid var(--sk-border-strong);
@@ -3618,6 +3655,58 @@ textarea {
 .hosts-quick-row .btn-sm {
   height: 28px;
   flex-shrink: 0;
+}
+
+.hosts-subtabs {
+  display: grid;
+  grid-template-columns: 36px 1fr 1.15fr 1fr;
+  gap: 2px;
+  padding: 2px;
+  background: var(--sk-editor-bg);
+  border: 1px solid var(--sk-border);
+  border-radius: 5px;
+}
+
+.hosts-subtabs > button {
+  height: 24px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--sk-text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.hosts-subtabs > button:hover {
+  color: var(--sk-text-bright);
+  background: var(--sk-hover);
+}
+
+.hosts-subtabs > button.is-active {
+  background: var(--sk-hover);
+  color: var(--sk-text-bright);
+  font-weight: 600;
+}
+
+.hosts-tunnel-group {
+  border-bottom: 1px solid var(--sk-border);
+  padding: 8px 10px;
+}
+
+.hosts-tunnel-host {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sk-text-bright);
+  margin-bottom: 4px;
 }
 
 .hosts-form {
@@ -3743,6 +3832,7 @@ textarea {
   min-width: 0;
   min-height: 0;
   position: relative;
+  container-type: inline-size;
 }
 
 .sftp-pane:first-child {
@@ -4060,6 +4150,29 @@ textarea {
   width: 84px;
   text-align: right !important;
   padding-right: 8px !important;
+}
+
+@container (max-width: 480px) {
+  .sftp-th-date,
+  .sftp-col-date {
+    display: none;
+  }
+}
+
+@container (max-width: 360px) {
+  .sftp-th-size {
+    width: 60px;
+  }
+  .sftp-th-acts {
+    width: 72px;
+  }
+}
+
+@container (max-width: 280px) {
+  .sftp-th-size,
+  .sftp-col-size {
+    display: none;
+  }
 }
 
 .sftp-list-body {

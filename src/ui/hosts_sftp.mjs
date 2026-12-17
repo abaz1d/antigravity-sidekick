@@ -1,10 +1,12 @@
 import { esc } from '../highlight.mjs';
 import { copyTextReliable, formatHostSshConfig } from './terminal_copy.mjs';
+import { fileLimits, formatMb } from '../file_limits.mjs';
 import { ci } from './codicons.mjs';
 import { createSshAdminPanels } from './ssh_admin.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
 
 function splitTags(text) {
+  if (Array.isArray(text)) return text.map((t) => String(t || '').trim()).filter(Boolean);
   return String(text || '')
     .split(',')
     .map((t) => t.trim())
@@ -322,6 +324,7 @@ export function createHostsAndSftpController({
   getLiveTerminalCount,
   openSftpTabInWorkbench,
   openRemoteFile,
+  getHostSessionStates,
   rerenderSidebar,
   rerenderViewer,
 }) {
@@ -342,12 +345,16 @@ export function createHostsAndSftpController({
     sshKeys: [],
     keychainAvailable: true,
     query: '',
+    sidebarTab: 'all', // 'all' | 'hosts' | 'tunnels' | 'snippets'
     collapsedGroups: loadCollapsedGroups(),
     panelMode: null, // 'add' | 'edit' | 'import' | 'snippet_add' | 'snippet_edit' | 'known' | 'keys' | null
     editingHost: null,
     editingSnippet: null,
     formError: null,
     formBusy: false,
+    formTesting: false,
+    formTestResult: null, // { ok: boolean, message: string } | null
+    showFormPassword: false,
     importFormat: 'ssh_config',
     importText: '',
     confirmDeleteHost: null, // { id, label }
@@ -430,11 +437,13 @@ export function createHostsAndSftpController({
     };
   }
 
-  async function loadHosts({ force = false } = {}) {
+  async function loadHosts({ force = false, silent = false } = {}) {
     if (hostState.loading || (hostState.loaded && !force)) return;
-    hostState.loading = true;
-    hostState.error = null;
-    rerenderSidebar();
+    if (!silent) {
+      hostState.loading = true;
+      hostState.error = null;
+      rerenderSidebar();
+    }
     try {
       const res = await callTool('sidekick_ssh_hosts', { action: 'list' });
       hostState.hosts = res.hosts || [];
@@ -444,10 +453,10 @@ export function createHostsAndSftpController({
       hostState.loaded = true;
       await loadTunnels();
     } catch (err) {
-      hostState.error = err.message;
+      if (!silent) hostState.error = err.message;
     } finally {
       hostState.loading = false;
-      rerenderSidebar();
+      if (!silent || hostState.panelMode === null) rerenderSidebar();
     }
   }
 
@@ -473,6 +482,8 @@ export function createHostsAndSftpController({
           sessionLog: Boolean(prefill.sessionLog),
           autoReconnect: prefill.autoReconnect !== false,
           hasPassword: Boolean(prefill.hasPassword),
+          password: '',
+          clearPassword: false,
         }
       : {
           id: null,
@@ -493,8 +504,13 @@ export function createHostsAndSftpController({
           sessionLog: false,
           autoReconnect: true,
           hasPassword: false,
+          password: '',
+          clearPassword: false,
         };
     hostState.formError = null;
+    hostState.formTesting = false;
+    hostState.formTestResult = null;
+    hostState.showFormPassword = false;
     hostState.confirmDeleteHost = null;
     rerenderSidebar();
   }
@@ -554,6 +570,9 @@ export function createHostsAndSftpController({
   function openImportPanel() {
     hostState.panelMode = hostState.panelMode === 'import' ? null : 'import';
     hostState.formError = null;
+    hostState.formTesting = false;
+    hostState.formTestResult = null;
+    hostState.showFormPassword = false;
     hostState.confirmDeleteHost = null;
     rerenderSidebar();
   }
@@ -579,6 +598,9 @@ export function createHostsAndSftpController({
     hostState.editingHost = null;
     hostState.editingSnippet = null;
     hostState.formError = null;
+    hostState.formTesting = false;
+    hostState.formTestResult = null;
+    hostState.showFormPassword = false;
     rerenderSidebar();
   }
 
@@ -678,8 +700,9 @@ export function createHostsAndSftpController({
     const hostGroupOpts = collectGroupPaths(hostState.hosts)
       .map((g) => `<option value="${esc(g)}"></option>`)
       .join('');
+    const busy = hostState.formBusy || hostState.formTesting;
     return `
-      <form id="hostForm" class="hosts-form" novalidate>
+      <form id="hostForm" class="hosts-form db-conn-form" novalidate>
         <div class="hosts-form-title">
           <span>${isEdit ? 'Edit SSH Host' : 'New SSH Host'}</span>
           <button type="button" class="icon-btn" id="hostFormCancelTop" title="Close Form (Esc)" aria-label="Close Form">${ICONS.clear}</button>
@@ -745,7 +768,7 @@ export function createHostsAndSftpController({
           </div>
           <div class="hosts-field">
             <label for="hfJump" title="ProxyJump">Jump host</label>
-            <div class="input-wrap"><input id="hfJump" class="sk-sensitive" type="text" placeholder="bastion or user@host:port" value="${esc(h.proxyJump)}" autocomplete="off" spellcheck="false" /></div>
+            <div class="input-wrap"><input id="hfJump" class="sk-sensitive" type="text" placeholder="bastion / user@host" value="${esc(h.proxyJump)}" autocomplete="off" spellcheck="false" /></div>
           </div>
         </div>
         <div class="hosts-field">
@@ -805,19 +828,28 @@ export function createHostsAndSftpController({
             ? `
         <div class="hosts-field">
           <label for="hfPassword">Password (OS Credential Store${h.hasPassword ? ', saved' : ', optional'})</label>
-          <div class="input-wrap"><input id="hfPassword" type="password" placeholder="${h.hasPassword ? 'Leave blank to keep saved password' : 'Stored in OS credential store'}" autocomplete="new-password" /></div>
+          <div class="db-password-wrap">
+            <input id="hfPassword" type="${hostState.showFormPassword ? 'text' : 'password'}" value="${esc(h.password || '')}" placeholder="${h.hasPassword ? 'Leave blank to keep saved password' : 'Stored in OS credential store'}" autocomplete="new-password" />
+            <button type="button" class="db-password-toggle" id="btnHostTogglePassword" title="${hostState.showFormPassword ? 'Hide password' : 'Show password'}" aria-label="${hostState.showFormPassword ? 'Hide password' : 'Show password'}" aria-pressed="${hostState.showFormPassword ? 'true' : 'false'}">${hostState.showFormPassword ? HOST_ICONS.eyeClosed : HOST_ICONS.eye}</button>
+          </div>
+          ${
+            isEdit && h.hasPassword
+              ? `<div class="db-check-row" style="padding-top:4px"><label class="db-checkbox"><input id="hfClearPassword" type="checkbox" ${h.clearPassword ? 'checked' : ''} /> Clear saved password</label></div>`
+              : ''
+          }
         </div>`
             : `<div class="hosts-hint" role="status">Saved passwords unavailable: install <code>libsecret-tools</code> (<code>secret-tool</code>) on Linux.</div>`
         }
+        ${
+          hostState.formTestResult
+            ? `<div class="db-form-test-status ${hostState.formTestResult.ok ? 'is-ok' : 'is-error'}" role="status">${esc(hostState.formTestResult.message)}</div>`
+            : ''
+        }
         ${hostState.formError ? `<div class="hosts-error" role="alert">${esc(hostState.formError)}</div>` : ''}
         <div class="hosts-form-actions">
-          <button type="submit" class="btn-sm primary" ${hostState.formBusy ? 'disabled' : ''}>${hostState.formBusy ? 'Saving…' : 'Save Host'}</button>
-          <button type="button" class="btn-sm secondary" id="hostFormCancel">Cancel</button>
-          ${
-            isEdit && h.hasPassword
-              ? '<button type="button" class="btn-sm secondary" id="hostClearPw" style="margin-left:auto">Clear Password</button>'
-              : ''
-          }
+          <button type="submit" class="btn-sm primary" ${busy ? 'disabled' : ''}>${hostState.formBusy ? 'Saving…' : 'Save Host'}</button>
+          <button type="button" class="btn-sm secondary" id="btnHostTestForm" ${busy ? 'disabled' : ''}>${hostState.formTesting ? 'Testing…' : 'Test Connection'}</button>
+          <button type="button" class="btn-sm secondary" id="hostFormCancel" ${busy ? 'disabled' : ''}>Cancel</button>
         </div>
       </form>
     `;
@@ -950,18 +982,37 @@ export function createHostsAndSftpController({
             })
             .join('')
         : '';
+      const sess = getHostSessionStates?.()?.get(h.id) || null;
+      const isLiveSess = sess?.state === 'connected';
+      const isErrSess = sess?.state === 'failed';
+      const isConnSess = sess?.state === 'connecting';
+      const dotCls =
+        isLiveSess || activeCount > 0 ? 'is-live' : isErrSess ? 'is-error' : isConnSess ? 'is-connecting' : '';
+      const rowCls = [
+        'host-card',
+        'hosts-nested-card',
+        tunnelsOpen ? 'has-tunnels' : '',
+        activeCount > 0 ? 'has-live-tunnel' : '',
+        isLiveSess ? 'is-live' : '',
+        isErrSess ? 'is-error' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const tagsTitle = (h.tags || []).length ? ` · tags: ${(h.tags || []).join(', ')}` : '';
       return `
-              <div class="host-card hosts-nested-card${tunnelsOpen ? ' has-tunnels' : ''}${activeCount > 0 ? ' has-live-tunnel' : ''}" style="--depth:${depth}" data-host-id="${esc(h.id)}">
+              <div class="${rowCls}" style="--depth:${depth}" data-host-id="${esc(h.id)}">
                 ${hostsGuidesHtml(depth + 1)}
-                <button type="button" class="host-card-main" data-host-ssh="${esc(h.id)}" title="Open ${esc(PROTOCOL_LABELS[h.protocol || 'ssh'])} Terminal: ${esc(target)}">
-                  <span class="host-card-title">
-                    <span>${esc(h.label)}</span>
-                    ${proto ? `<span class="host-meta-tag">${esc(proto)}</span>` : ''}
-                    ${tag ? `<span class="host-meta-tag">${esc(tag)}</span>` : ''}
-                    ${(h.tags || []).map((t) => `<span class="host-meta-tag">${esc(t)}</span>`).join('')}
-                    ${activeCount ? `<span class="host-meta-tag is-on">${activeCount} tunnel${activeCount > 1 ? 's' : ''}</span>` : ''}
+                <button type="button" class="host-card-main" data-host-ssh="${esc(h.id)}" title="Open ${esc(PROTOCOL_LABELS[h.protocol || 'ssh'])} Terminal: ${esc(target)}${esc(tagsTitle)}">
+                  <span class="hosts-dot ${dotCls}" aria-hidden="true"></span>
+                  <span class="host-card-text">
+                    <span class="host-card-title">
+                      <span class="host-card-name">${esc(h.label)}</span>
+                      ${proto ? `<span class="host-meta-tag">${esc(proto)}</span>` : ''}
+                      ${activeCount ? `<span class="host-meta-tag is-on">${activeCount} tunnel${activeCount > 1 ? 's' : ''}</span>` : tag ? `<span class="host-meta-tag">${esc(tag)}</span>` : ''}
+                      ${!activeCount && rules.length && !inRecent ? `<span class="host-meta-tag" title="${rules.length} port forwarding rule(s)">${rules.length} fwd</span>` : ''}
+                    </span>
+                    <span class="host-card-meta sk-sensitive">${esc(target)}${h.proxyJump ? ` via ${esc(h.proxyJump)}` : ''}${h.lastUsedAt ? ` · ${esc(formatRelativeTime(h.lastUsedAt))}` : ''}</span>
                   </span>
-                  <span class="host-card-meta sk-sensitive">${esc(target)}${h.proxyJump ? ` via ${esc(h.proxyJump)}` : ''}${h.lastUsedAt ? ` · last used ${esc(formatRelativeTime(h.lastUsedAt))}` : ''}</span>
                 </button>
                 <div class="host-card-actions">
                   ${
@@ -977,9 +1028,53 @@ export function createHostsAndSftpController({
     };
 
     const listParts = [];
+    const activeSubtab = q ? 'all' : hostState.sidebarTab || 'all';
+    const showHostsSection = activeSubtab === 'all' || activeSubtab === 'hosts';
+    const showSnippetsSection = activeSubtab === 'all' || activeSubtab === 'snippets';
+    const showTunnelsSection = activeSubtab === 'tunnels';
+    const totalTunnelRules = hostState.hosts.reduce((sum, h) => sum + (h.portForwards?.length || 0), 0);
+
+    if (showTunnelsSection) {
+      const tunnelHosts = hostState.hosts.filter((h) => (h.portForwards?.length || 0) > 0);
+      if (tunnelHosts.length === 0) {
+        listParts.push(`
+          <div class="sidebar-empty">
+            <div>No port forwarding rules configured yet. Edit a host and add rules under Advanced options.</div>
+          </div>
+        `);
+      } else {
+        for (const h of tunnelHosts) {
+          const rules = h.portForwards || [];
+          const rowsHtml = rules
+            .map((r, i) => {
+              const t = tunnelFor(h.id, i);
+              const on = t && (t.status === 'active' || t.status === 'starting');
+              const busy = hostState.tunnelBusy.has(`${h.id}#${i}`);
+              const status = busy ? 'working…' : t ? t.status : 'stopped';
+              return `
+                <div class="pf-tunnel-row">
+                  <span class="pf-tunnel-desc sk-sensitive" title="${esc(describeForward(r))}">${esc(describeForward(r))}</span>
+                  <span class="pf-tunnel-status ${t?.status === 'failed' ? 'is-error' : on ? 'is-on' : ''}" title="${esc(t?.error || '')}">${esc(status)}</span>
+                  <button type="button" class="btn-sm ${on ? 'secondary' : 'primary'}" data-tunnel-toggle="${esc(h.id)}" data-tunnel-index="${i}" ${busy ? 'disabled' : ''}>${on ? 'Stop' : 'Start'}</button>
+                </div>`;
+            })
+            .join('');
+          listParts.push(`
+            <div class="hosts-tunnel-group">
+              <div class="hosts-tunnel-host">
+                <span>${esc(h.label)}</span>
+                <span class="mono muted" style="font-size:10.5px">${rules.length} rule${rules.length > 1 ? 's' : ''}</span>
+              </div>
+              <div class="pf-tunnel-list">${rowsHtml}</div>
+            </div>`);
+        }
+      }
+    }
+
     const hostsSecKey = '__hosts__';
     const hostsSecOpen = Boolean(q) || !hostState.collapsedGroups.has(hostsSecKey);
-    listParts.push(`
+    if (showHostsSection) {
+      listParts.push(`
       <div class="section-header hosts-root-header" role="button" tabindex="0" data-host-group="${hostsSecKey}" aria-expanded="${hostsSecOpen}">
         <span class="tree-chevron">${hostsSecOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
         <span>Hosts</span>
@@ -989,8 +1084,9 @@ export function createHostsAndSftpController({
         </span>
       </div>
     `);
+    }
 
-    if (hostsSecOpen) {
+    if (showHostsSection && hostsSecOpen) {
       const recent = q
         ? []
         : hostState.hosts
@@ -1062,7 +1158,8 @@ export function createHostsAndSftpController({
     const snipSecOpen = Boolean(q) || !hostState.collapsedGroups.has(snipSecKey);
     const liveCount = getLiveTerminalCount?.() || 0;
 
-    listParts.push(`
+    if (showSnippetsSection) {
+      listParts.push(`
       <div class="section-header hosts-root-header" role="button" tabindex="0" data-host-group="${snipSecKey}" aria-expanded="${snipSecOpen}">
         <span class="tree-chevron">${snipSecOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
         <span>Snippets</span>
@@ -1072,6 +1169,7 @@ export function createHostsAndSftpController({
         </span>
       </div>
     `);
+    }
 
     const renderSnippetCard = (sn, depth = 0) => {
       const preview = sn.command.split('\n')[0];
@@ -1093,7 +1191,7 @@ export function createHostsAndSftpController({
           `;
     };
 
-    if (snipSecOpen) {
+    if (showSnippetsSection && snipSecOpen) {
       if (hostState.snippets.length === 0) {
         listParts.push(`
           <div class="sidebar-empty">
@@ -1162,6 +1260,16 @@ export function createHostsAndSftpController({
                 : '';
 
     const looksLikeSshTarget = /[@:]|\./.test(hostState.query.trim());
+    const subtabsHtml =
+      hostState.hosts.length > 0 || hostState.snippets.length > 0
+        ? `
+      <div class="hosts-subtabs" role="tablist" aria-label="Filter SSH view">
+        <button type="button" role="tab" aria-selected="${activeSubtab === 'all'}" class="${activeSubtab === 'all' ? 'is-active' : ''}" data-hosts-subtab="all">All</button>
+        <button type="button" role="tab" aria-selected="${activeSubtab === 'hosts'}" class="${activeSubtab === 'hosts' ? 'is-active' : ''}" data-hosts-subtab="hosts">Hosts (${hostState.hosts.length})</button>
+        <button type="button" role="tab" aria-selected="${activeSubtab === 'tunnels'}" class="${activeSubtab === 'tunnels' ? 'is-active' : ''}" data-hosts-subtab="tunnels" title="${totalTunnelRules} port forwarding rule(s)">Tunnels${totalTunnelRules ? ` (${totalTunnelRules})` : ''}</button>
+        <button type="button" role="tab" aria-selected="${activeSubtab === 'snippets'}" class="${activeSubtab === 'snippets' ? 'is-active' : ''}" data-hosts-subtab="snippets">Snippets</button>
+      </div>`
+        : '';
     container.innerHTML = `
       <div class="hosts-controls">
         <div class="hosts-quick-row">
@@ -1170,6 +1278,7 @@ export function createHostsAndSftpController({
           </div>
           <button type="button" id="btnHostQuickConnect" class="btn-sm ${looksLikeSshTarget ? 'primary' : 'secondary'}" title="Connect via SSH">Connect</button>
         </div>
+        ${subtabsHtml}
       </div>
       ${inlinePanelHtml}
       ${confirmHtml}
@@ -1225,6 +1334,14 @@ export function createHostsAndSftpController({
     const btnQuick = document.getElementById('btnHostQuickConnect');
     if (btnQuick) btnQuick.onclick = () => quickConnect();
 
+    container.querySelectorAll('[data-hosts-subtab]').forEach((btn) => {
+      btn.onclick = () => {
+        hostState.sidebarTab = btn.dataset.hostsSubtab;
+        if (hostState.sidebarTab === 'tunnels') loadTunnels().then(() => renderHostsBody(container));
+        renderHostsBody(container);
+      };
+    });
+
     // Wire Add/Edit form
     const form = document.getElementById('hostForm');
     if (form) {
@@ -1243,6 +1360,7 @@ export function createHostsAndSftpController({
           tags: document.getElementById('hfTags')?.value || '',
           proxyJump: document.getElementById('hfJump')?.value.trim() || '',
           password: document.getElementById('hfPassword')?.value || '',
+          clearPassword: Boolean(document.getElementById('hfClearPassword')?.checked),
           protocol: document.getElementById('hfProto')?.value || hostState.editingHost?.protocol || 'ssh',
           baudRate: Number(document.getElementById('hfBaud')?.value) || hostState.editingHost?.baudRate || 115200,
           keepAliveInterval: document.getElementById('hfKeepAlive')
@@ -1275,6 +1393,8 @@ export function createHostsAndSftpController({
             sessionLog: draft.sessionLog,
             autoReconnect: draft.autoReconnect,
             portForwards: draft.portForwards,
+            password: draft.password,
+            clearPassword: draft.clearPassword,
           });
         }
         return draft;
@@ -1324,27 +1444,49 @@ export function createHostsAndSftpController({
         };
       });
 
-      const clearPwBtn = document.getElementById('hostClearPw');
-      if (clearPwBtn && hostState.editingHost?.id) {
-        clearPwBtn.onclick = async () => {
+      const hfPwInput = document.getElementById('hfPassword');
+      if (hfPwInput) {
+        hfPwInput.oninput = () => {
+          if (hostState.editingHost) hostState.editingHost.password = hfPwInput.value;
+        };
+      }
+      const pwToggleBtn = document.getElementById('btnHostTogglePassword');
+      if (pwToggleBtn) {
+        pwToggleBtn.onclick = () => {
+          readHostFormDraft();
+          hostState.showFormPassword = !hostState.showFormPassword;
+          rerenderSidebar();
+        };
+      }
+
+      const testFormBtn = document.getElementById('btnHostTestForm');
+      if (testFormBtn) {
+        testFormBtn.onclick = async () => {
           const draft = readHostFormDraft();
-          const id = hostState.editingHost.id;
-          hostState.formBusy = true;
+          if (!draft.hostname) {
+            hostState.formTestResult = { ok: false, message: 'Hostname / IP is required.' };
+            rerenderSidebar();
+            return;
+          }
+          hostState.formTesting = true;
+          hostState.formError = null;
+          hostState.formTestResult = null;
           rerenderSidebar();
           try {
             const res = await callTool('sidekick_ssh_hosts', {
-              action: 'save',
-              id,
+              action: 'test_connection',
+              id: hostState.editingHost?.id || undefined,
               ...hostPayload(draft),
-              clearPassword: true,
+              password: draft.password || undefined,
             });
-            hostState.hosts = res.hosts || hostState.hosts;
-            hostState.editingHost.hasPassword = false;
-            showToast('Removed saved password');
+            const msg = res?.via
+              ? `Handshake OK via ${res.via} (${res.durationMs} ms)`
+              : `Handshake OK (${res?.durationMs ?? 0} ms)`;
+            hostState.formTestResult = { ok: true, message: msg };
           } catch (err) {
-            hostState.formError = err.message;
+            hostState.formTestResult = { ok: false, message: err.message };
           } finally {
-            hostState.formBusy = false;
+            hostState.formTesting = false;
             rerenderSidebar();
           }
         };
@@ -1368,6 +1510,7 @@ export function createHostsAndSftpController({
             id,
             ...hostPayload(draft),
             password: draft.password || undefined,
+            clearPassword: draft.clearPassword && !draft.password ? true : undefined,
           });
           hostState.hosts = res.hosts || hostState.hosts;
           hostState.sshKeys = res.sshKeys || hostState.sshKeys;
@@ -1803,6 +1946,8 @@ export function createHostsAndSftpController({
       connecting: false,
       connectError: null,
       needsAuth: false,
+      showPassword: false,
+      savePassword: true,
       path: initialPath,
       parent: null,
       entries: [],
@@ -1934,7 +2079,7 @@ export function createHostsAndSftpController({
     }
   }
 
-  async function connectPane(tab, slot, { password = '', passphrase = '' } = {}) {
+  async function connectPane(tab, slot, { password = '', passphrase = '', savePassword = false } = {}) {
     const pane = tab.sftp.panes[slot];
     if (!pane || pane.mode !== 'remote' || !pane.host) return;
     pane.connecting = true;
@@ -1955,9 +2100,39 @@ export function createHostsAndSftpController({
       pane.historyIdx = 0;
       pane.needsAuth = false;
       pane.connecting = false;
+      let savedPw = false;
+      if (
+        savePassword &&
+        password &&
+        pane.host?.id &&
+        pane.host?.source !== 'ssh_config' &&
+        hostState.keychainAvailable
+      ) {
+        try {
+          const latestHost = hostState.hosts.find((h) => h.id === pane.host.id) || pane.host;
+          const saveRes = await callTool('sidekick_ssh_hosts', {
+            action: 'save',
+            id: pane.host.id,
+            ...hostPayload(latestHost),
+            password,
+          });
+          if (saveRes?.hosts) hostState.hosts = saveRes.hosts;
+          const refreshed = saveRes?.saved || { ...latestHost, hasPassword: true };
+          pane.host = refreshed;
+          if (tab.host?.id === refreshed.id) tab.host = refreshed;
+          savedPw = true;
+          rerenderSidebar();
+        } catch (saveErr) {
+          showToast(`Connected SFTP, but could not save password: ${saveErr.message}`, 'error');
+        }
+      }
       syncTabSummary(tab);
       await refreshPane(tab, slot, pane.path, { pushHistory: false });
-      showToast(`Connected SFTP to ${pane.host.label}`);
+      showToast(
+        savedPw
+          ? `Connected SFTP & saved password for ${pane.host.label}`
+          : `Connected SFTP to ${pane.host.label}`,
+      );
     } catch (err) {
       pane.connecting = false;
       pane.connectError = err.message;
@@ -2311,8 +2486,9 @@ export function createHostsAndSftpController({
       return;
     }
     if (pane.mode === 'remote') {
-      if (!SFTP_STREAMABLE_RE.test(item.name) && item.size > 5 * 1024 * 1024) {
-        showToast('File is larger than 5 MB; download it instead.');
+      const editLimit = fileLimits.get().sftpEditBytes;
+      if (!SFTP_STREAMABLE_RE.test(item.name) && item.size > editLimit) {
+        showToast(`File is larger than ${formatMb(editLimit)} MB; download it instead, or raise the limit in Settings → Files & Preview.`);
         return;
       }
       openRemoteFile?.({ connId: pane.connId, remotePath: item.path, hostLabel: pane.host?.label });
@@ -3067,12 +3243,33 @@ export function createHostsAndSftpController({
     // Focus auth password if a pane is awaiting credentials
     body.querySelectorAll('[data-sftp-auth-form]').forEach((authForm) => {
       const slot = authForm.dataset.sftpAuthForm;
-      const pwInput = authForm.querySelector('input[type="password"]');
+      const pwInput = authForm.querySelector(`#sftpAuthPw_${slot}`);
+      const savePwChk = authForm.querySelector(`#sftpSavePw_${slot}`);
       if (pwInput && !prevFilterSlot) pwInput.focus();
+      if (savePwChk) {
+        savePwChk.onchange = () => {
+          s.panes[slot].savePassword = savePwChk.checked;
+        };
+      }
+      const pwToggle = authForm.querySelector(`[data-sftp-pw-toggle="${slot}"]`);
+      if (pwToggle) {
+        pwToggle.onclick = () => {
+          const curVal = pwInput?.value || '';
+          const curSave = savePwChk ? savePwChk.checked : s.panes[slot].savePassword;
+          s.panes[slot].showPassword = !s.panes[slot].showPassword;
+          s.panes[slot].savePassword = curSave;
+          renderSftpTabBody(tab, body);
+          const refreshedInp = body.querySelector(`#sftpAuthPw_${slot}`);
+          if (refreshedInp) {
+            refreshedInp.value = curVal;
+            refreshedInp.focus();
+          }
+        };
+      }
       authForm.onsubmit = (e) => {
         e.preventDefault();
         const val = pwInput?.value || '';
-        connectPane(tab, slot, { password: val, passphrase: val });
+        connectPane(tab, slot, { password: val, passphrase: val, savePassword: Boolean(savePwChk?.checked) });
       };
     });
 
@@ -3795,6 +3992,44 @@ export function createHostsAndSftpController({
       if (h) openAddHostForm(h);
     },
     openSftpForHost,
+    createEmbeddedSftpTab: (host) => ({ kind: 'sftp', host, sftp: createSftpTabState(host) }),
+    connectEmbeddedSftpTab: async (embTab) => {
+      if (!embTab?.sftp) return;
+      if (!hostState.loaded && !hostState.loading) loadHosts().catch(() => {});
+      await refreshPane(embTab, 'left');
+      const rp = embTab.sftp.panes.right;
+      if (rp.mode === 'remote' && !rp.connId && !rp.connecting) {
+        await connectPane(embTab, 'right');
+      }
+    },
+    getHostTunnels: (hostId) => {
+      const h = hostState.hosts.find((x) => x.id === hostId);
+      const rules = h?.portForwards || [];
+      return rules.map((rule, index) => ({
+        rule,
+        index,
+        runtime: tunnelFor(hostId, index),
+        busy: hostState.tunnelBusy.has(`${hostId}#${index}`),
+      }));
+    },
+    toggleHostTunnel: (host, index) => toggleTunnel(host, index),
+    refreshTunnels: () => loadTunnels(),
+    testHostConnection: async (host) => {
+      if (!host?.hostname) throw new Error('Hostname / IP is required.');
+      return callTool('sidekick_ssh_hosts', {
+        action: 'test_connection',
+        id: host.id || undefined,
+        label: host.label || host.hostname,
+        hostname: host.hostname,
+        port: host.port || 22,
+        username: host.username || '',
+        identityFile: host.identityFile || '',
+        proxyJump: host.proxyJump || '',
+        protocol: host.protocol || 'ssh',
+        baudRate: host.baudRate || undefined,
+      });
+    },
+    openAdminPanel,
     getSidebarHeaderActionsHtml,
     bindSidebarHeaderActions,
     renderHostsBody,
