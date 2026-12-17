@@ -827,7 +827,7 @@ export function createCodeEditorController({
     }
     if (!rec) {
       const uri = monaco.Uri.from({ scheme: 'sidekick', path: `/${++modelSeq}/${name.replace(/^\/+/, '')}` });
-      const model = monaco.editor.createModel(tab.editContent ?? '', tab.untitled ? 'plaintext' : undefined, uri);
+      const model = monaco.editor.createModel(tab.editContent ?? '', tab.untitled || tab.virtual ? 'plaintext' : undefined, uri);
       model.detectIndentation(true, getSettings?.().tabSize === 2 ? 2 : 4);
       rec = { model, viewState: null, synced: tab.editContent, name };
       models.set(tab, rec);
@@ -964,7 +964,7 @@ export function createCodeEditorController({
     rt.ensureLanguage(rec.model.getLanguageId());
     ed.updateOptions({
       ...editorFontOptions(),
-      readOnly: Boolean(tab.data?.truncated),
+      readOnly: Boolean(tab.data?.truncated || tab.data?.readOnly),
       wordWrap: wordWrap ? 'on' : 'off',
       ariaLabel: `Code Editor for ${tab.name}`,
     });
@@ -1386,7 +1386,7 @@ export function createCodeEditorController({
         <div class="sk-ed-banner">
           <span>Save <strong>${esc(tab.name)}</strong> as:</span>
           <div class="input-wrap" style="flex:1;min-width:140px">
-            <input id="skEdSaveAsInput" type="text" value="${esc(initialPath)}" placeholder="e.g. src/notes.ts" autocomplete="off" spellcheck="false" />
+            <input id="skEdSaveAsInput" type="text" value="${esc(initialPath)}" placeholder="e.g. src/notes.ts" aria-label="File path to save as" autocomplete="off" spellcheck="false" />
           </div>
           <div class="sk-ed-banner-actions">
             <button type="button" class="btn-sm primary" id="skEdSaveAsSubmit">Save</button>

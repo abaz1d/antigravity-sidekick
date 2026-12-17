@@ -15,7 +15,7 @@
   --sk-list-active-fg: #fafafa;
   --sk-list-inactive-bg: #1d2128;
   --sk-row-alt: rgba(255, 255, 255, 0.02);
-  --sk-line-number: #5c6370;
+  --sk-line-number: #838b99;
   --sk-tab-active-border: #3b82f6;
   --sk-count-badge-bg: #252a34;
   --sk-count-badge-fg: #d4d4d8;
@@ -125,23 +125,23 @@
   --sk-list-active-fg: #0f172a;
   --sk-list-inactive-bg: #e6e9f0;
   --sk-row-alt: rgba(15, 23, 42, 0.022);
-  --sk-line-number: #64748b;
+  --sk-line-number: #4b5563;
   --sk-tab-active-border: #2563eb;
   --sk-count-badge-bg: #e2e5eb;
   --sk-count-badge-fg: #27272a;
   --sk-widget-bg: #ffffff;
   --sk-widget-border: #dce0e8;
   --sk-widget-shadow: rgba(15, 23, 42, 0.10);
-  --sk-warning-fg: #b45309;
-  --sk-error-fg: #dc2626;
-  --sk-error-bg: rgba(220, 38, 38, 0.08);
-  --sk-error-border: #dc2626;
+  --sk-warning-fg: #8f4006;
+  --sk-error-fg: #b91c1c;
+  --sk-error-bg: rgba(185, 28, 28, 0.08);
+  --sk-error-border: #b91c1c;
   --sk-toast-bg: #ffffff;
   --sk-toast-border: #cbd1dc;
-  --sk-toast-error-fg: #dc2626;
-  --sk-toast-warning-fg: #b45309;
-  --sk-toast-success-fg: #15803d;
-  --sk-toast-info-fg: #2563eb;
+  --sk-toast-error-fg: #b91c1c;
+  --sk-toast-warning-fg: #8f4006;
+  --sk-toast-success-fg: #116932;
+  --sk-toast-info-fg: #1d4ed8;
   --sk-modified-bar: rgba(180, 83, 9, 0.45);
   --sk-settings-row-hover: rgba(15, 23, 42, 0.025);
   --sk-settings-row-focus: rgba(37, 99, 235, 0.08);
@@ -167,9 +167,9 @@
   --sk-activity-hover: #e2e5ec;
   --sk-activity-active: #ffffff;
   --sk-folder: #3b6ca8;
-  --sk-git-modified: #b45309;
-  --sk-git-added: #15803d;
-  --sk-git-deleted: #dc2626;
+  --sk-git-modified: #8f4006;
+  --sk-git-added: #116932;
+  --sk-git-deleted: #b91c1c;
   --sk-badge-bg: #2563eb;
   --sk-badge-fg: #ffffff;
   --sk-match-bg: rgba(245, 158, 11, 0.24);
@@ -189,8 +189,8 @@
   --sk-scrollbar-thumb: rgba(15, 23, 42, 0.22);
   --sk-scrollbar-track: transparent;
   --sk-activity-fg: #09090b;
-  --sk-activity-inactive: #64748b;
-  --sk-tab-inactive-fg: #64748b;
+  --sk-activity-inactive: #525866;
+  --sk-tab-inactive-fg: #525866;
   --sk-statusbar-hover: rgba(15, 23, 42, 0.07);
   --sk-menu-bg: #ffffff;
   --sk-menu-border: #cbd1dc;
@@ -203,10 +203,10 @@
   --sk-scrollbar-thumb-active: rgba(15, 23, 42, 0.58);
   --sk-list-focus-outline: #2563eb;
   --sk-desc-fg: #525866;
-  --sk-link-fg: #2563eb;
-  --sk-placeholder: #636a78;
+  --sk-link-fg: #1d4ed8;
+  --sk-placeholder: #5c6370;
   --sk-panel-bg: #eceef2;
-  --sk-panel-inactive-fg: #64748b;
+  --sk-panel-inactive-fg: #525866;
   --sk-button-border: rgba(15, 23, 42, 0.1);
   --sk-statusbar-fg: #4b5563;
   --sk-statusbar-hover-fg: #09090b;
@@ -334,7 +334,7 @@
   --sk-focus: #89b4fa;
   --sk-tab-active-border: #89b4fa;
   --sk-list-focus-outline: #89b4fa;
-  --sk-badge-bg: #4575d6;
+  --sk-badge-bg: #3b69c9;
   --sk-badge-fg: #ffffff;
   --sk-button-hover-bg: #5887e8;
   --sk-button-secondary-bg: #292a3d;
@@ -427,8 +427,8 @@
   --sk-toast-border: #4c566a;
   --sk-text: #d8dee9;
   --sk-text-bright: #eceff4;
-  --sk-text-muted: #9aa5b8;
-  --sk-desc-fg: #9aa5b8;
+  --sk-text-muted: #a6b1c4;
+  --sk-desc-fg: #a6b1c4;
   --sk-placeholder: #8e99ad;
   --sk-icon: #b4bece;
   --sk-icon-active: #eceff4;
@@ -442,17 +442,17 @@
   --sk-link-fg: #88c0d0;
   --sk-git-added: #a3be8c;
   --sk-git-modified: #ebcb8b;
-  --sk-git-deleted: #bf616a;
+  --sk-git-deleted: #e0828b;
   --sk-warning-fg: #ebcb8b;
-  --sk-error-fg: #d0727a;
+  --sk-error-fg: #e0828b;
   --sk-toast-success-fg: #a3be8c;
   --sk-toast-warning-fg: #ebcb8b;
-  --sk-toast-error-fg: #d0727a;
+  --sk-toast-error-fg: #e0828b;
   --sk-toast-info-fg: #88c0d0;
   --sk-option-active-bg: rgba(136, 192, 208, 0.22);
   --sk-option-active-border: #88c0d0;
   --sk-option-active-fg: #eceff4;
-  --sk-statusbar-fg: #9aa5b8;
+  --sk-statusbar-fg: #a6b1c4;
   --sk-statusbar-hover-fg: #eceff4;
 }
 
@@ -637,28 +637,28 @@
   --sk-toast-border: #195969;
   --sk-text: #93a1a1;
   --sk-text-bright: #eee8d5;
-  --sk-text-muted: #7e9296;
-  --sk-desc-fg: #7e9296;
-  --sk-placeholder: #73888c;
-  --sk-icon: #93a1a1;
+  --sk-text-muted: #9bb0b3;
+  --sk-desc-fg: #9bb0b3;
+  --sk-placeholder: #7d9296;
+  --sk-icon: #9bb0b3;
   --sk-icon-active: #eee8d5;
   --sk-activity-fg: #eee8d5;
-  --sk-activity-inactive: #6b8185;
+  --sk-activity-inactive: #7b9195;
   --sk-activity-hover: #073642;
   --sk-activity-active: #0d4554;
   --sk-count-badge-bg: #0e4654;
   --sk-count-badge-fg: #eee8d5;
-  --sk-folder: #268bd2;
-  --sk-link-fg: #2aa198;
-  --sk-git-added: #859900;
-  --sk-git-modified: #b58900;
-  --sk-git-deleted: #dc322f;
-  --sk-warning-fg: #cb8d00;
-  --sk-error-fg: #eb504c;
-  --sk-toast-success-fg: #99b000;
-  --sk-toast-warning-fg: #cb8d00;
-  --sk-toast-error-fg: #eb504c;
-  --sk-toast-info-fg: #2aa198;
+  --sk-folder: #389ae0;
+  --sk-link-fg: #38b8ae;
+  --sk-git-added: #9fb516;
+  --sk-git-modified: #d6a318;
+  --sk-git-deleted: #f77471;
+  --sk-warning-fg: #d6a318;
+  --sk-error-fg: #f77471;
+  --sk-toast-success-fg: #9fb516;
+  --sk-toast-warning-fg: #d6a318;
+  --sk-toast-error-fg: #f77471;
+  --sk-toast-info-fg: #38b8ae;
   --sk-option-active-bg: rgba(38, 139, 210, 0.25);
   --sk-option-active-border: #268bd2;
   --sk-option-active-fg: #fdf6e3;
@@ -707,28 +707,28 @@
   --sk-toast-border: #c8bfa4;
   --sk-text: #46575e;
   --sk-text-bright: #073642;
-  --sk-text-muted: #5b6d74;
-  --sk-desc-fg: #5b6d74;
-  --sk-placeholder: #697b82;
-  --sk-icon: #4f6168;
+  --sk-text-muted: #4b5d64;
+  --sk-desc-fg: #4b5d64;
+  --sk-placeholder: #5c6e75;
+  --sk-icon: #4b5d64;
   --sk-icon-active: #073642;
   --sk-activity-fg: #073642;
-  --sk-activity-inactive: #5d6f76;
+  --sk-activity-inactive: #52646b;
   --sk-activity-hover: #dcd4bd;
   --sk-activity-active: #fdf6e3;
   --sk-count-badge-bg: #dcd4bd;
   --sk-count-badge-fg: #073642;
-  --sk-folder: #268bd2;
-  --sk-link-fg: #1c6fa8;
-  --sk-git-added: #6b7d00;
-  --sk-git-modified: #a67100;
-  --sk-git-deleted: #c92a27;
-  --sk-warning-fg: #a67100;
-  --sk-error-fg: #c92a27;
-  --sk-toast-success-fg: #6b7d00;
-  --sk-toast-warning-fg: #a67100;
-  --sk-toast-error-fg: #c92a27;
-  --sk-toast-info-fg: #1c6fa8;
+  --sk-folder: #176194;
+  --sk-link-fg: #176194;
+  --sk-git-added: #526100;
+  --sk-git-modified: #855a00;
+  --sk-git-deleted: #b8221f;
+  --sk-warning-fg: #855a00;
+  --sk-error-fg: #b8221f;
+  --sk-toast-success-fg: #526100;
+  --sk-toast-warning-fg: #855a00;
+  --sk-toast-error-fg: #b8221f;
+  --sk-toast-info-fg: #176194;
   --sk-option-active-bg: rgba(38, 139, 210, 0.16);
   --sk-option-active-border: #268bd2;
   --sk-option-active-fg: #073642;
@@ -790,14 +790,14 @@
   --sk-count-badge-fg: #1c1917;
   --sk-folder: #0f766e;
   --sk-link-fg: #0f766e;
-  --sk-git-added: #15803d;
-  --sk-git-modified: #b45309;
-  --sk-git-deleted: #dc2626;
-  --sk-warning-fg: #b45309;
-  --sk-error-fg: #dc2626;
-  --sk-toast-success-fg: #15803d;
-  --sk-toast-warning-fg: #b45309;
-  --sk-toast-error-fg: #dc2626;
+  --sk-git-added: #116932;
+  --sk-git-modified: #8f4006;
+  --sk-git-deleted: #b91c1c;
+  --sk-warning-fg: #8f4006;
+  --sk-error-fg: #b91c1c;
+  --sk-toast-success-fg: #116932;
+  --sk-toast-warning-fg: #8f4006;
+  --sk-toast-error-fg: #b91c1c;
   --sk-toast-info-fg: #0f766e;
   --sk-option-active-bg: rgba(15, 118, 110, 0.14);
   --sk-option-active-border: #0f766e;
@@ -916,6 +916,7 @@ textarea {
 }
 
 .workbench-content {
+  position: relative;
   display: flex;
   flex: 1;
   min-width: 0;
@@ -925,6 +926,7 @@ textarea {
 
 /* Left: Editor / Viewer Pane */
 .editor-pane {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -1469,6 +1471,7 @@ textarea {
   cursor: col-resize;
   flex-shrink: 0;
   user-select: none;
+  touch-action: none;
 }
 
 .sash::after {

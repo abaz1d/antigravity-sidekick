@@ -33,6 +33,10 @@
   border-bottom: 1px solid var(--sk-border);
 }
 
+.monaco-editor .margin .line-numbers {
+  color: var(--sk-line-number) !important;
+}
+
 /* Shown for the first file only, while the editor payload unpacks */
 .sk-ed-placeholder {
   margin: 0;
@@ -47,10 +51,11 @@
   opacity: 0.85;
 }
 
-/* GitLens current-line blame (gitlens.trailingLineForegroundColor #99999959; gap measured in the IDE) */
+/* GitLens current-line blame (adapted to theme muted ink for WCAG readability) */
 .monaco-editor .sk-gitlens-blame::after {
   margin-left: calc(3em + 1ch);
-  color: rgba(153, 153, 153, 0.35);
+  color: var(--sk-text-muted);
+  opacity: 0.78;
   font-style: normal;
   font-weight: normal;
   cursor: pointer;
@@ -59,7 +64,8 @@
 
 :root[data-theme="light"] .monaco-editor .sk-gitlens-blame::after,
 :root[data-theme-mode="light"] .monaco-editor .sk-gitlens-blame::after {
-  color: rgba(153, 153, 153, 0.6);
+  color: var(--sk-text-muted);
+  opacity: 0.85;
 }
 
 /* ---- SCM dirty diff decorations (copied from VS Code's workbench CSS, scm.diffDecorationsGutterWidth 3) ---- */

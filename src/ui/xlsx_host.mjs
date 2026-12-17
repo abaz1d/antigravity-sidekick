@@ -2,9 +2,9 @@
 // Microsoft Excel: worksheets are parsed in the UI and rendered with the shared .db-grid table. scripts/build.mjs
 // packs jszip into dist/app.html as gzip+base64 inside <script type="text/plain" id="skXlsxPayload">; nothing
 // touches it until the first spreadsheet is opened.
+import { fileLimits } from '../file_limits.mjs';
 import { esc } from '../highlight.mjs';
 
-export const XLSX_MAX_BYTES = 50 * 1024 * 1024;
 export const XLSX_MAX_ROWS = 1000;
 export const XLSX_MAX_COLS = 100;
 
@@ -389,7 +389,7 @@ function renderSheetTable(stage, sheet, { maxRows, maxCols }) {
 export async function mountXlsxViewer(
   host,
   url,
-  { maxBytes = XLSX_MAX_BYTES, maxRows = XLSX_MAX_ROWS, maxCols = XLSX_MAX_COLS, initialSheet = 0, onSheetChange } = {},
+  { maxBytes = fileLimits.get().xlsxMaxBytes, maxRows = XLSX_MAX_ROWS, maxCols = XLSX_MAX_COLS, initialSheet = 0, onSheetChange } = {},
 ) {
   pruneDetachedViewers();
   const JSZip = await loadXlsxRuntime();
@@ -404,9 +404,9 @@ export async function mountXlsxViewer(
     throw new Error(detail || `Spreadsheet request failed (HTTP ${res.status})`);
   }
   const len = Number(res.headers.get('content-length'));
-  if (Number.isFinite(len) && len > maxBytes) throw new Error('Spreadsheet is too large to preview inline');
+  if (Number.isFinite(len) && len > maxBytes) throw new Error('Spreadsheet is too large to preview inline (limit: Settings → Files & Preview)');
   const data = await res.arrayBuffer();
-  if (data.byteLength > maxBytes) throw new Error('Spreadsheet is too large to preview inline');
+  if (data.byteLength > maxBytes) throw new Error('Spreadsheet is too large to preview inline (limit: Settings → Files & Preview)');
   if (!host.isConnected) throw new Error('Preview closed');
 
   const workbook = await parseXlsxBuffer(data, { JSZip, maxRows, maxCols });

@@ -369,11 +369,11 @@ export function createSearchController(deps) {
     const hasFiles = Boolean(state.searchResult?.files?.length);
     const allCollapsed = hasFiles && state.searchResult.files.every((f) => state.collapsedSearchFiles.has(fileKeyOf(f)));
     actionsEl.innerHTML = `
-      <button type="button" class="icon-btn" id="actRefreshSearch" title="Refresh">${ICONS.refresh}</button>
-      <button type="button" class="icon-btn" id="actClearSearch" title="Clear Search Results">${ICONS.clear}</button>
-      <button type="button" class="icon-btn" id="actSearchEditor" title="Open New Search Editor">${ci('new-file')}</button>
-      <button type="button" class="icon-btn" id="actSearchViewMode" title="${state.searchViewMode === 'tree' ? 'View as List' : 'View as Tree'}">${ci(state.searchViewMode === 'tree' ? 'list-flat' : 'list-tree')}</button>
-      <button type="button" class="icon-btn" id="actToggleCollapseSearch" title="${allCollapsed ? 'Expand All' : 'Collapse All'}">${allCollapsed ? ICONS.expandAll : ICONS.collapseAll}</button>
+      <button type="button" class="icon-btn" id="actRefreshSearch" title="Refresh" aria-label="Refresh search">${ICONS.refresh}</button>
+      <button type="button" class="icon-btn" id="actClearSearch" title="Clear Search Results" aria-label="Clear search results">${ICONS.clear}</button>
+      <button type="button" class="icon-btn" id="actSearchEditor" title="Open New Search Editor" aria-label="Open new search editor">${ci('new-file')}</button>
+      <button type="button" class="icon-btn" id="actSearchViewMode" title="${state.searchViewMode === 'tree' ? 'View as List' : 'View as Tree'}" aria-label="${state.searchViewMode === 'tree' ? 'View as list' : 'View as tree'}">${ci(state.searchViewMode === 'tree' ? 'list-flat' : 'list-tree')}</button>
+      <button type="button" class="icon-btn" id="actToggleCollapseSearch" title="${allCollapsed ? 'Expand All' : 'Collapse All'}" aria-label="${allCollapsed ? 'Expand all search results' : 'Collapse all search results'}">${allCollapsed ? ICONS.expandAll : ICONS.collapseAll}</button>
     `;
     actionsEl.querySelector('#actRefreshSearch').onclick = () => run({ addHistory: false });
     actionsEl.querySelector('#actClearSearch').onclick = () => clear();
@@ -442,14 +442,14 @@ export function createSearchController(deps) {
           showDetails
             ? `<div class="search-details-fields">
           <div>
-            <div class="search-field-label">files to include</div>
+            <label class="search-field-label" for="searchIncludeInput">files to include</label>
             <div class="input-wrap">
               <input id="searchIncludeInput" type="text" placeholder="e.g. *.ts, src/**/include" value="${esc(state.searchInclude)}" autocomplete="off" spellcheck="false" />
               ${pill('toggleOpenEditors', state.searchOnlyOpenEditors, 'Search only in Open Editors', ci('book'))}
             </div>
           </div>
           <div>
-            <div class="search-field-label">files to exclude</div>
+            <label class="search-field-label" for="searchExcludeInput">files to exclude</label>
             <div class="input-wrap">
               <input id="searchExcludeInput" type="text" placeholder="e.g. *.ts, src/**/exclude" value="${esc(state.searchExclude)}" autocomplete="off" spellcheck="false" />
               ${pill('toggleIgnoreFiles', state.searchUseIgnoreFiles, 'Use Exclude Settings and Ignore Files', ICONS.ignoreFiles)}
@@ -695,16 +695,16 @@ export function createSearchController(deps) {
       } else {
         body = `${esc(lead)}<span class="search-hl">${esc(hitText)}</span>${esc(after)}`;
       }
-      return `<div class="search-row search-match-row${focused}" id="sr-${idx}" data-idx="${idx}" role="treeitem" aria-level="${row.depth + 1}" style="top:${idx * SEARCH_ROW_HEIGHT}px;padding-left:${pad + 16}px" title="${esc(`Ln ${m.line}, Col ${m.rawCol + 1}: ${m.text.trim()}`)}"><span class="search-match-text">${body}</span><span class="row-actions">${showReplace ? `<button type="button" class="row-action-btn" data-act="replace" title="Replace (${IS_MAC ? '⇧⌘1' : 'Ctrl+Shift+1'})">${ICONS.replace}</button>` : ''}<button type="button" class="row-action-btn" data-act="dismiss" title="Dismiss (Delete)">${ICONS.dismiss}</button></span></div>`;
+      return `<div class="search-row search-match-row${focused}" id="sr-${idx}" data-idx="${idx}" role="treeitem" aria-level="${row.depth + 1}" style="top:${idx * SEARCH_ROW_HEIGHT}px;padding-left:${pad + 16}px" title="${esc(`Ln ${m.line}, Col ${m.rawCol + 1}: ${m.text.trim()}`)}"><span class="search-match-text">${body}</span><span class="row-actions">${showReplace ? `<button type="button" class="row-action-btn" data-act="replace" title="Replace (${IS_MAC ? '⇧⌘1' : 'Ctrl+Shift+1'})" aria-label="Replace match">${ICONS.replace}</button>` : ''}<button type="button" class="row-action-btn" data-act="dismiss" title="Dismiss (Delete)" aria-label="Dismiss match">${ICONS.dismiss}</button></span></div>`;
     }
     const chevron = row.collapsed ? ICONS.chevronRight : ICONS.chevronDown;
     if (row.kind === 'folder') {
-      return `<div class="search-row search-folder-row${focused}" id="sr-${idx}" data-idx="${idx}" role="treeitem" aria-level="${row.depth + 1}" aria-expanded="${!row.collapsed}" style="top:${idx * SEARCH_ROW_HEIGHT}px;padding-left:${pad}px" title="${esc(row.relDir || row.label)}"><span class="tree-chevron">${chevron}</span><span class="tree-icon">${folderIconFor(row.label)}</span><span class="tree-name">${esc(row.label)}</span><span class="row-actions">${showReplace ? `<button type="button" class="row-action-btn" data-act="replace" title="Replace All">${ICONS.replaceAll}</button>` : ''}<button type="button" class="row-action-btn" data-act="dismiss" title="Dismiss">${ICONS.dismiss}</button></span><span class="section-count">${row.count}</span></div>`;
+      return `<div class="search-row search-folder-row${focused}" id="sr-${idx}" data-idx="${idx}" role="treeitem" aria-level="${row.depth + 1}" aria-expanded="${!row.collapsed}" style="top:${idx * SEARCH_ROW_HEIGHT}px;padding-left:${pad}px" title="${esc(row.relDir || row.label)}"><span class="tree-chevron">${chevron}</span><span class="tree-icon">${folderIconFor(row.label)}</span><span class="tree-name">${esc(row.label)}</span><span class="row-actions">${showReplace ? `<button type="button" class="row-action-btn" data-act="replace" title="Replace All" aria-label="Replace all in folder">${ICONS.replaceAll}</button>` : ''}<button type="button" class="row-action-btn" data-act="dismiss" title="Dismiss" aria-label="Dismiss folder">${ICONS.dismiss}</button></span><span class="section-count">${row.count}</span></div>`;
     }
     const f = row.file;
     const ext = f.name.includes('.') ? `.${f.name.split('.').pop().toLowerCase()}` : '';
     const showDir = state.searchViewMode !== 'tree' && f.dir;
-    return `<div class="search-row search-file-row${focused}" id="sr-${idx}" data-idx="${idx}" role="treeitem" aria-level="${row.depth + 1}" aria-expanded="${!row.collapsed}" style="top:${idx * SEARCH_ROW_HEIGHT}px;padding-left:${pad}px" title="${esc(f.workspace ? `${f.workspace}/${f.relPath}` : f.relPath)}"><span class="tree-chevron">${chevron}</span><span class="tree-icon">${fileIconSvg(f.name, ext)}</span><span class="tree-name">${esc(f.name)}</span>${showDir ? `<span class="tree-dir-hint">${esc(f.dir)}</span>` : ''}<span class="row-actions">${showReplace ? `<button type="button" class="row-action-btn" data-act="replace" title="Replace All">${ICONS.replaceAll}</button>` : ''}<button type="button" class="row-action-btn" data-act="dismiss" title="Dismiss">${ICONS.dismiss}</button></span><span class="section-count">${row.count}</span></div>`;
+    return `<div class="search-row search-file-row${focused}" id="sr-${idx}" data-idx="${idx}" role="treeitem" aria-level="${row.depth + 1}" aria-expanded="${!row.collapsed}" style="top:${idx * SEARCH_ROW_HEIGHT}px;padding-left:${pad}px" title="${esc(f.workspace ? `${f.workspace}/${f.relPath}` : f.relPath)}"><span class="tree-chevron">${chevron}</span><span class="tree-icon">${fileIconSvg(f.name, ext)}</span><span class="tree-name">${esc(f.name)}</span>${showDir ? `<span class="tree-dir-hint">${esc(f.dir)}</span>` : ''}<span class="row-actions">${showReplace ? `<button type="button" class="row-action-btn" data-act="replace" title="Replace All" aria-label="Replace all in file">${ICONS.replaceAll}</button>` : ''}<button type="button" class="row-action-btn" data-act="dismiss" title="Dismiss" aria-label="Dismiss file">${ICONS.dismiss}</button></span><span class="section-count">${row.count}</span></div>`;
   }
 
   function renderResults() {

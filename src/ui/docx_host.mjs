@@ -3,7 +3,8 @@
 // dist/app.html as gzip+base64 inside an inert <script type="text/plain" id="skDocxPayload">; nothing touches it until
 // the first .docx is opened (same pattern as the PDF and Monaco payloads).
 
-export const DOCX_MAX_BYTES = 150 * 1024 * 1024;
+import { fileLimits } from '../file_limits.mjs';
+
 export const DOCX_ZOOM_MIN = 0.5;
 export const DOCX_ZOOM_MAX = 3;
 
@@ -56,7 +57,7 @@ export function loadDocxRuntime() {
  * Page breaks, headers/footers, tables, lists, images, footnotes and styles are rendered by docx-preview;
  * macros, comments and tracked-change metadata are ignored.
  */
-export async function mountDocxViewer(host, url, { zoom = 1, maxBytes = DOCX_MAX_BYTES } = {}) {
+export async function mountDocxViewer(host, url, { zoom = 1, maxBytes = fileLimits.get().docxMaxBytes } = {}) {
   pruneDetachedViewers();
   const lib = await loadDocxRuntime();
   const res = await fetch(url);
@@ -70,7 +71,7 @@ export async function mountDocxViewer(host, url, { zoom = 1, maxBytes = DOCX_MAX
     throw new Error(detail || `Document request failed (HTTP ${res.status})`);
   }
   const len = Number(res.headers.get('content-length'));
-  if (Number.isFinite(len) && len > maxBytes) throw new Error('Document is too large to preview inline');
+  if (Number.isFinite(len) && len > maxBytes) throw new Error('Document is too large to preview inline (limit: Settings → Files & Preview)');
   const data = await res.arrayBuffer();
   if (!host.isConnected) throw new Error('Preview closed');
 

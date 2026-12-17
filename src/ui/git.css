@@ -135,7 +135,6 @@
   flex: 1;
   min-width: 0;
   color: var(--sk-text-bright);
-  will-change: transform;
 }
 
 .dv-del {

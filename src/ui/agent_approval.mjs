@@ -1,3 +1,5 @@
+import { trapDialogTab } from './focus_trap.mjs';
+
 // Approval dialog for terminal input the agent wants to type. One request at a time, oldest first.
 export function createAgentApprovalDialog({ decide, doc = document, armMs = 400 }) {
   let queue = [];
@@ -62,6 +64,10 @@ export function createAgentApprovalDialog({ decide, doc = document, armMs = 400 
     const armTimer = armMs > 0 ? setTimeout(() => approvals.forEach((b) => (b.disabled = false)), armMs) : null;
 
     const onKey = (e) => {
+      if (e.key === 'Tab') {
+        trapDialogTab(host.querySelector('.sk-dialog'), e);
+        return;
+      }
       if (e.key !== 'Escape') return;
       e.preventDefault();
       e.stopPropagation();

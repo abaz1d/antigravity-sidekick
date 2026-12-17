@@ -213,8 +213,17 @@ export function createBottomPanel({
 
   async function select(name) {
     if (!PANELS.includes(name)) return false;
+    const switched = view.active !== name;
     view.active = name;
     applyActive();
+    if (switched) {
+      const target = name === 'problems' ? $('panelProblems') : name === 'output' ? $('panelOutput') : $('termViewport');
+      if (target) {
+        target.classList.remove('is-entering');
+        void target.offsetWidth;
+        target.classList.add('is-entering');
+      }
+    }
     if (name === 'terminal') {
       // Opens the drawer (and a first terminal if there is none yet), then re-fits xterm after being hidden
       await terminalCtrl.openDrawer();

@@ -4,7 +4,8 @@
 // gzip+base64 inside an inert <script type="text/plain" id="skPdfPayload">. Nothing here touches it until the first PDF
 // is opened, so startup cost stays unchanged (same pattern as the Monaco payload).
 
-export const PDF_MAX_BYTES = 200 * 1024 * 1024;
+import { fileLimits } from '../file_limits.mjs';
+
 export const PDF_ZOOM_MIN = 0.5;
 export const PDF_ZOOM_MAX = 4;
 
@@ -138,7 +139,7 @@ export function clampPdfZoom(z) {
  * and only rasterized while near the viewport; far-away canvases are released to keep memory low.
  * Resolves to { numPages, setZoom, getZoom, destroy }.
  */
-export async function mountPdfViewer(host, url, { zoom = 1, onPage, maxBytes = PDF_MAX_BYTES } = {}) {
+export async function mountPdfViewer(host, url, { zoom = 1, onPage, maxBytes = fileLimits.get().pdfMaxBytes } = {}) {
   pruneDetachedViewers();
   const pdfjs = await loadPdfRuntime();
   const res = await fetch(url);
@@ -152,7 +153,7 @@ export async function mountPdfViewer(host, url, { zoom = 1, onPage, maxBytes = P
     throw new Error(detail || `PDF request failed (HTTP ${res.status})`);
   }
   const len = Number(res.headers.get('content-length'));
-  if (Number.isFinite(len) && len > maxBytes) throw new Error('PDF is too large to preview inline');
+  if (Number.isFinite(len) && len > maxBytes) throw new Error('PDF is too large to preview inline (limit: Settings → Files & Preview)');
   const data = new Uint8Array(await res.arrayBuffer());
   const doc = await pdfjs.getDocument({ data, isEvalSupported: false }).promise;
   if (!host.isConnected) {

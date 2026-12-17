@@ -1,4 +1,4 @@
-import { SIDEBAR_SIDE_CHOICES, TERMINAL_POSITION_CHOICES, UI_THEME_CHOICES, WORKBENCH_LAYOUT_CHOICES } from './settings_view.mjs';
+import { SIDEBAR_MODE_CHOICES, SIDEBAR_SIDE_CHOICES, TERMINAL_POSITION_CHOICES, UI_THEME_CHOICES, WORKBENCH_LAYOUT_CHOICES } from './settings_view.mjs';
 
 const THEME_CMD_IDS = {
   dark: 'prefs.themeDark',
@@ -121,6 +121,7 @@ export function buildCommandPaletteItems(ctx) {
     { id: 'tasks.flutterRestart', category: 'Flutter', label: 'Hot Restart', keywords: 'task R', when: hasWorkspaces, run: () => actions.flutterHotRestart?.() },
     { id: 'tasks.stopAll', category: 'Tasks', label: 'Stop All Running Tasks', keywords: 'terminate kill', when: hasWorkspaces, run: () => actions.stopRunningTasks?.() },
     { id: 'services.refresh', category: 'Services', label: 'Refresh Tasks, Ports & Docker', run: () => actions.refreshServices?.() },
+    { id: 'services.workbench', category: 'Services', label: 'Open Services Workbench (Stack, Map & Ports)', keywords: 'services ports docker topology map', run: () => actions.openServicesWorkbench?.() },
     { id: 'services.usage', category: 'Services', label: 'Open Usage (AI Quota, Tokens & System)', keywords: 'quota cpu ram memory ai usage', run: () => actions.openUsage?.() },
     { id: 'terminal.new', category: 'Terminal', label: 'Create New Terminal', run: () => actions.newTerminal?.() },
     { id: 'terminal.monitor', category: 'Terminal', label: 'Monitor Terminal Sessions', keywords: 'sessions limit kill', run: () => actions.monitorTerminals?.() },
@@ -133,6 +134,13 @@ export function buildCommandPaletteItems(ctx) {
       label: `Workbench Layout: ${l.label}`,
       keywords: 'layout top rail focus drawer classic compact',
       run: () => actions.setLayout?.(l.value),
+    })),
+    ...SIDEBAR_MODE_CHOICES.map((m) => ({
+      id: `prefs.sidebarMode.${m.value}`,
+      category: 'View',
+      label: `Sidebar Behavior: ${m.label}`,
+      keywords: 'sidebar mode overlay docked auto drawer',
+      run: () => actions.setSidebarMode?.(m.value),
     })),
     ...SIDEBAR_SIDE_CHOICES.map((s) => ({
       id: `prefs.sidebarSide.${s.value}`,

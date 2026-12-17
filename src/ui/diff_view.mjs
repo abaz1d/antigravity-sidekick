@@ -210,9 +210,9 @@ export function createDiffView(deps) {
       <div class="dv-toolbar">
         <span class="dv-labels">${viewMode === 'side' ? `<span class="dv-label">${esc(labelL || '∅')}</span><span class="dv-label">${esc(labelR)}</span>` : `<span class="dv-label">${esc(labelL || '∅')} ↔ ${esc(labelR)}</span>`}</span>
         <span class="dv-count">${count ? `${count} change${count === 1 ? '' : 's'}` : 'No changes'}</span>
-        <button type="button" class="icon-btn" data-dv-nav="-1" title="Previous Change (⇧⌥F5)" ${count ? '' : 'disabled'}>${ci('arrow-up')}</button>
-        <button type="button" class="icon-btn" data-dv-nav="1" title="Next Change (⌥F5)" ${count ? '' : 'disabled'}>${ci('arrow-down')}</button>
-        <button type="button" class="icon-btn" data-dv-toggle="1" title="${viewMode === 'side' ? 'Inline View' : 'Side by Side View'}">${ci(viewMode === 'side' ? 'diff-single' : 'diff')}</button>
+        <button type="button" class="icon-btn" data-dv-nav="-1" title="Previous Change (⇧⌥F5)" aria-label="Previous Change" ${count ? '' : 'disabled'}>${ci('arrow-up')}</button>
+        <button type="button" class="icon-btn" data-dv-nav="1" title="Next Change (⌥F5)" aria-label="Next Change" ${count ? '' : 'disabled'}>${ci('arrow-down')}</button>
+        <button type="button" class="icon-btn" data-dv-toggle="1" title="${viewMode === 'side' ? 'Inline View' : 'Side by Side View'}" aria-label="${viewMode === 'side' ? 'Switch to Inline View' : 'Switch to Side by Side View'}">${ci(viewMode === 'side' ? 'diff-single' : 'diff')}</button>
       </div>
       <div class="dv-scroller scroller ${viewMode === 'inline' ? 'is-inline' : 'is-side'}" tabindex="0"><div class="dv-spacer"><div class="dv-window"></div></div></div>
     </div>`;
@@ -654,10 +654,10 @@ export function createDiffView(deps) {
       <div class="dv-toolbar">
         <span class="dv-labels">${viewMode === 'side' ? `<span class="dv-label">${esc(labelL || '∅')}</span><span class="dv-label">${esc(labelR)}</span>` : `<span class="dv-label">${esc(labelL || '∅')} ↔ ${esc(labelR)}</span>`}</span>
         <span class="dv-count"></span>
-        <button type="button" class="icon-btn" data-dv-nav="-1" title="Previous Change (⇧⌥F5)" disabled>${ci('arrow-up')}</button>
-        <button type="button" class="icon-btn" data-dv-nav="1" title="Next Change (⌥F5)" disabled>${ci('arrow-down')}</button>
-        ${canOpen ? `<button type="button" class="icon-btn" data-dv-openfile="1" title="Open File">${ci('go-to-file')}</button>` : ''}
-        <button type="button" class="icon-btn" data-dv-toggle="1" title="${viewMode === 'side' ? 'Inline View' : 'Side by Side View'}">${ci(viewMode === 'side' ? 'diff-single' : 'diff')}</button>
+        <button type="button" class="icon-btn" data-dv-nav="-1" title="Previous Change (⇧⌥F5)" aria-label="Previous Change" disabled>${ci('arrow-up')}</button>
+        <button type="button" class="icon-btn" data-dv-nav="1" title="Next Change (⌥F5)" aria-label="Next Change" disabled>${ci('arrow-down')}</button>
+        ${canOpen ? `<button type="button" class="icon-btn" data-dv-openfile="1" title="Open File" aria-label="Open File">${ci('go-to-file')}</button>` : ''}
+        <button type="button" class="icon-btn" data-dv-toggle="1" title="${viewMode === 'side' ? 'Inline View' : 'Side by Side View'}" aria-label="${viewMode === 'side' ? 'Switch to Inline View' : 'Switch to Side by Side View'}">${ci(viewMode === 'side' ? 'diff-single' : 'diff')}</button>
       </div>
       <div class="dv-editor"></div>
     </div>`;

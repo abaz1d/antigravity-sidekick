@@ -316,7 +316,7 @@ export function renderPlanHtml(plan, { isBusy = false, regenerating = new Set() 
             <button type="button" class="row-action-btn" data-plan-remove="${esc(g.key)}" title="Remove this commit (its files are left out)" aria-label="Remove commit ${idx + 1}">${ci('trash')}</button>
           </span>
         </div>
-        <textarea class="scm-plan-input" rows="3" data-plan-msg="${esc(g.key)}" spellcheck="true" placeholder="Commit message">${esc(g.message)}</textarea>
+        <textarea class="scm-plan-input" rows="3" data-plan-msg="${esc(g.key)}" spellcheck="true" placeholder="Commit message" aria-label="Commit ${idx + 1} message">${esc(g.message)}</textarea>
         ${
           g.stale && files.length
             ? `<div class="scm-plan-stale">Files changed since this message was written. <a href="#" data-plan-regen="${esc(g.key)}">Regenerate</a></div>`

@@ -503,7 +503,7 @@ export function createGitUi(deps) {
 
   function renderGraph(ws, { fileIconSvg }) {
     const log = state.gitLogByWs.get(ws);
-    const search = `<div class="scm-graph-search"><input type="search" id="gitGraphSearch" placeholder="Search commits (message, @author or SHA)" value="${esc(log?.search || '')}" spellcheck="false" autocomplete="off"></div>`;
+    const search = `<div class="scm-graph-search"><input type="search" id="gitGraphSearch" placeholder="Search commits (message, @author or SHA)" aria-label="Search commits" value="${esc(log?.search || '')}" spellcheck="false" autocomplete="off"></div>`;
     if (!log || (log.loading && !log.commits?.length)) {
       if (!log) queueMicrotask(() => loadLog(ws));
       return `${search}<div class="sidebar-empty">Loading commit history…</div>`;
