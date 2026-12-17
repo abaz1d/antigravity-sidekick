@@ -444,12 +444,17 @@ textarea:focus-visible,
 
 /* Close action lives in a 28px slot; visible on the active tab and on hover */
 .tab-close {
-  width: 20px;
-  height: 20px;
-  margin: 0 4px 0 4px;
-  padding: 2px;
+  width: 24px;
+  height: 24px;
+  margin: 0 3px;
+  padding: 4px;
   border-radius: 5px;
   color: var(--sk-icon);
+  transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease, scale 90ms ease-out;
+}
+
+.tab-close:active {
+  scale: 0.92;
 }
 
 .tab-close:hover {
@@ -555,7 +560,11 @@ textarea:focus-visible,
   font-size: 12px;
   font-weight: 500;
   gap: 5px;
-  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, scale 90ms ease-out;
+}
+
+.btn-sm:active:not(:disabled) {
+  scale: 0.97;
 }
 
 .btn-sm.primary {
