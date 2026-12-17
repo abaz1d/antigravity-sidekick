@@ -5059,10 +5059,10 @@ function renderSidebar() {
         state.expandedDirs.size === 0 &&
         state.roots.every((r) => state.collapsedRoots.has(r.workspace));
       actionsEl.innerHTML = `
-        <button type="button" class="icon-btn" id="actNewFile" title="New File…">${ICONS.fileAdd}</button>
-        <button type="button" class="icon-btn" id="actNewFolder" title="New Folder…">${ICONS.folderAdd}</button>
-        <button type="button" class="icon-btn" id="actCollapseAll" title="${allRootsCollapsed ? 'Expand Folders in Explorer' : 'Collapse Folders in Explorer'}">${allRootsCollapsed ? ICONS.expandAll : ICONS.collapseAll}</button>
-        <button type="button" class="icon-btn" id="actRefresh" title="Refresh Explorer (⇧⌘R)">${ICONS.refresh}</button>
+        <button type="button" class="icon-btn" id="actNewFile" title="New File…" aria-label="New File">${ICONS.fileAdd}</button>
+        <button type="button" class="icon-btn" id="actNewFolder" title="New Folder…" aria-label="New Folder">${ICONS.folderAdd}</button>
+        <button type="button" class="icon-btn" id="actCollapseAll" title="${allRootsCollapsed ? 'Expand Folders in Explorer' : 'Collapse Folders in Explorer'}" aria-label="${allRootsCollapsed ? 'Expand Folders in Explorer' : 'Collapse Folders in Explorer'}">${allRootsCollapsed ? ICONS.expandAll : ICONS.collapseAll}</button>
+        <button type="button" class="icon-btn" id="actRefresh" title="Refresh Explorer (⇧⌘R)" aria-label="Refresh Explorer">${ICONS.refresh}</button>
       `;
       $('actNewFile').onclick = () => explorerCtrl.startNewEntry('newFile');
       $('actNewFolder').onclick = () => explorerCtrl.startNewEntry('newDir');
@@ -5090,9 +5090,9 @@ function renderSidebar() {
     titleEl.textContent = 'Source Control';
     const primaryRepo = getGitRepoRoots()[0] || null;
     actionsEl.innerHTML = `
-      ${primaryRepo ? `<button type="button" class="icon-btn" id="actQuickCommit" title="Commit (⌘Enter)">${ICONS.check}</button>` : ''}
-      <button type="button" class="icon-btn" id="actRefreshGit" title="Refresh Source Control">${ICONS.refresh}</button>
-      ${primaryRepo ? `<button type="button" class="icon-btn" id="actMoreGit" title="Views and More Actions...">${ICONS.ellipsis}</button>` : ''}
+      ${primaryRepo ? `<button type="button" class="icon-btn" id="actQuickCommit" title="Commit (⌘Enter)" aria-label="Commit changes">${ICONS.check}</button>` : ''}
+      <button type="button" class="icon-btn" id="actRefreshGit" title="Refresh Source Control" aria-label="Refresh Source Control">${ICONS.refresh}</button>
+      ${primaryRepo ? `<button type="button" class="icon-btn" id="actMoreGit" title="Views and More Actions..." aria-label="More Source Control actions">${ICONS.ellipsis}</button>` : ''}
     `;
     const btnQuickCommit = $('actQuickCommit');
     if (btnQuickCommit && primaryRepo) {
@@ -5335,18 +5335,18 @@ function renderGitBody(container) {
         const actionsHtml =
           mode === 'staged'
             ? `
-              <button type="button" class="row-action-btn" data-scm-open-ws="${esc(ws)}" data-scm-open-rel="${esc(item.relPath)}" title="Open File">${ICONS.openFile}</button>
-              <button type="button" class="row-action-btn" data-scm-unstage-ws="${esc(ws)}" data-scm-unstage-rel="${esc(item.relPath)}" title="Unstage Changes">${ICONS.minus}</button>
+              <button type="button" class="row-action-btn" data-scm-open-ws="${esc(ws)}" data-scm-open-rel="${esc(item.relPath)}" title="Open File" aria-label="Open ${esc(item.name)}">${ICONS.openFile}</button>
+              <button type="button" class="row-action-btn" data-scm-unstage-ws="${esc(ws)}" data-scm-unstage-rel="${esc(item.relPath)}" title="Unstage Changes" aria-label="Unstage ${esc(item.name)}">${ICONS.minus}</button>
             `
             : mode === 'merged'
               ? `
-                <button type="button" class="row-action-btn" data-scm-open-ws="${esc(ws)}" data-scm-open-rel="${esc(item.relPath)}" title="Open File">${ICONS.openFile}</button>
-                <button type="button" class="row-action-btn" data-scm-stage-ws="${esc(ws)}" data-scm-stage-rel="${esc(item.relPath)}" title="Stage Changes">${ICONS.plus}</button>
+                <button type="button" class="row-action-btn" data-scm-open-ws="${esc(ws)}" data-scm-open-rel="${esc(item.relPath)}" title="Open File" aria-label="Open ${esc(item.name)}">${ICONS.openFile}</button>
+                <button type="button" class="row-action-btn" data-scm-stage-ws="${esc(ws)}" data-scm-stage-rel="${esc(item.relPath)}" title="Stage Changes" aria-label="Stage ${esc(item.name)}">${ICONS.plus}</button>
               `
               : `
-                <button type="button" class="row-action-btn" data-scm-open-ws="${esc(ws)}" data-scm-open-rel="${esc(item.relPath)}" title="Open File">${ICONS.openFile}</button>
-                <button type="button" class="row-action-btn" data-scm-discard-ws="${esc(ws)}" data-scm-discard-rel="${esc(item.relPath)}" data-scm-discard-untracked="${item.untracked ? '1' : '0'}" title="Discard Changes">${ICONS.discard}</button>
-                <button type="button" class="row-action-btn" data-scm-stage-ws="${esc(ws)}" data-scm-stage-rel="${esc(item.relPath)}" title="Stage Changes">${ICONS.plus}</button>
+                <button type="button" class="row-action-btn" data-scm-open-ws="${esc(ws)}" data-scm-open-rel="${esc(item.relPath)}" title="Open File" aria-label="Open ${esc(item.name)}">${ICONS.openFile}</button>
+                <button type="button" class="row-action-btn" data-scm-discard-ws="${esc(ws)}" data-scm-discard-rel="${esc(item.relPath)}" data-scm-discard-untracked="${item.untracked ? '1' : '0'}" title="Discard Changes" aria-label="Discard ${esc(item.name)}">${ICONS.discard}</button>
+                <button type="button" class="row-action-btn" data-scm-stage-ws="${esc(ws)}" data-scm-stage-rel="${esc(item.relPath)}" title="Stage Changes" aria-label="Stage ${esc(item.name)}">${ICONS.plus}</button>
               `;
 
         return `
@@ -5390,7 +5390,7 @@ function renderGitBody(container) {
           <span class="tree-chevron">${repoOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
           <span class="tree-name scm-repo-name">${esc(r.name)}</span>
           <span class="row-actions">
-            <button type="button" class="row-action-btn" data-scm-more-ws="${esc(ws)}" title="More Actions...">${ICONS.ellipsis}</button>
+            <button type="button" class="row-action-btn" data-scm-more-ws="${esc(ws)}" title="More Actions..." aria-label="More actions for ${esc(r.name)}">${ICONS.ellipsis}</button>
           </span>
           ${g.totalChanges > 0 ? `<span class="section-count">${g.totalChanges}</span>` : ''}
           <button type="button" class="scm-repo-chip" data-open-branches="${esc(ws)}" title="Checkout Branch (${esc(branchLabel)})">${ICONS.branch}<span>${esc(branchLabel)}</span></button>
@@ -5456,6 +5456,7 @@ function renderGitBody(container) {
             class="scm-msg-input"
             rows="1"
             data-scm-ws="${esc(ws)}"
+            aria-label="Commit message for ${esc(branchLabel)}"
             placeholder='Message (⌘Enter to commit on "${esc(branchLabel)}")'
             spellcheck="true">${esc(msgVal)}</textarea>
           <button
@@ -5578,7 +5579,7 @@ function renderGitBody(container) {
           <span class="scm-graph-title">Graph</span>
           ${repoSelectHtml}
           <span class="row-actions">
-            <button type="button" class="row-action-btn" data-scm-refresh-log="${esc(activeGraphWs)}" title="Refresh Graph">${ICONS.refresh}</button>
+            <button type="button" class="row-action-btn" data-scm-refresh-log="${esc(activeGraphWs)}" title="Refresh Graph" aria-label="Refresh Graph">${ICONS.refresh}</button>
           </span>
         </div>
         ${graphBodyHtml}
@@ -5976,6 +5977,8 @@ function renderTabs() {
                         ? ci('settings-gear')
                         : t.kind === 'system'
                         ? ci('device-desktop')
+                        : t.kind === 'services'
+                        ? ci('server-process')
                         : t.kind === 'terminals'
                           ? ci('terminal')
                           : fileIconSvg(t.relPath || t.name, ext);
@@ -6000,7 +6003,11 @@ function renderTabs() {
                         ? `<span class="tab-badge">${t.db?.driver === 'redis' ? 'KEY' : t.db?.driver === 'mongodb' ? 'COL' : 'DB'}</span>${t.db?.pending?.size ? '<span class="tab-dirty-dot" title="Unsaved table changes"></span>' : ''}`
                         : t.kind === 'db-query'
                           ? `<span class="tab-badge">${t.dbQuery?.mode === 'monitor' ? 'MON' : t.dbQuery?.mode === 'info' ? 'INFO' : t.dbQuery?.mode === 'erd' ? 'ERD' : t.dbQuery?.driver === 'redis' ? 'CLI' : t.dbQuery?.driver === 'mongodb' ? 'MONGO' : 'SQL'}</span>`
-                          : '';
+                          : t.kind === 'services'
+                            ? '<span class="tab-badge">SVC</span>'
+                            : t.badge
+                              ? `<span class="tab-badge">${esc(t.badge)}</span>`
+                              : '';
         const tabTip =
           t.kind === 'search-editor'
             ? `Search Editor · ${t.searchSnapshot?.query || ''}`
@@ -6010,6 +6017,8 @@ function renderTabs() {
             ? 'Sidekick Settings'
             : t.kind === 'system'
             ? 'Usage: AI tokens, Sidekick and device'
+            : t.kind === 'services'
+            ? 'Services Workbench: Tasks, Topology Map & Ports'
             : t.kind === 'terminals'
             ? 'Terminal Sessions Monitor'
             : t.kind === 'ssh'
@@ -6030,7 +6039,9 @@ function renderTabs() {
                     ? `${t.workspace ? `${t.workspace}/` : ''}${t.relPath} (${t.staged ? 'Staged Diff' : 'Working Tree Diff'})`
                     : t.untitled
                       ? `${t.name} (Unsaved)`
-                      : `${t.workspace ? `${t.workspace}/` : ''}${t.relPath}`;
+                      : t.virtual
+                        ? t.tooltip || t.name
+                        : `${t.workspace ? `${t.workspace}/` : ''}${t.relPath}`;
         const isDirty = codeEditorCtrl.isTabDirty(t);
         const tabGit = t.kind === 'file' && !t.untitled ? getFileGitStatus(t.workspace || state.workspace, t.relPath) : null;
         const tabGitCls = tabGit ? `git-${tabGit}` : '';
@@ -6999,16 +7010,24 @@ function syncPaletteAlignment() {
   }
 }
 
+let palettePreviousFocus = null;
+
 function showPaletteBackdrop() {
   const backdrop = $('paletteBackdrop');
   if (!backdrop) return;
+  if (backdrop.hidden) palettePreviousFocus = document.activeElement;
   backdrop.hidden = false;
   syncPaletteAlignment();
 }
 
 function closePalette() {
   state.paletteMode = null;
-  $('paletteBackdrop').hidden = true;
+  const backdrop = $('paletteBackdrop');
+  if (backdrop) backdrop.hidden = true;
+  if (palettePreviousFocus?.isConnected) {
+    palettePreviousFocus.focus?.();
+  }
+  palettePreviousFocus = null;
 }
 
 /** Generic Quick Pick: items [{ label, description, value }], onPick(value). */

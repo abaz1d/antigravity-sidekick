@@ -297,6 +297,74 @@ test('API view: request tabs, assertions, captured vars, tests result and row me
       assert.equal(h.calls.some((c) => c.action === 'rename'), false);
       assert.match(h.side.textContent, /unsaved changes in an open tab/);
     }
+
+    // ---- Studio Workbench: Inspector, Split toggle, JSON Tree Capture/Assert, Auth eye, Search, Pins & Runner tab ----
+    {
+      const h = await harness(createApiController);
+      await h.controller.loadCollections();
+      h.controller.renderApiSidebarBody(h.side);
+
+      // Pin a request
+      const pinBtn = h.side.querySelector('[data-api-pin=".sidekick/api/Core/Alpha.bru"]');
+      assert.ok(pinBtn, 'pin button should exist on request row');
+      pinBtn.click();
+      assert.match(h.side.textContent, /Pinned/);
+
+      // Full runner report tab
+      h.side.querySelector('[data-api-run]').click();
+      await tick(10);
+      document.getElementById('btnApiRunOpenTab').click();
+      const runnerTab = [...h.tabs.values()].at(-1);
+      h.controller.renderApiTabBody(runnerTab, h.view);
+      assert.ok(h.view.querySelector('.api-runner-workbench'));
+      assert.match(h.view.textContent, /1\/2 passed/);
+
+      // Open request with Bearer auth + JSON response
+      h.controller.openNewRequestTab({
+        name: 'CreateOrder',
+        method: 'POST',
+        url: 'http://127.0.0.1/orders?env={{TARGET_ENV}}',
+        auth: { type: 'bearer', token: 'secret-token' },
+        body: { mode: 'json', raw: '{"a":1}' },
+      });
+      const tab = [...h.tabs.values()].at(-1);
+      h.controller.renderApiTabBody(tab, h.view);
+
+      // Auth eye toggle
+      h.view.querySelector('[data-req-tab="auth"]').click();
+      const tokInput = document.getElementById('apiAuthToken');
+      assert.equal(tokInput.getAttribute('type'), 'password');
+      document.getElementById('btnApiToggleAuthSecret').click();
+      assert.equal(document.getElementById('apiAuthToken').getAttribute('type'), 'text');
+
+      // Split layout toggle & Inspector Code tab
+      document.getElementById('btnApiLayoutToggle').click();
+      assert.ok(h.view.querySelector('.api-split.is-horizontal'));
+      document.getElementById('btnApiInspectorToggle').click();
+      assert.ok(h.view.querySelector('.api-inspector'));
+      h.view.querySelector('[data-insp-tab="code"]').click();
+      h.view.querySelector('[data-code-lang="fetch"]').click();
+      assert.match(h.view.querySelector('.api-insp-code').textContent, /await fetch\(/);
+
+      // Send, search response, then Tree view + Capture/Assert
+      document.getElementById('btnApiSend').click();
+      await tick(10);
+      const searchInp = document.getElementById('apiResSearch');
+      searchInp.value = '"a"';
+      searchInp.dispatchEvent(new window.Event('input'));
+      assert.equal(document.getElementById('apiResMatchCount').textContent, '1/1');
+
+      document.getElementById('btnApiTreeToggle').click();
+      const capBtn = h.view.querySelector('[data-json-capture="res.body.a"]');
+      assert.ok(capBtn, 'JSON tree should expose + Var button');
+      capBtn.click();
+      assert.ok(tab.api.request.vars.post.some((v) => v.value === 'res.body.a'));
+
+      const asrtBtn = h.view.querySelector('[data-json-assert="res.body.a"]');
+      assert.ok(asrtBtn, 'JSON tree should expose + Assert button');
+      asrtBtn.click();
+      assert.ok(tab.api.request.assertions.some((x) => x.key === 'res.body.a' && x.value === 'eq 1'));
+    }
   } finally {
     dom.restore();
   }

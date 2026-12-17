@@ -510,7 +510,12 @@ textarea:focus-visible,
   color: var(--sk-button-secondary-fg);
   font-size: 12px;
   font-weight: 500;
-  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, scale 90ms ease-out;
+}
+
+.action-chip:not(.editor-action):active:not(:disabled),
+.action-chip.editor-action:active:not(:disabled) {
+  scale: 0.96;
 }
 
 .action-chip:not(.editor-action):hover {

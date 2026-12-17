@@ -2,6 +2,7 @@ import { esc, highlightLine } from '../highlight.mjs';
 import { isSensitiveHeaderKey } from './settings_view.mjs';
 import { ci } from './codicons.mjs';
 import { resolveApiLimits } from '../api_limits.mjs';
+import { wireSashDrag } from './sash_drag.mjs';
 
 const API_ICONS = {
   importIcon: ci('cloud-download'),
@@ -11,6 +12,28 @@ const API_ICONS = {
   folderOpen: ci('folder-opened'),
   unlink: ci('close'),
   run: ci('play'),
+  runAll: ci('run-all'),
+  eye: ci('eye'),
+  eyeClosed: ci('eye-closed'),
+  lock: ci('lock'),
+  pin: ci('pinned'),
+  splitV: ci('split-vertical'),
+  splitH: ci('split-horizontal'),
+  code: ci('code'),
+  search: ci('search'),
+  copy: ci('copy'),
+  check: ci('check'),
+  warning: ci('warning'),
+  edit: ci('edit'),
+  preview: ci('open-preview'),
+  tree: ci('list-tree'),
+  close: ci('close'),
+  chevronRight: ci('chevron-right'),
+  chevronDown: ci('chevron-down'),
+  up: ci('chevron-up'),
+  down: ci('chevron-down'),
+  vars: ci('symbol-variable'),
+  shield: ci('shield'),
 };
 
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'WS'];
@@ -101,6 +124,253 @@ function cloneRequest(req) {
   };
 }
 
+function validateJsonBody(raw) {
+  const src = String(raw || '');
+  if (!src.trim()) return { empty: true, valid: true, templated: false, message: 'Empty JSON body' };
+  try {
+    JSON.parse(src);
+    return { empty: false, valid: true, templated: false, message: 'Valid JSON' };
+  } catch (err) {
+    // Allow unquoted {{VAR}} placeholders in .bru JSON templates when checking structure
+    const patched = src.replace(/:\s*\{\{\s*[A-Za-z0-9_.-]+\s*\}\}/g, ': 0');
+    if (patched !== src) {
+      try {
+        JSON.parse(patched);
+        return { empty: false, valid: true, templated: true, message: 'Valid JSON (with {{var}})' };
+      } catch {
+        // Fall through to report original parse error
+      }
+    }
+    return { empty: false, valid: false, templated: false, message: err?.message || 'Invalid JSON' };
+  }
+}
+
+function renderPasswordWrapHtml(inputHtml, shown, toggleId, label = 'Toggle visibility') {
+  return `
+    <div class="db-password-wrap api-secret-wrap">
+      ${inputHtml}
+      <button type="button" class="db-password-toggle" id="${esc(toggleId)}" title="${esc(shown ? 'Hide value' : 'Show value')}" aria-label="${esc(label)}" aria-pressed="${shown}">${shown ? API_ICONS.eyeClosed : API_ICONS.eye}</button>
+    </div>
+  `;
+}
+
+function renderSafeMarkdownHtml(md) {
+  const lines = String(md || '').split(/\r?\n/);
+  if (!lines.some((l) => l.trim())) {
+    return '<div class="sidebar-empty">No endpoint documentation yet. Switch to Edit to add Markdown notes.</div>';
+  }
+  const out = [];
+  let inCode = false;
+  let inList = false;
+  const closeList = () => {
+    if (inList) {
+      out.push('</ul>');
+      inList = false;
+    }
+  };
+  const inlineFmt = (txt) =>
+    esc(txt)
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+  for (const line of lines) {
+    if (line.trim().startsWith('```')) {
+      closeList();
+      if (!inCode) {
+        out.push('<pre class="api-docs-code">');
+        inCode = true;
+      } else {
+        out.push('</pre>');
+        inCode = false;
+      }
+      continue;
+    }
+    if (inCode) {
+      out.push(`${esc(line)}\n`);
+      continue;
+    }
+    const h = line.match(/^(#{1,3})\s+(.*)$/);
+    if (h) {
+      closeList();
+      const lvl = h[1].length + 2;
+      out.push(`<h${lvl} class="api-docs-h">${inlineFmt(h[2])}</h${lvl}>`);
+      continue;
+    }
+    const li = line.match(/^\s*[-*]\s+(.*)$/);
+    if (li) {
+      if (!inList) {
+        out.push('<ul class="api-docs-list">');
+        inList = true;
+      }
+      out.push(`<li>${inlineFmt(li[1])}</li>`);
+      continue;
+    }
+    closeList();
+    if (!line.trim()) out.push('<div class="api-docs-gap"></div>');
+    else out.push(`<p>${inlineFmt(line)}</p>`);
+  }
+  closeList();
+  if (inCode) out.push('</pre>');
+  return `<div class="api-docs-preview">${out.join('')}</div>`;
+}
+
+function renderNumberedCodeHtml(text, { isJson = false, searchQuery = '', activeMatchIdx = 0 } = {}) {
+  const lines = String(text ?? '').split(/\r?\n/);
+  const q = String(searchQuery || '').trim().toLowerCase();
+  let matchLineNums = [];
+  if (q) {
+    lines.forEach((l, i) => {
+      if (l.toLowerCase().includes(q)) matchLineNums.push(i);
+    });
+  }
+  const activeLine = matchLineNums.length ? matchLineNums[((activeMatchIdx % matchLineNums.length) + matchLineNums.length) % matchLineNums.length] : -1;
+  const rows = lines
+    .map((line, i) => {
+      const isMatch = q ? line.toLowerCase().includes(q) : false;
+      const isActive = i === activeLine;
+      const content = isJson ? highlightLine(line, 'json') : esc(line);
+      return `<div class="api-code-line${isMatch ? ' is-match' : ''}${isActive ? ' is-active-match' : ''}" data-line="${i + 1}"><span class="api-ln">${i + 1}</span><span class="api-lc">${content || ' '}</span></div>`;
+    })
+    .join('');
+  return {
+    html: `<div class="api-code-lines">${rows}</div>`,
+    matchCount: matchLineNums.length,
+    activeMatchPos: matchLineNums.length ? (((activeMatchIdx % matchLineNums.length) + matchLineNums.length) % matchLineNums.length) + 1 : 0,
+  };
+}
+
+function renderJsonTreeHtml(parsed, collapsedPaths) {
+  let nodeCount = 0;
+  const MAX_NODES = 600;
+  let truncated = false;
+
+  const formatLeaf = (v) => {
+    if (v === null) return '<span class="tok-kw">null</span>';
+    if (typeof v === 'boolean') return `<span class="tok-kw">${v}</span>`;
+    if (typeof v === 'number') return `<span class="tok-num">${v}</span>`;
+    const s = String(v);
+    const short = s.length > 140 ? `${s.slice(0, 140)}…` : s;
+    return `<span class="tok-str">"${esc(short)}"</span>`;
+  };
+
+  const renderNode = (keyLabel, val, path, depth, leafName) => {
+    if (nodeCount >= MAX_NODES) {
+      truncated = true;
+      return '';
+    }
+    nodeCount++;
+    const isObj = val !== null && typeof val === 'object';
+    const isArr = Array.isArray(val);
+    const pad = 8 + depth * 14;
+    if (!isObj) {
+      const suggestKey = String(leafName || 'val').replace(/[^A-Za-z0-9_]/g, '_') || 'val';
+      const assertVal = val === null ? 'isNull' : `eq ${typeof val === 'string' ? val : JSON.stringify(val)}`;
+      return `
+        <div class="api-jtree-row" style="padding-left:${pad}px">
+          <span class="api-jtree-spacer"></span>
+          ${keyLabel !== null ? `<span class="api-jtree-key">${esc(keyLabel)}</span><span class="api-jtree-colon">:</span>` : ''}
+          <span class="api-jtree-val">${formatLeaf(val)}</span>
+          <span class="api-jtree-actions">
+            <button type="button" class="action-chip" data-json-capture="${esc(path)}" data-json-key="${esc(suggestKey)}" title="Capture into vars:post-response">+ Var</button>
+            <button type="button" class="action-chip" data-json-assert="${esc(path)}" data-json-val="${esc(assertVal)}" title="Add assertion for this value">+ Assert</button>
+          </span>
+        </div>`;
+    }
+    const entries = isArr ? val.map((v, idx) => [String(idx), v, `${path}[${idx}]`, `${leafName}_${idx}`]) : Object.entries(val).map(([k, v]) => [k, v, /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) ? `${path}.${k}` : `${path}['${k}']`, k]);
+    const isCollapsed = collapsedPaths.has(path);
+    const summary = isArr ? `[${entries.length}]` : `{${entries.length}}`;
+    const childrenHtml = isCollapsed
+      ? ''
+      : entries.map(([k, v, childPath, lName]) => renderNode(isArr ? `[${k}]` : k, v, childPath, depth + 1, lName)).join('');
+    return `
+      <div class="api-jtree-branch">
+        <div class="api-jtree-row is-branch" style="padding-left:${pad}px">
+          <button type="button" class="api-jtree-toggle" data-jtree-toggle="${esc(path)}" aria-expanded="${!isCollapsed}">${isCollapsed ? API_ICONS.chevronRight : API_ICONS.chevronDown}</button>
+          ${keyLabel !== null ? `<span class="api-jtree-key">${esc(keyLabel)}</span><span class="api-jtree-colon">:</span>` : ''}
+          <span class="api-jtree-summary">${esc(summary)}</span>
+          <span class="api-jtree-actions">
+            ${isArr ? `<button type="button" class="action-chip" data-json-assert="${esc(path)}" data-json-val="length ${entries.length}" title="Assert array length">+ Length</button>` : ''}
+            <button type="button" class="action-chip" data-json-copy="${esc(path)}" title="Copy JSON path">Path</button>
+          </span>
+        </div>
+        ${childrenHtml}
+      </div>`;
+  };
+
+  const treeHtml = renderNode('res.body', parsed, 'res.body', 0, 'body');
+  return `${treeHtml}${truncated ? '<div class="notice-banner">Tree view capped at 600 nodes — switch to Pretty or Raw for the full payload.</div>' : ''}`;
+}
+
+function generateCodeSnippet(lang, req, varsMap) {
+  const resolveSafe = (str) =>
+    String(str || '').replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (m, k) => {
+      const entry = varsMap?.get(k);
+      if (!entry || entry.value === '••••' || entry.scope === 'inherited') return m;
+      return entry.value;
+    });
+
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'WS') {
+    const wsUrl = resolveSafe(req.url) || 'wss://echo.websocket.org';
+    if (lang === 'python') return `import asyncio, websockets\n\nasync def main():\n    async with websockets.connect(${JSON.stringify(wsUrl)}) as ws:\n        await ws.send(${JSON.stringify(req.body?.raw || 'ping')})\n        print(await ws.recv())\n\nasyncio.run(main())`;
+    if (lang === 'go') return `// Install: go get github.com/gorilla/websocket\nconn, _, err := websocket.DefaultDialer.Dial(${JSON.stringify(wsUrl)}, nil)`;
+    return `const ws = new WebSocket(${JSON.stringify(wsUrl)});\nws.onopen = () => ws.send(${JSON.stringify(req.body?.raw || 'ping')});\nws.onmessage = (e) => console.log(e.data);`;
+  }
+
+  let url = resolveSafe(req.url) || 'https://api.example.com';
+  const queryPairs = (req.params || []).filter((p) => p.enabled !== false && p.key.trim() && p.in !== 'path');
+  if (queryPairs.length) {
+    const qs = queryPairs.map((p) => `${encodeURIComponent(p.key.trim())}=${encodeURIComponent(resolveSafe(p.value))}`).join('&');
+    url += (url.includes('?') ? '&' : '?') + qs;
+  }
+  const headers = {};
+  for (const h of req.headers || []) {
+    if (h.enabled !== false && h.key.trim()) headers[h.key.trim()] = resolveSafe(h.value);
+  }
+  if (req.auth?.type === 'bearer' && req.auth.token) headers.Authorization = `Bearer ${resolveSafe(req.auth.token)}`;
+  else if (req.auth?.type === 'basic') headers.Authorization = `Basic <base64(${req.auth.username || 'user'}:${req.auth.password ? '***' : ''})>`;
+  else if (req.auth?.type === 'apikey' && req.auth.key && req.auth.in !== 'query') headers[req.auth.key] = resolveSafe(req.auth.value);
+
+  const hasBody = method !== 'GET' && method !== 'HEAD' && req.body?.mode && req.body.mode !== 'none';
+  if (hasBody && req.body.mode === 'json' && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const bodyStr = hasBody && (req.body.mode === 'json' || req.body.mode === 'text') ? resolveSafe(req.body.raw) : '';
+
+  if (lang === 'fetch') {
+    const opts = { method };
+    if (Object.keys(headers).length) opts.headers = headers;
+    if (bodyStr) opts.body = bodyStr;
+    return `const res = await fetch(${JSON.stringify(url)}, ${JSON.stringify(opts, null, 2)});\nconst data = await res.json();\nconsole.log(res.status, data);`;
+  }
+  if (lang === 'axios') {
+    const cfg = { method: method.toLowerCase(), url };
+    if (Object.keys(headers).length) cfg.headers = headers;
+    if (bodyStr) {
+      try { cfg.data = JSON.parse(bodyStr); } catch { cfg.data = bodyStr; }
+    }
+    return `import axios from 'axios';\n\nconst { status, data } = await axios(${JSON.stringify(cfg, null, 2)});\nconsole.log(status, data);`;
+  }
+  if (lang === 'python') {
+    const hLine = Object.keys(headers).length ? `headers = ${JSON.stringify(headers, null, 2)}\n` : '';
+    const dLine = bodyStr ? `data = ${JSON.stringify(bodyStr)}\n` : '';
+    const args = [JSON.stringify(method), JSON.stringify(url)];
+    if (hLine) args.push('headers=headers');
+    if (dLine) args.push('data=data');
+    return `import requests\n\n${hLine}${dLine}res = requests.request(${args.join(', ')})\nprint(res.status_code, res.text)`;
+  }
+  if (lang === 'go') {
+    const bodyArg = bodyStr ? `strings.NewReader(${JSON.stringify(bodyStr)})` : 'nil';
+    const hdrLines = Object.entries(headers).map(([k, v]) => `req.Header.Set(${JSON.stringify(k)}, ${JSON.stringify(v)})`).join('\n');
+    return `req, err := http.NewRequest(${JSON.stringify(method)}, ${JSON.stringify(url)}, ${bodyArg})\n${hdrLines ? `${hdrLines}\n` : ''}resp, err := http.DefaultClient.Do(req)`;
+  }
+  // curl
+  const parts = [`curl -X ${method} '${url.replace(/'/g, "'\\''")}'`];
+  for (const [k, v] of Object.entries(headers)) parts.push(`  -H '${k}: ${String(v).replace(/'/g, "'\\''")}'`);
+  if (bodyStr) parts.push(`  -d '${bodyStr.replace(/'/g, "'\\''")}'`);
+  return parts.join(' \\\n');
+}
+
 let draftSeq = 1;
 
 export function createApiController({
@@ -118,6 +388,22 @@ export function createApiController({
   revealSidebar,
   getSettings,
 }) {
+  const readPref = (k, fallback) => {
+    try {
+      const v = localStorage.getItem(k);
+      return v === null ? fallback : v;
+    } catch {
+      return fallback;
+    }
+  };
+  const writePref = (k, v) => {
+    try {
+      localStorage.setItem(k, String(v));
+    } catch {
+      // Ignore storage failures in sandboxed webviews
+    }
+  };
+
   const apiState = {
     workspace: '',
     loaded: false,
@@ -131,7 +417,15 @@ export function createApiController({
     filter: '',
     expandedPaths: new Set(),
     autoExpandedForWs: '',
+    pinnedPaths: new Set(),
     history: [], // [{ id, name, method, url, status, durationMs, request }]
+
+    // Workbench layout & inspector preferences
+    splitLayout: readPref('sidekick.apiSplitLayout', 'vertical') === 'horizontal' ? 'horizontal' : 'vertical',
+    splitRatio: Math.max(0.22, Math.min(0.78, Number(readPref('sidekick.apiSplitRatio', '0.44')) || 0.44)),
+    inspectorOpen: readPref('sidekick.apiInspectorOpen', '0') === '1',
+    inspectorTab: 'vars', // 'vars' | 'code' | 'trace' | 'frame'
+    codeLang: 'curl', // 'curl' | 'fetch' | 'axios' | 'python' | 'go'
 
     // Sidebar inline import/delete state
     importOpen: false,
@@ -154,10 +448,37 @@ export function createApiController({
     newFolderBusy: false,
     runBusy: '', // folder path being run
     runReport: null,
+    runnerFilter: 'all', // 'all' | 'failed'
     runtimeVars: [], // values captured by vars:post-response (names plus masked values)
     envEditor: null, // { scope: 'project' | 'global', id, name, rows: [{ key, value, secret }], error, busy }
+    envSecretReveal: new Set(),
     globalEnv: { varCount: 0, preview: [] },
   };
+
+  const pinsStorageKey = (ws) => `sidekick.apiPins:${ws}`;
+  function loadPinnedPaths(ws) {
+    try {
+      const raw = localStorage.getItem(pinsStorageKey(ws));
+      const arr = raw ? JSON.parse(raw) : [];
+      apiState.pinnedPaths = new Set(Array.isArray(arr) ? arr : []);
+    } catch {
+      apiState.pinnedPaths = new Set();
+    }
+  }
+  function togglePinnedPath(relPath) {
+    if (!relPath) return;
+    if (apiState.pinnedPaths.has(relPath)) apiState.pinnedPaths.delete(relPath);
+    else apiState.pinnedPaths.add(relPath);
+    try {
+      localStorage.setItem(pinsStorageKey(apiState.workspace || getWorkspace()), JSON.stringify([...apiState.pinnedPaths]));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  function lastStatusForRequest(item) {
+    const h = apiState.history.find((x) => (item.relPath && x.request?.relPath === item.relPath) || (x.method === item.method && x.url === item.url));
+    return h ? h.status : null;
+  }
 
   // The chosen environment is a per-project setting: remember it across reloads
   const envStorageKey = (ws) => `sidekick.apiEnv:${ws}`;
@@ -288,6 +609,8 @@ export function createApiController({
         (match, key) => vars.get(key)?.value ?? match,
       );
     }
+    const envBadge = document.getElementById('apiToolbarEnvSel');
+    if (envBadge) envBadge.innerHTML = envOptionsHtml();
   }
 
   async function openEnvEditor(scope, newKey = '') {
@@ -301,6 +624,7 @@ export function createApiController({
       const rows = Object.entries(data.vars || {}).map(([k, v]) => ({ key: k, value: v, secret: secSet.has(k) }));
       if (newKey && !rows.some((r) => r.key === newKey)) rows.push({ key: newKey, value: '', secret: false });
       if (!rows.length) rows.push({ key: '', value: '', secret: false });
+      apiState.envSecretReveal.clear();
       apiState.envEditor = { scope, id: data.id || '', name: data.name || '', rows, error: null, busy: false };
       apiState.importOpen = false;
       revealSidebar();
@@ -335,7 +659,9 @@ export function createApiController({
       apiState.folders = [];
       apiState.runtimeVars = [];
       apiState.envEditor = null;
+      apiState.envSecretReveal.clear();
       apiState.autoExpandedForWs = '';
+      loadPinnedPaths(ws);
     }
     if (apiState.loading || (apiState.loaded && !force)) return;
     apiState.loading = true;
@@ -374,9 +700,16 @@ export function createApiController({
     return {
       request: cloned,
       dirty: !req?.relPath,
-      reqSubTab: isWs ? 'message' : 'params', // 'message' | 'params' | 'auth' | 'headers' | 'body'
-      resSubTab: 'body', // 'body' | 'headers'
+      reqSubTab: isWs ? 'message' : 'params', // 'message' | 'params' | 'auth' | 'headers' | 'body' | 'vars' | 'assert' | 'docs'
+      resSubTab: 'body', // 'body' | 'headers' | 'tests'
       resPretty: true,
+      resViewMode: 'pretty', // 'pretty' | 'tree' | 'raw' | 'preview'
+      resSearch: '',
+      resMatchIdx: 0,
+      collapsedJsonPaths: new Set(),
+      docsMode: 'edit', // 'edit' | 'preview'
+      showAuthSecret: false,
+      runnerMode: false,
       sending: false,
       response: null,
       error: null,
@@ -393,9 +726,20 @@ export function createApiController({
         filterDir: 'all',
         filterText: '',
         expandedSeq: null,
+        autoScroll: true,
         error: null,
       },
     };
+  }
+
+  function openRunnerReportTab(rep) {
+    if (!rep) return;
+    const ws = getWorkspace();
+    const key = `api-runner:${ws}::${rep.folder}`;
+    const stateObj = createTabApiState({ name: `Run: ${rep.folder}`, method: 'RUN', url: '' });
+    stateObj.dirty = false;
+    stateObj.runnerMode = true;
+    openApiTabInWorkbench(key, { name: `Run: ${rep.folder}`, relPath: key }, stateObj);
   }
 
   function openNewRequestTab(prefill = null) {
@@ -639,10 +983,14 @@ export function createApiController({
 
     const runReportHtml = (() => {
       const rep = apiState.runReport;
-      if (apiState.runBusy) return `<div class="inline-confirm"><div>Running ${esc(apiState.runBusy)}…</div></div>`;
+      if (apiState.runBusy) {
+        return `<div class="inline-confirm api-run-card"><div>Running ${esc(apiState.runBusy)}…</div></div>`;
+      }
       if (!rep) return '';
       const sum = rep.summary;
-      const rows = rep.results
+      const pctPass = sum.ran ? Math.round((sum.passed / sum.ran) * 100) : 0;
+      const visibleResults = rep.results.filter((r) => apiState.runnerFilter !== 'failed' || (!r.passed && !r.skipped));
+      const rows = visibleResults
         .map((r) => {
           const mark = r.skipped ? '–' : r.passed ? '✓' : '✕';
           const color = r.skipped ? '' : r.passed ? 'style="color:var(--sk-git-added)"' : 'style="color:var(--sk-git-deleted)"';
@@ -650,16 +998,23 @@ export function createApiController({
             ? esc(r.error)
             : `${r.status} · ${r.durationMs} ms${r.assertTotal ? ` · ${r.assertPassed}/${r.assertTotal} checks` : ''}`;
           const fails = (r.failures || [])
-            .map((f) => `<div class="status-muted" style="font-size:12px;padding-left:16px">${esc(f.key)} ${esc(f.op)} ${esc(f.expected)}${f.error ? ` (${esc(f.error)})` : `, got ${esc(f.actual)}`}</div>`)
+            .map((f) => `<div class="api-run-fail-detail">${esc(f.key)} ${esc(f.op)} ${esc(f.expected)}${f.error ? ` (${esc(f.error)})` : `, got ${esc(f.actual)}`}</div>`)
             .join('');
-          return `<div class="api-env-var-row"><span class="api-env-key" ${color}>${mark} ${esc(r.name)}</span><span class="api-env-val">${detail}</span></div>${fails}`;
+          return `<button type="button" class="api-run-row" ${r.relPath ? `data-run-open="${esc(r.relPath)}"` : ''}><span class="api-env-key" ${color}>${mark} ${esc(r.name)}</span><span class="api-env-val">${detail}</span></button>${fails}`;
         })
         .join('');
       return `
-      <div class="inline-confirm" id="apiRunReport">
-        <div>${esc(rep.folder)}: ${sum.passed}/${sum.ran} passed${sum.failed ? `, ${sum.failed} failed` : ''}${sum.skipped ? `, ${sum.skipped} skipped` : ''}${sum.stopped ? ` (stopped, ${sum.notRun} not run)` : ''} · ${(sum.durationMs / 1000).toFixed(1)}s</div>
-        <div class="api-env-preview">${rows}</div>
-        <div class="inline-confirm-actions"><button type="button" class="btn-sm secondary" id="apiRunReportClose">Close</button></div>
+      <div class="inline-confirm api-run-card" id="apiRunReport">
+        <div class="api-run-summary">
+          <strong>${esc(rep.folder)}</strong>: ${sum.passed}/${sum.ran} passed${sum.failed ? `, ${sum.failed} failed` : ''}${sum.skipped ? `, ${sum.skipped} skipped` : ''}${sum.stopped ? ` (stopped, ${sum.notRun} not run)` : ''} · ${(sum.durationMs / 1000).toFixed(1)}s
+        </div>
+        <div class="api-run-bar" aria-hidden="true"><span class="api-run-bar-pass" style="width:${pctPass}%"></span></div>
+        <div class="api-env-preview">${rows || '<div class="status-muted">No failed requests.</div>'}</div>
+        <div class="inline-confirm-actions">
+          ${sum.failed ? `<button type="button" class="action-chip ${apiState.runnerFilter === 'failed' ? 'active' : ''}" id="btnApiRunFilterFail">Failed (${sum.failed})</button>` : ''}
+          <button type="button" class="btn-sm secondary" id="btnApiRunOpenTab">Full Report</button>
+          <button type="button" class="btn-sm secondary" id="apiRunReportClose">Close</button>
+        </div>
       </div>`;
     })();
 
@@ -760,6 +1115,51 @@ export function createApiController({
         }
         return html;
       };
+      const renderReqRow = (item, padPx, guideDepth, { showPinSection = false } = {}) => {
+        const isPinned = apiState.pinnedPaths.has(item.relPath);
+        const lastSt = lastStatusForRequest(item);
+        const stDotCls =
+          lastSt === 'WS'
+            ? 'ws'
+            : lastSt >= 200 && lastSt < 300
+              ? 'ok'
+              : lastSt >= 400
+                ? 'err'
+                : lastSt
+                  ? 'warn'
+                  : '';
+        return `
+          <div class="api-req-row${isPinned && !showPinSection ? ' is-pinned' : ''}" role="button" tabindex="0" data-api-open="${esc(item.relPath)}" style="padding-left:${padPx}px" title="${esc(item.method)} ${esc(item.url)} (${esc(item.relPath)})">
+            ${guideDepth > 0 ? apiGuidesHtml(guideDepth) : ''}
+            <span class="api-method-tag ${methodClass(item.method)}">${esc(shortMethod(item.method))}</span>
+            <span class="tree-name">${esc(item.name)}</span>
+            ${stDotCls ? `<span class="api-req-dot ${stDotCls}" title="Last status: ${esc(String(lastSt))}"></span>` : ''}
+            <span class="row-actions">
+              <button type="button" class="row-action-btn${isPinned ? ' active' : ''}" data-api-pin="${esc(item.relPath)}" title="${isPinned ? 'Unpin request' : 'Pin request'}" aria-label="${isPinned ? 'Unpin' : 'Pin'} ${esc(item.name)}">${API_ICONS.pin}</button>
+              ${item.format === 'bru' ? `<button type="button" class="row-action-btn" data-api-more="${esc(item.relPath)}" title="Rename, duplicate, reorder" aria-label="More actions for ${esc(item.name)}">${ICONS.ellipsis}</button>` : ''}
+              <button type="button" class="row-action-btn" data-api-del="${esc(item.relPath)}" title="Delete Request File" aria-label="Delete ${esc(item.name)}">${API_ICONS.trash}</button>
+            </span>
+          </div>`;
+      };
+
+      const pinnedItems = filtered.filter((r) => apiState.pinnedPaths.has(r.relPath));
+      if (pinnedItems.length > 0) {
+        const pKey = '__pinned__';
+        const pOpen = q ? true : apiState.expandedPaths.has(pKey) || !apiState.expandedPaths.has('__pinned_collapsed__');
+        parts.push(`
+          <div class="section-header" role="button" tabindex="0" data-api-group="${pKey}">
+            <span class="tree-chevron">${pOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
+            <span>Pinned</span>
+            <span class="section-count">${pinnedItems.length}</span>
+          </div>
+        `);
+        if (pOpen) {
+          for (const item of pinnedItems) {
+            parts.push(renderReqRow(item, 12, 0, { showPinSection: true }));
+          }
+        }
+      }
+
       const renderTreeNode = (node, depth) => {
         for (const child of node.children.values()) {
           const isOpen = q ? true : apiState.expandedPaths.has(child.path);
@@ -789,17 +1189,7 @@ export function createApiController({
             for (const item of child.items) {
               if (q && renderedReqs >= MAX_FILTER_ROWS) break;
               renderedReqs++;
-              parts.push(`
-                <div class="api-req-row" role="button" tabindex="0" data-api-open="${esc(item.relPath)}" style="padding-left:${pad + 14}px" title="${esc(item.method)} ${esc(item.url)} (${esc(item.relPath)})">
-                  ${apiGuidesHtml(depth + 1)}
-                  <span class="api-method-tag ${methodClass(item.method)}">${esc(shortMethod(item.method))}</span>
-                  <span class="tree-name">${esc(item.name)}</span>
-                  <span class="row-actions">
-                    ${item.format === 'bru' ? `<button type="button" class="row-action-btn" data-api-more="${esc(item.relPath)}" title="Rename, duplicate, reorder" aria-label="More actions for ${esc(item.name)}">${ICONS.ellipsis}</button>` : ''}
-                    <button type="button" class="row-action-btn" data-api-del="${esc(item.relPath)}" title="Delete Request File" aria-label="Delete ${esc(item.name)}">${API_ICONS.trash}</button>
-                  </span>
-                </div>
-              `);
+              parts.push(renderReqRow(item, pad + 14, depth + 1));
             }
           }
           if (q && renderedReqs >= MAX_FILTER_ROWS) break;
@@ -863,17 +1253,30 @@ export function createApiController({
               </div>`
         }
         <div class="hosts-field">
-          <label>Variables (tick 🔒 to mask as secret)</label>
+          <label>Variables (toggle lock to mark as secret)</label>
           ${apiState.envEditor.rows
-            .map(
-              (r, i) => `
+            .map((r, i) => {
+              const revealed = apiState.envSecretReveal.has(i);
+              const valType = r.secret && !revealed ? 'password' : 'text';
+              const valInput = `<input type="${valType}" data-env-val="${i}" placeholder="Value" aria-label="Variable value ${i + 1}" value="${esc(r.value)}" autocomplete="off" spellcheck="false" />`;
+              return `
             <div class="api-kv-row env" data-env-row="${i}">
-              <div class="input-wrap"><input type="text" data-env-key="${i}" placeholder="KEY" value="${esc(r.key)}" autocomplete="off" spellcheck="false" /></div>
-              <div class="input-wrap"><input type="${r.secret ? 'password' : 'text'}" data-env-val="${i}" placeholder="Value" value="${esc(r.value)}" autocomplete="off" spellcheck="false" /></div>
-              <label title="Mark as vars:secret" style="display:flex;align-items:center;gap:2px;font-size:11px"><input type="checkbox" data-env-sec="${i}" ${r.secret ? 'checked' : ''} />🔒</label>
+              <div class="input-wrap"><input type="text" data-env-key="${i}" placeholder="KEY" aria-label="Variable name ${i + 1}" value="${esc(r.key)}" autocomplete="off" spellcheck="false" /></div>
+              ${
+                r.secret
+                  ? `<div class="db-password-wrap api-secret-wrap">
+                       ${valInput}
+                       <button type="button" class="db-password-toggle" data-env-eye="${i}" title="${revealed ? 'Hide secret' : 'Show secret'}" aria-label="Toggle secret visibility" aria-pressed="${revealed}">${revealed ? API_ICONS.eyeClosed : API_ICONS.eye}</button>
+                     </div>`
+                  : `<div class="input-wrap">${valInput}</div>`
+              }
+              <label class="api-env-sec-toggle${r.secret ? ' is-secret' : ''}" title="Mark as vars:secret">
+                <input type="checkbox" data-env-sec="${i}" ${r.secret ? 'checked' : ''} />
+                ${API_ICONS.lock}
+              </label>
               <button type="button" class="icon-btn" data-env-del="${i}" title="Remove variable">${API_ICONS.trash}</button>
-            </div>`,
-            )
+            </div>`;
+            })
             .join('')}
           <button type="button" class="btn-sm secondary" id="btnApiEnvAddRow" style="margin-top:4px">+ Add Variable</button>
         </div>
@@ -993,11 +1396,19 @@ export function createApiController({
         const k = row.querySelector('[data-env-key]');
         const v = row.querySelector('[data-env-val]');
         const s = row.querySelector('[data-env-sec]');
+        const eye = row.querySelector('[data-env-eye]');
         const d = row.querySelector('[data-env-del]');
         if (k) k.oninput = () => { ed.rows[idx].key = k.value; };
         if (v) v.oninput = () => { ed.rows[idx].value = v.value; };
-        if (s) s.onchange = () => { ed.rows[idx].secret = s.checked; rerenderSidebar(); };
-        if (d) d.onclick = () => { ed.rows.splice(idx, 1); rerenderSidebar(); };
+        if (s) s.onchange = () => { ed.rows[idx].secret = s.checked; if (!s.checked) apiState.envSecretReveal.delete(idx); rerenderSidebar(); };
+        if (eye) {
+          eye.onclick = () => {
+            if (apiState.envSecretReveal.has(idx)) apiState.envSecretReveal.delete(idx);
+            else apiState.envSecretReveal.add(idx);
+            rerenderSidebar();
+          };
+        }
+        if (d) d.onclick = () => { apiState.envSecretReveal.delete(idx); ed.rows.splice(idx, 1); rerenderSidebar(); };
       });
       const delEnvBtn = document.getElementById('btnApiEnvDelete');
       if (delEnvBtn && ed.id) {
@@ -1316,11 +1727,35 @@ export function createApiController({
         rerenderSidebar();
       };
     }
+    const runFilterFail = document.getElementById('btnApiRunFilterFail');
+    if (runFilterFail) {
+      runFilterFail.onclick = () => {
+        apiState.runnerFilter = apiState.runnerFilter === 'failed' ? 'all' : 'failed';
+        rerenderSidebar();
+      };
+    }
+    const runOpenTab = document.getElementById('btnApiRunOpenTab');
+    if (runOpenTab && apiState.runReport) {
+      runOpenTab.onclick = () => openRunnerReportTab(apiState.runReport);
+    }
+    document.querySelectorAll('#apiRunReport [data-run-open]').forEach((btn) => {
+      btn.onclick = () => {
+        const found = apiState.requests.find((r) => r.relPath === btn.dataset.runOpen);
+        if (found) openSavedRequest(found);
+      };
+    });
 
     // Wire collection tree & history clicks
     const listEl = document.getElementById('apiList');
     if (listEl) {
       listEl.onclick = async (e) => {
+        const pinBtn = e.target.closest('[data-api-pin]');
+        if (pinBtn) {
+          e.stopPropagation();
+          togglePinnedPath(pinBtn.dataset.apiPin);
+          rerenderSidebar();
+          return;
+        }
         const unlinkBtn = e.target.closest('[data-api-unlink]');
         if (unlinkBtn) {
           e.stopPropagation();
@@ -1364,8 +1799,13 @@ export function createApiController({
         const grp = e.target.closest('[data-api-group]');
         if (grp) {
           const k = grp.dataset.apiGroup;
-          if (apiState.expandedPaths.has(k)) apiState.expandedPaths.delete(k);
-          else apiState.expandedPaths.add(k);
+          if (k === '__pinned__') {
+            if (apiState.expandedPaths.has('__pinned_collapsed__')) apiState.expandedPaths.delete('__pinned_collapsed__');
+            else apiState.expandedPaths.add('__pinned_collapsed__');
+          } else {
+            if (apiState.expandedPaths.has(k)) apiState.expandedPaths.delete(k);
+            else apiState.expandedPaths.add(k);
+          }
           renderApiSidebarBody(container);
           return;
         }
@@ -1607,7 +2047,7 @@ export function createApiController({
       const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 48;
       logEl.innerHTML = renderWsEventsHtml(wsState);
       bindWsLogInteractions(logEl, tab);
-      if (scrollBottom && nearBottom) {
+      if (scrollBottom && wsState.autoScroll !== false && nearBottom) {
         logEl.scrollTop = logEl.scrollHeight;
       }
     }
@@ -2039,10 +2479,94 @@ export function createApiController({
       body.innerHTML = `<div class="sidebar-empty">${tab.error ? esc(tab.error) : `Loading ${esc(tab.name)}…`}</div>`;
       return;
     }
+    body.classList.add('api-mode');
+
+    // Full-pane Collection Runner Report view
+    if (a.runnerMode) {
+      const rep = apiState.runReport;
+      if (!rep) {
+        body.innerHTML = '<div class="sidebar-empty">No collection run report available. Run a folder from the sidebar.</div>';
+        return;
+      }
+      const sum = rep.summary;
+      const pctPass = sum.ran ? Math.round((sum.passed / sum.ran) * 100) : 0;
+      const visible = rep.results.filter((r) => apiState.runnerFilter !== 'failed' || (!r.passed && !r.skipped));
+      body.innerHTML = `
+        <div class="api-workbench api-runner-workbench">
+          <div class="api-toolbar">
+            <div class="api-breadcrumb">
+              <span class="api-crumb-root">Runner</span>
+              <span class="api-crumb-sep">/</span>
+              <strong class="api-crumb-title">${esc(rep.folder)}</strong>
+            </div>
+            <div class="api-toolbar-spacer"></div>
+            <span class="api-status-pill ${sum.failed ? 'err' : 'ok'}">${sum.passed}/${sum.ran} passed</span>
+            <span class="api-toolbar-meta">${(sum.durationMs / 1000).toFixed(2)}s</span>
+            <div class="api-seg-group" role="group" aria-label="Filter results">
+              <button type="button" class="api-seg-btn ${apiState.runnerFilter === 'all' ? 'active' : ''}" data-runner-filter="all">All (${rep.results.length})</button>
+              <button type="button" class="api-seg-btn ${apiState.runnerFilter === 'failed' ? 'active' : ''}" data-runner-filter="failed">Failed (${sum.failed || 0})</button>
+            </div>
+            <button type="button" class="btn-sm primary" id="btnApiRunnerRerun" ${apiState.runBusy ? 'disabled' : ''}>${apiState.runBusy ? 'Running…' : 'Re-run'}</button>
+          </div>
+          <div class="api-run-bar is-wide" aria-hidden="true"><span class="api-run-bar-pass" style="width:${pctPass}%"></span></div>
+          <div class="api-runner-list scroller">
+            ${
+              visible.length === 0
+                ? '<div class="sidebar-empty">No requests match this filter.</div>'
+                : visible
+                    .map((r) => {
+                      const cls = r.skipped ? 'skip' : r.passed ? 'ok' : 'err';
+                      const mark = r.skipped ? '–' : r.passed ? '✓' : '✕';
+                      const fails = (r.failures || [])
+                        .map(
+                          (f) =>
+                            `<div class="api-runner-fail">${esc(f.key)} ${esc(f.op)} ${esc(f.expected)}${f.error ? ` (${esc(f.error)})` : `, got ${esc(f.actual)}`}</div>`,
+                        )
+                        .join('');
+                      return `
+                        <div class="api-runner-item is-${cls}">
+                          <button type="button" class="api-runner-item-head" ${r.relPath ? `data-runner-open="${esc(r.relPath)}"` : ''}>
+                            <span class="api-runner-mark is-${cls}">${mark}</span>
+                            <span class="api-runner-name">${esc(r.name)}</span>
+                            <span class="api-runner-meta">
+                              ${r.error ? `<span class="api-status-pill err">${esc(r.error)}</span>` : `<span class="api-status-pill ${r.status >= 200 && r.status < 300 ? 'ok' : r.status >= 400 ? 'err' : 'warn'}">${r.status}</span>`}
+                              <span>${r.durationMs ?? 0} ms</span>
+                              ${r.assertTotal ? `<span>${r.assertPassed}/${r.assertTotal} checks</span>` : ''}
+                            </span>
+                          </button>
+                          ${fails ? `<div class="api-runner-fails">${fails}</div>` : ''}
+                        </div>`;
+                    })
+                    .join('')
+            }
+          </div>
+        </div>
+      `;
+      body.querySelectorAll('[data-runner-filter]').forEach((btn) => {
+        btn.onclick = () => {
+          apiState.runnerFilter = btn.dataset.runnerFilter;
+          rerenderViewer();
+        };
+      });
+      body.querySelectorAll('[data-runner-open]').forEach((btn) => {
+        btn.onclick = () => {
+          const found = apiState.requests.find((r) => r.relPath === btn.dataset.runnerOpen);
+          if (found) openSavedRequest(found);
+        };
+      });
+      const rerun = document.getElementById('btnApiRunnerRerun');
+      if (rerun) {
+        rerun.onclick = async () => {
+          await runGroup(rep.folder);
+          rerenderViewer();
+        };
+      }
+      return;
+    }
+
     const req = a.request;
     const isWs = req.method === 'WS';
     const wsState = a.ws;
-    body.classList.add('api-mode');
 
     const activeParams = req.params.filter((p) => p.enabled && p.key.trim()).length;
     const activeHeaders = req.headers.filter((h) => h.enabled && h.key.trim()).length;
@@ -2068,27 +2592,51 @@ export function createApiController({
       </form>`
       : '';
 
+    const renderBodyEditor = (mode, rawVal, { isWsMsg = false } = {}) => {
+      const lines = String(rawVal || '').split(/\r?\n/);
+      const gutter = lines.map((_, i) => `<span>${i + 1}</span>`).join('');
+      const jsonCheck = mode === 'json' ? validateJsonBody(rawVal) : null;
+      return `
+        <div class="api-body-panel">
+          <div class="api-body-toolbar">
+            <label for="apiBodyMode" class="status-muted" style="font-size:12px">${isWsMsg ? 'Format' : 'Mode'}</label>
+            <select id="apiBodyMode" class="hosts-select api-body-mode-sel">
+              ${
+                isWsMsg
+                  ? `<option value="json" ${mode === 'json' ? 'selected' : ''}>JSON</option>
+                     <option value="text" ${mode === 'text' ? 'selected' : ''}>Raw Text</option>`
+                  : `<option value="none" ${mode === 'none' ? 'selected' : ''}>None</option>
+                     <option value="json" ${mode === 'json' ? 'selected' : ''}>JSON</option>
+                     <option value="form" ${mode === 'form' ? 'selected' : ''}>Form URL-Encoded</option>
+                     <option value="multipart" ${mode === 'multipart' ? 'selected' : ''}>Multipart Form-Data</option>
+                     <option value="text" ${mode === 'text' ? 'selected' : ''}>Raw Text</option>`
+              }
+            </select>
+            ${
+              mode === 'json'
+                ? `<button type="button" id="btnApiFormatJson" class="btn-sm secondary">Format</button>
+                   <button type="button" id="btnApiMinifyJson" class="btn-sm secondary">Minify</button>
+                   <span id="apiBodyJsonStatus" class="api-json-lint ${jsonCheck.valid ? 'ok' : 'err'}" title="${esc(jsonCheck.message)}">${jsonCheck.empty ? 'Empty' : jsonCheck.valid ? (jsonCheck.templated ? 'Valid JSON · {{var}}' : 'Valid JSON') : 'Invalid JSON'}</span>`
+                : ''
+            }
+            ${
+              isWsMsg
+                ? `<button type="button" id="btnApiWsSend" class="btn-sm primary" style="margin-left:auto" ${wsState.status !== 'open' ? 'disabled' : ''} title="Send message (⌘Enter)">Send</button>`
+                : ''
+            }
+          </div>
+          <div class="api-body-editor-wrap">
+            <div id="apiBodyGutter" class="api-body-gutter" aria-hidden="true">${gutter}</div>
+            <textarea id="apiBodyRaw" class="api-body-textarea" placeholder="${mode === 'json' ? '{\n  "key": "value"\n}' : isWsMsg ? 'Message payload...' : 'Request body text...'}" spellcheck="false" aria-label="${isWsMsg ? 'WebSocket Message' : 'Request Body'}">${esc(rawVal)}</textarea>
+          </div>
+        </div>
+      `;
+    };
+
     let reqTabBodyHtml = '';
     if (isWs && a.reqSubTab === 'message') {
       const msgMode = req.body.mode === 'text' ? 'text' : 'json';
-      reqTabBodyHtml = `
-        <div class="api-body-panel">
-          <div class="api-body-toolbar">
-            <label for="apiBodyMode" class="status-muted" style="font-size:12px">Format</label>
-            <select id="apiBodyMode" class="hosts-select" style="width:120px;height:24px;padding:0 6px">
-              <option value="json" ${msgMode === 'json' ? 'selected' : ''}>JSON</option>
-              <option value="text" ${msgMode === 'text' ? 'selected' : ''}>Raw Text</option>
-            </select>
-            ${
-              msgMode === 'json'
-                ? '<button type="button" id="btnApiFormatJson" class="btn-sm secondary">Format JSON</button>'
-                : ''
-            }
-            <button type="button" id="btnApiWsSend" class="btn-sm primary" style="margin-left:auto" ${wsState.status !== 'open' ? 'disabled' : ''} title="Send message (⌘Enter)">Send</button>
-          </div>
-          <textarea id="apiBodyRaw" class="api-body-textarea" placeholder="${msgMode === 'json' ? '{\n  "type": "ping"\n}' : 'Message payload...'}" spellcheck="false" aria-label="WebSocket Message">${esc(req.body.raw)}</textarea>
-        </div>
-      `;
+      reqTabBodyHtml = renderBodyEditor(msgMode, req.body.raw, { isWsMsg: true });
     } else if (a.reqSubTab === 'params') {
       reqTabBodyHtml = renderKvTableHtml('params', req.params);
     } else if (a.reqSubTab === 'headers') {
@@ -2096,8 +2644,8 @@ export function createApiController({
       reqTabBodyHtml =
         renderKvTableHtml('headers', req.headers) +
         (inheritedHeaders.length > 0
-          ? `<div class="status-muted" style="font-size:12px;margin-top:8px">Also sent from folder / collection: ${inheritedHeaders
-              .map((h) => `${esc(h.key)} <span class="api-var-from">${esc(h.from)}</span>`)
+          ? `<div class="api-inherited-note">Also sent from folder / collection: ${inheritedHeaders
+              .map((h) => `<code>${esc(h.key)}</code> <span class="api-var-from">${esc(h.from)}</span>`)
               .join(', ')}. Add a header with the same name to override.</div>`
           : '');
     } else if (a.reqSubTab === 'auth') {
@@ -2107,9 +2655,10 @@ export function createApiController({
             ? `Inherited from ${esc(req.inheritedFrom || 'collection')}: ${esc(req.effectiveAuth.type.toUpperCase())}`
             : `Inherited from ${esc(req.inheritedFrom || 'collection')}: No Auth`
           : '';
+      const secretType = a.showAuthSecret ? 'text' : 'password';
       reqTabBodyHtml = `
         <div class="api-auth-panel">
-          ${req.authNotice ? `<div class="status-muted" style="font-size:12px;margin-bottom:8px">This request uses <b>${esc(req.authNotice)}</b> auth in its .bru file. Sidekick keeps it when you save but does not send it yet: add the Authorization header or token yourself.</div>` : ''}
+          ${req.authNotice ? `<div class="notice-banner">This request uses <b>${esc(req.authNotice)}</b> auth in its .bru file. Sidekick keeps it when you save but does not send it yet: add the Authorization header or token yourself.</div>` : ''}
           <div class="hosts-field" style="max-width:260px">
             <label for="apiAuthType">Authorization Type</label>
             <select id="apiAuthType" class="hosts-select">
@@ -2122,23 +2671,39 @@ export function createApiController({
           </div>
           ${
             req.auth.type === 'inherit'
-              ? `<div class="status-muted" style="font-size:12px">${inheritedDesc || 'Inherits auth configuration from parent folder or collection.'}</div>`
+              ? `<div class="api-auth-inherit-card">
+                   ${API_ICONS.shield}
+                   <div>
+                     <div class="api-auth-inherit-title">${inheritedDesc || 'Inherits auth configuration from parent folder or collection.'}</div>
+                     <div class="status-muted" style="font-size:11.5px">Resolved automatically when executing this request.</div>
+                   </div>
+                 </div>`
               : req.auth.type === 'bearer'
               ? `
           <div class="hosts-field">
             <label for="apiAuthToken">Token (use {{VAR}} from .env to keep secrets out of Git)</label>
-            <div class="input-wrap"><input id="apiAuthToken" class="sk-sensitive" type="text" placeholder="{{API_TOKEN}}" value="${esc(req.auth.token)}" autocomplete="off" spellcheck="false" /></div>
+            ${renderPasswordWrapHtml(
+              `<input id="apiAuthToken" class="sk-sensitive" type="${secretType}" placeholder="{{API_TOKEN}}" value="${esc(req.auth.token)}" autocomplete="off" spellcheck="false" />`,
+              a.showAuthSecret,
+              'btnApiToggleAuthSecret',
+              'Show or hide token',
+            )}
           </div>`
               : req.auth.type === 'basic'
                 ? `
-          <div class="hosts-field-row" style="grid-template-columns:1fr 1fr">
+          <div class="hosts-field-row even">
             <div class="hosts-field">
               <label for="apiAuthUser">Username</label>
               <div class="input-wrap"><input id="apiAuthUser" type="text" placeholder="{{API_USER}}" value="${esc(req.auth.username)}" autocomplete="off" spellcheck="false" /></div>
             </div>
             <div class="hosts-field">
               <label for="apiAuthPass">Password</label>
-              <div class="input-wrap"><input id="apiAuthPass" type="password" placeholder="{{API_PASS}}" value="${esc(req.auth.password)}" autocomplete="new-password" /></div>
+              ${renderPasswordWrapHtml(
+                `<input id="apiAuthPass" type="${secretType}" placeholder="{{API_PASS}}" value="${esc(req.auth.password)}" autocomplete="new-password" />`,
+                a.showAuthSecret,
+                'btnApiToggleAuthSecret',
+                'Show or hide password',
+              )}
             </div>
           </div>`
                 : req.auth.type === 'apikey'
@@ -2150,7 +2715,12 @@ export function createApiController({
             </div>
             <div class="hosts-field">
               <label for="apiAuthApiVal">Value</label>
-              <div class="input-wrap"><input id="apiAuthApiVal" class="sk-sensitive" type="text" placeholder="{{API_KEY}}" value="${esc(req.auth.value || '')}" autocomplete="off" spellcheck="false" /></div>
+              ${renderPasswordWrapHtml(
+                `<input id="apiAuthApiVal" class="sk-sensitive" type="${secretType}" placeholder="{{API_KEY}}" value="${esc(req.auth.value || '')}" autocomplete="off" spellcheck="false" />`,
+                a.showAuthSecret,
+                'btnApiToggleAuthSecret',
+                'Show or hide API key value',
+              )}
             </div>
             <div class="hosts-field">
               <label for="apiAuthApiIn">Add to</label>
@@ -2165,34 +2735,31 @@ export function createApiController({
         </div>
       `;
     } else if (a.reqSubTab === 'body') {
-      reqTabBodyHtml = `
-        <div class="api-body-panel">
-          <div class="api-body-toolbar">
-            <label for="apiBodyMode" class="status-muted" style="font-size:12px">Mode</label>
-            <select id="apiBodyMode" class="hosts-select" style="width:185px;height:24px;padding:0 6px">
-              <option value="none" ${req.body.mode === 'none' ? 'selected' : ''}>None</option>
-              <option value="json" ${req.body.mode === 'json' ? 'selected' : ''}>JSON</option>
-              <option value="form" ${req.body.mode === 'form' ? 'selected' : ''}>Form URL-Encoded</option>
-              <option value="multipart" ${req.body.mode === 'multipart' ? 'selected' : ''}>Multipart Form-Data</option>
-              <option value="text" ${req.body.mode === 'text' ? 'selected' : ''}>Raw Text</option>
-            </select>
+      if (req.body.mode === 'json' || req.body.mode === 'text') {
+        reqTabBodyHtml = renderBodyEditor(req.body.mode, req.body.raw, { isWsMsg: false });
+      } else {
+        reqTabBodyHtml = `
+          <div class="api-body-panel">
+            <div class="api-body-toolbar">
+              <label for="apiBodyMode" class="status-muted" style="font-size:12px">Mode</label>
+              <select id="apiBodyMode" class="hosts-select api-body-mode-sel">
+                <option value="none" ${req.body.mode === 'none' ? 'selected' : ''}>None</option>
+                <option value="json" ${req.body.mode === 'json' ? 'selected' : ''}>JSON</option>
+                <option value="form" ${req.body.mode === 'form' ? 'selected' : ''}>Form URL-Encoded</option>
+                <option value="multipart" ${req.body.mode === 'multipart' ? 'selected' : ''}>Multipart Form-Data</option>
+                <option value="text" ${req.body.mode === 'text' ? 'selected' : ''}>Raw Text</option>
+              </select>
+            </div>
             ${
-              req.body.mode === 'json'
-                ? '<button type="button" id="btnApiFormatJson" class="btn-sm secondary">Format JSON</button>'
-                : ''
+              req.body.mode === 'none'
+                ? '<div class="status-muted" style="font-size:12px">This request has no body.</div>'
+                : req.body.mode === 'form'
+                  ? renderKvTableHtml('form', req.body.form)
+                  : renderKvTableHtml('multipart', req.body.form)
             }
           </div>
-          ${
-            req.body.mode === 'none'
-              ? '<div class="status-muted" style="font-size:12px">This request has no body.</div>'
-              : req.body.mode === 'form'
-                ? renderKvTableHtml('form', req.body.form)
-                : req.body.mode === 'multipart'
-                  ? renderKvTableHtml('multipart', req.body.form)
-                  : `<textarea id="apiBodyRaw" class="api-body-textarea" placeholder="${req.body.mode === 'json' ? '{\n  "key": "value"\n}' : 'Request body text...'}" spellcheck="false" aria-label="Request Body">${esc(req.body.raw)}</textarea>`
-          }
-        </div>
-      `;
+        `;
+      }
     } else if (a.reqSubTab === 'vars') {
       const kvRows = (kind, rows, emptyText) =>
         rows.length === 0
@@ -2206,7 +2773,7 @@ export function createApiController({
           <div class="api-params-label" style="margin-top:8px">Post-response variables</div>
           ${kvRows('vars_post', req.vars.post, 'None. Capture a value from each response, e.g. token = res.body.token.')}
           <div><button type="button" class="btn-sm secondary" data-kv-add="vars_post">+ Add Variable</button></div>
-          <div class="status-muted" style="font-size:12px;margin-top:6px">Captured values are kept in memory for this project and can be used as {{name}} in later requests. Paths: res.body.a.b[0], res.headers['x-id'], res.status.</div>
+          <div class="status-muted" style="font-size:12px;margin-top:6px">Tip: switch a JSON response to <b>Tree</b> view and click <b>+ Var</b> on any field to populate this automatically.</div>
         </div>`;
     } else if (a.reqSubTab === 'assert') {
       reqTabBodyHtml = `
@@ -2216,18 +2783,70 @@ export function createApiController({
               ? '<div class="status-muted" style="font-size:12px">No assertions. They run after the response arrives.</div>'
               : req.assertions.map((r, i) => renderKvRowHtml('assertions', r, i, false)).join('')
           }
-          <div><button type="button" class="btn-sm secondary" data-kv-add="assertions">+ Add Assertion</button></div>
-          <div class="status-muted" style="font-size:12px;margin-top:6px">Left: res.status, res.body.items[0].id, res.headers['content-type'], res.responseTime. Right: operator and value, e.g. eq 200, neq 0, gt 10, contains ok, matches ^a, in [200, 204], length 3, isDefined, isNull, isString, isArray.</div>
+          <div class="api-assert-actions">
+            <button type="button" class="btn-sm secondary" data-kv-add="assertions">+ Add Assertion</button>
+            <button type="button" class="action-chip" data-assert-preset="status200">+ Status 200</button>
+            <button type="button" class="action-chip" data-assert-preset="fast">+ Time &lt; 500ms</button>
+            <button type="button" class="action-chip" data-assert-preset="json">+ Content-Type JSON</button>
+          </div>
+          <div class="status-muted" style="font-size:12px;margin-top:4px">Left: <code>res.status</code>, <code>res.body.items[0].id</code>, <code>res.responseTime</code>. Right: <code>eq 200</code>, <code>neq 0</code>, <code>lt 500</code>, <code>contains ok</code>, <code>length 3</code>, <code>isDefined</code>.</div>
         </div>`;
     } else if (a.reqSubTab === 'docs') {
       reqTabBodyHtml = `
         <div class="api-body-panel">
-          <textarea id="apiDocsRaw" class="api-body-textarea" placeholder="Write Markdown documentation for this endpoint..." spellcheck="false" aria-label="Request Docs">${esc(req.docs || '')}</textarea>
+          <div class="api-body-toolbar">
+            <div class="api-seg-group" role="group" aria-label="Docs mode">
+              <button type="button" class="api-seg-btn ${a.docsMode === 'edit' ? 'active' : ''}" data-docs-mode="edit">${API_ICONS.edit} Edit</button>
+              <button type="button" class="api-seg-btn ${a.docsMode === 'preview' ? 'active' : ''}" data-docs-mode="preview">${API_ICONS.preview} Preview</button>
+            </div>
+          </div>
+          ${
+            a.docsMode === 'preview'
+              ? `<div class="api-docs-wrap scroller">${renderSafeMarkdownHtml(req.docs)}</div>`
+              : `<textarea id="apiDocsRaw" class="api-body-textarea" placeholder="Write Markdown documentation for this endpoint..." spellcheck="false" aria-label="Request Docs">${esc(req.docs || '')}</textarea>`
+          }
         </div>
       `;
     }
 
     // Response / Live Stream Pane HTML
+    const renderBodyContent = (r) => {
+      if (r.isBinary) {
+        return `<div class="sidebar-empty">Binary response (${esc(r.contentType || 'application/octet-stream')}, ${esc(formatBytes(r.sizeBytes))}).</div>`;
+      }
+      const ctype = String(r.contentType || '').toLowerCase();
+      if (a.resViewMode === 'tree' && r.isJson) {
+        try {
+          const parsed = JSON.parse(r.bodyText);
+          return `<div class="api-jtree scroller">${renderJsonTreeHtml(parsed, a.collapsedJsonPaths)}</div>`;
+        } catch {
+          // Fall back to code view if JSON parse fails
+        }
+      }
+      if (a.resViewMode === 'preview') {
+        if (ctype.includes('html')) {
+          return `<iframe class="api-html-preview" sandbox="" srcdoc="${esc(r.bodyText)}" title="HTML Response Preview"></iframe>`;
+        }
+        if (ctype.includes('markdown')) {
+          return `<div class="api-docs-wrap scroller">${renderSafeMarkdownHtml(r.bodyText)}</div>`;
+        }
+      }
+      const usePretty = a.resViewMode !== 'raw' && a.resPretty;
+      const display = formatResponseBody(r, usePretty);
+      if (!display) return '<div class="sidebar-empty">(empty response body)</div>';
+      const { html, matchCount, activeMatchPos } = renderNumberedCodeHtml(display, {
+        isJson: r.isJson,
+        searchQuery: a.resSearch,
+        activeMatchIdx: a.resMatchIdx,
+      });
+      a._resMatchCount = matchCount;
+      a._resMatchPos = activeMatchPos;
+      return `
+        ${r.truncated ? `<div class="notice-banner">Response truncated to 256 KB preview (total ${esc(formatBytes(r.sizeBytes))}).</div>` : ''}
+        ${html}
+      `;
+    };
+
     let responseHtml = '';
     if (isWs) {
       const stCls = wsState.status === 'open' ? 'ok' : wsState.status === 'connecting' ? 'warn' : '';
@@ -2250,6 +2869,7 @@ export function createApiController({
             <div class="input-wrap ws-filter-wrap">
               <input id="apiWsFilter" type="text" placeholder="Filter…" value="${esc(wsState.filterText)}" autocomplete="off" spellcheck="false" aria-label="Filter WebSocket messages" />
             </div>
+            <button type="button" id="btnApiWsAutoScroll" class="action-chip ${wsState.autoScroll ? 'active' : ''}" title="Toggle auto-scroll">${wsState.autoScroll ? 'Follow' : 'Paused'}</button>
             <button type="button" id="btnApiWsClear" class="action-chip">Clear</button>
           </div>
         </div>
@@ -2272,6 +2892,8 @@ export function createApiController({
         (r.varsSet || []).length > 0 ||
         (r.varErrors || []).length > 0 ||
         (r.scriptSkipped || []).length > 0;
+      const ctype = String(r.contentType || '').toLowerCase();
+      const canPreview = !r.isBinary && (ctype.includes('html') || ctype.includes('markdown'));
       let resContent = '';
       if (a.resSubTab === 'headers') {
         resContent = `
@@ -2415,6 +3037,136 @@ export function createApiController({
     workbench.addEventListener('input', paintEnvStrip);
     workbench.addEventListener('change', paintEnvStrip);
 
+    // Wire Header Env selector, Layout & Inspector toggles
+    const tabEnvSel = document.getElementById('apiTabEnvSel');
+    if (tabEnvSel) {
+      tabEnvSel.onchange = (e) => {
+        setActiveEnv(e.target.value);
+        rerenderSidebar();
+        rerenderViewer();
+      };
+    }
+    const layoutBtn = document.getElementById('btnApiLayoutToggle');
+    if (layoutBtn) {
+      layoutBtn.onclick = () => {
+        apiState.splitLayout = apiState.splitLayout === 'horizontal' ? 'vertical' : 'horizontal';
+        writePref('sidekick.apiSplitLayout', apiState.splitLayout);
+        rerenderViewer();
+      };
+    }
+    const inspToggle = document.getElementById('btnApiInspectorToggle');
+    if (inspToggle) {
+      inspToggle.onclick = () => {
+        apiState.inspectorOpen = !apiState.inspectorOpen;
+        writePref('sidekick.apiInspectorOpen', apiState.inspectorOpen ? '1' : '0');
+        rerenderViewer();
+      };
+    }
+    const inspClose = document.getElementById('btnApiInspectorClose');
+    if (inspClose) {
+      inspClose.onclick = () => {
+        apiState.inspectorOpen = false;
+        writePref('sidekick.apiInspectorOpen', '0');
+        rerenderViewer();
+      };
+    }
+    const missingBadge = document.getElementById('btnApiMissingVarsBadge');
+    if (missingBadge) {
+      missingBadge.onclick = () => {
+        apiState.inspectorOpen = true;
+        apiState.inspectorTab = 'vars';
+        writePref('sidekick.apiInspectorOpen', '1');
+        rerenderViewer();
+      };
+    }
+
+    // Wire Draggable Split Sash
+    const sashEl = document.getElementById('apiSplitSash');
+    const splitEl = body.querySelector('.api-split');
+    if (sashEl && splitEl) {
+      sashEl.ondblclick = () => {
+        apiState.splitRatio = 0.44;
+        writePref('sidekick.apiSplitRatio', '0.44');
+        splitEl.style.setProperty('--api-split-pct', '44%');
+      };
+      let dragMeta = null;
+      wireSashDrag(sashEl, {
+        start: () => {
+          const isHoriz = getComputedStyle(splitEl).flexDirection === 'row';
+          const rect = splitEl.getBoundingClientRect();
+          const total = isHoriz ? rect.width : rect.height;
+          dragMeta = total ? { isHoriz, rect, total } : null;
+          if (dragMeta) sashEl.classList.add('is-dragging');
+        },
+        move: (ev) => {
+          if (!dragMeta) return;
+          const offset = dragMeta.isHoriz ? ev.clientX - dragMeta.rect.left : ev.clientY - dragMeta.rect.top;
+          const next = Math.max(0.22, Math.min(0.78, offset / dragMeta.total));
+          apiState.splitRatio = next;
+          splitEl.style.setProperty('--api-split-pct', `${Math.round(next * 100)}%`);
+        },
+        end: () => {
+          sashEl.classList.remove('is-dragging');
+          dragMeta = null;
+          writePref('sidekick.apiSplitRatio', apiState.splitRatio.toFixed(3));
+        },
+      });
+    }
+
+    // Wire Inspector controls
+    body.querySelectorAll('[data-insp-tab]').forEach((btn) => {
+      btn.onclick = () => {
+        apiState.inspectorTab = btn.dataset.inspTab;
+        rerenderViewer();
+      };
+    });
+    body.querySelectorAll('[data-code-lang]').forEach((btn) => {
+      btn.onclick = () => {
+        apiState.codeLang = btn.dataset.codeLang;
+        rerenderViewer();
+      };
+    });
+    const copySnip = document.getElementById('btnApiCopySnippet');
+    if (copySnip) {
+      copySnip.onclick = async () => {
+        const txt = generateCodeSnippet(apiState.codeLang, req, varsMap);
+        await navigator.clipboard.writeText(txt).catch(() => {});
+        showToast(`Copied ${apiState.codeLang} snippet`);
+      };
+    }
+    body.querySelectorAll('[data-insp-var]').forEach((btn) => {
+      btn.onclick = () => {
+        const key = btn.dataset.inspVar;
+        const found = varsMap.get(key);
+        const env = activeEnvironment();
+        if (found?.scope === 'dotenv') showToast(`${key} comes from .env.`);
+        else if (found?.scope === 'runtime') showToast(`${key} was captured from a response.`);
+        else if (found?.scope === 'request') {
+          a.reqSubTab = 'vars';
+          rerenderViewer();
+        } else if (found) openEnvEditor(found.scope);
+        else openEnvEditor(isEditableEnv(env) ? 'project' : 'global', key);
+      };
+    });
+    const inspEnvEdit = document.getElementById('btnApiInspEnvEdit');
+    if (inspEnvEdit) inspEnvEdit.onclick = () => openEnvEditor('project');
+    const inspGlobalEdit = document.getElementById('btnApiInspGlobalEdit');
+    if (inspGlobalEdit) inspGlobalEdit.onclick = () => openEnvEditor('global');
+    const inspRtClear = document.getElementById('btnApiInspRuntimeClear');
+    if (inspRtClear) {
+      inspRtClear.onclick = async () => {
+        try {
+          await callTool('sidekick_api', { action: 'runtime_vars_clear', workspace: getWorkspace() });
+          apiState.runtimeVars = [];
+          showToast('Cleared captured variables');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+        rerenderSidebar();
+        rerenderViewer();
+      };
+    }
+
     // Wire Method & URL (with auto Paste cURL detection!)
     const methodSel = document.getElementById('apiMethodSel');
     if (methodSel) {
@@ -2520,6 +3272,14 @@ export function createApiController({
           patchWsUi(tab, { scrollBottom: false });
         };
       }
+      const wsAuto = document.getElementById('btnApiWsAutoScroll');
+      if (wsAuto) {
+        wsAuto.onclick = () => {
+          wsState.autoScroll = !wsState.autoScroll;
+          wsAuto.classList.toggle('active', wsState.autoScroll);
+          wsAuto.textContent = wsState.autoScroll ? 'Follow' : 'Paused';
+        };
+      }
       const wsClear = document.getElementById('btnApiWsClear');
       if (wsClear) {
         wsClear.onclick = () => {
@@ -2559,8 +3319,22 @@ export function createApiController({
         rerenderViewer();
       };
     });
+    const jumpTestsBtn = document.getElementById('btnApiJumpTests');
+    if (jumpTestsBtn) {
+      jumpTestsBtn.onclick = () => {
+        a.resSubTab = 'tests';
+        rerenderViewer();
+      };
+    }
 
-    // Wire Auth controls
+    // Wire Auth controls + eye toggle
+    const authEye = document.getElementById('btnApiToggleAuthSecret');
+    if (authEye) {
+      authEye.onclick = () => {
+        a.showAuthSecret = !a.showAuthSecret;
+        rerenderViewer();
+      };
+    }
     const authTypeSel = document.getElementById('apiAuthType');
     if (authTypeSel) {
       authTypeSel.onchange = () => {
@@ -2570,49 +3344,19 @@ export function createApiController({
       };
     }
     const authTok = document.getElementById('apiAuthToken');
-    if (authTok) {
-      authTok.oninput = () => {
-        req.auth.token = authTok.value;
-        a.dirty = true;
-      };
-    }
+    if (authTok) authTok.oninput = () => { req.auth.token = authTok.value; a.dirty = true; };
     const authUser = document.getElementById('apiAuthUser');
-    if (authUser) {
-      authUser.oninput = () => {
-        req.auth.username = authUser.value;
-        a.dirty = true;
-      };
-    }
+    if (authUser) authUser.oninput = () => { req.auth.username = authUser.value; a.dirty = true; };
     const authPass = document.getElementById('apiAuthPass');
-    if (authPass) {
-      authPass.oninput = () => {
-        req.auth.password = authPass.value;
-        a.dirty = true;
-      };
-    }
+    if (authPass) authPass.oninput = () => { req.auth.password = authPass.value; a.dirty = true; };
     const authApiKey = document.getElementById('apiAuthApiKey');
-    if (authApiKey) {
-      authApiKey.oninput = () => {
-        req.auth.key = authApiKey.value;
-        a.dirty = true;
-      };
-    }
+    if (authApiKey) authApiKey.oninput = () => { req.auth.key = authApiKey.value; a.dirty = true; };
     const authApiVal = document.getElementById('apiAuthApiVal');
-    if (authApiVal) {
-      authApiVal.oninput = () => {
-        req.auth.value = authApiVal.value;
-        a.dirty = true;
-      };
-    }
+    if (authApiVal) authApiVal.oninput = () => { req.auth.value = authApiVal.value; a.dirty = true; };
     const authApiIn = document.getElementById('apiAuthApiIn');
-    if (authApiIn) {
-      authApiIn.onchange = () => {
-        req.auth.in = authApiIn.value;
-        a.dirty = true;
-      };
-    }
+    if (authApiIn) authApiIn.onchange = () => { req.auth.in = authApiIn.value; a.dirty = true; };
 
-    // Wire Body controls
+    // Wire Body controls (live gutter + JSON lint without losing textarea focus)
     const bodyModeSel = document.getElementById('apiBodyMode');
     if (bodyModeSel) {
       bodyModeSel.onchange = () => {
@@ -2622,10 +3366,27 @@ export function createApiController({
       };
     }
     const bodyRaw = document.getElementById('apiBodyRaw');
+    const bodyGutter = document.getElementById('apiBodyGutter');
     if (bodyRaw) {
+      bodyRaw.onscroll = () => {
+        if (bodyGutter) bodyGutter.scrollTop = bodyRaw.scrollTop;
+      };
       bodyRaw.oninput = () => {
         req.body.raw = bodyRaw.value;
         a.dirty = true;
+        if (bodyGutter) {
+          const lineCount = bodyRaw.value.split(/\r?\n/).length;
+          let gHtml = '';
+          for (let i = 1; i <= lineCount; i++) gHtml += `<span>${i}</span>`;
+          bodyGutter.innerHTML = gHtml;
+        }
+        const lintEl = document.getElementById('apiBodyJsonStatus');
+        if (lintEl) {
+          const check = validateJsonBody(bodyRaw.value);
+          lintEl.className = `api-json-lint ${check.valid ? 'ok' : 'err'}`;
+          lintEl.title = check.message;
+          lintEl.textContent = check.empty ? 'Empty' : check.valid ? (check.templated ? 'Valid JSON · {{var}}' : 'Valid JSON') : 'Invalid JSON';
+        }
       };
       bodyRaw.onkeydown = (e) => {
         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -2647,7 +3408,26 @@ export function createApiController({
         }
       };
     }
+    const minBtn = document.getElementById('btnApiMinifyJson');
+    if (minBtn) {
+      minBtn.onclick = () => {
+        try {
+          req.body.raw = JSON.stringify(JSON.parse(req.body.raw));
+          a.dirty = true;
+          rerenderViewer();
+        } catch (err) {
+          showToast(`Invalid JSON: ${err.message}`);
+        }
+      };
+    }
 
+    // Wire Docs mode + editor
+    body.querySelectorAll('[data-docs-mode]').forEach((btn) => {
+      btn.onclick = () => {
+        a.docsMode = btn.dataset.docsMode;
+        rerenderViewer();
+      };
+    });
     const docsRaw = document.getElementById('apiDocsRaw');
     if (docsRaw) {
       docsRaw.oninput = () => {
@@ -2656,7 +3436,19 @@ export function createApiController({
       };
     }
 
-    // Wire KV tables (Params / Headers / Form)
+    // Wire Assert preset chips
+    body.querySelectorAll('[data-assert-preset]').forEach((btn) => {
+      btn.onclick = () => {
+        const p = btn.dataset.assertPreset;
+        if (p === 'status200') req.assertions.push({ key: 'res.status', value: 'eq 200', enabled: true });
+        else if (p === 'fast') req.assertions.push({ key: 'res.responseTime', value: 'lt 500', enabled: true });
+        else if (p === 'json') req.assertions.push({ key: "res.headers['content-type']", value: 'contains application/json', enabled: true });
+        a.dirty = true;
+        rerenderViewer();
+      };
+    });
+
+    // Wire KV tables (Params / Headers / Form / Vars / Assertions)
     const getListForKind = (kind) =>
       kind === 'params' || kind === 'path_params'
         ? req.params
@@ -2753,14 +3545,123 @@ export function createApiController({
       }
     });
 
-    // Wire Response actions
+    // Wire Response actions (Pretty/Raw, Tree, Preview, Search, JSON Tree click-to-Capture/Assert)
     const prettyBtn = document.getElementById('btnApiPrettyToggle');
     if (prettyBtn) {
       prettyBtn.onclick = () => {
-        a.resPretty = !a.resPretty;
+        if (a.resViewMode === 'tree' || a.resViewMode === 'preview') {
+          a.resViewMode = a.resPretty ? 'pretty' : 'raw';
+        } else {
+          a.resPretty = !a.resPretty;
+          a.resViewMode = a.resPretty ? 'pretty' : 'raw';
+        }
         rerenderViewer();
       };
     }
+    const treeBtn = document.getElementById('btnApiTreeToggle');
+    if (treeBtn) {
+      treeBtn.onclick = () => {
+        a.resViewMode = a.resViewMode === 'tree' ? (a.resPretty ? 'pretty' : 'raw') : 'tree';
+        rerenderViewer();
+      };
+    }
+    const prevBtn = document.getElementById('btnApiPreviewToggle');
+    if (prevBtn) {
+      prevBtn.onclick = () => {
+        a.resViewMode = a.resViewMode === 'preview' ? 'pretty' : 'preview';
+        rerenderViewer();
+      };
+    }
+
+    const resBodyWrap = document.getElementById('apiResBodyWrap');
+    const bindJsonTreeActions = () => {
+      if (!resBodyWrap) return;
+      resBodyWrap.onclick = async (e) => {
+        const tog = e.target.closest('[data-jtree-toggle]');
+        if (tog) {
+          const p = tog.dataset.jtreeToggle;
+          if (a.collapsedJsonPaths.has(p)) a.collapsedJsonPaths.delete(p);
+          else a.collapsedJsonPaths.add(p);
+          if (a.response) resBodyWrap.innerHTML = renderBodyContent(a.response);
+          return;
+        }
+        const cap = e.target.closest('[data-json-capture]');
+        if (cap) {
+          const path = cap.dataset.jsonCapture;
+          const baseKey = cap.dataset.jsonKey || 'captured_var';
+          let key = baseKey;
+          let n = 2;
+          while (req.vars.post.some((v) => v.key === key)) key = `${baseKey}_${n++}`;
+          req.vars.post.push({ key, value: path, enabled: true });
+          a.dirty = true;
+          showToast(`Added post-var {{${key}}} ← ${path}`);
+          rerenderViewer();
+          return;
+        }
+        const asrt = e.target.closest('[data-json-assert]');
+        if (asrt) {
+          const path = asrt.dataset.jsonAssert;
+          const val = asrt.dataset.jsonVal;
+          req.assertions.push({ key: path, value: val, enabled: true });
+          a.dirty = true;
+          showToast(`Added assertion: ${path} ${val}`);
+          rerenderViewer();
+          return;
+        }
+        const cp = e.target.closest('[data-json-copy]');
+        if (cp) {
+          await navigator.clipboard.writeText(cp.dataset.jsonCopy).catch(() => {});
+          showToast(`Copied ${cp.dataset.jsonCopy}`);
+        }
+      };
+    };
+    if (a.resViewMode === 'tree') bindJsonTreeActions();
+
+    const scrollToActiveMatch = () => {
+      const activeLine = resBodyWrap?.querySelector('.api-code-line.is-active-match');
+      if (activeLine?.scrollIntoView) activeLine.scrollIntoView({ block: 'center' });
+    };
+    const updateSearchControls = () => {
+      const hasQ = Boolean(a.resSearch.trim());
+      const cntEl = document.getElementById('apiResMatchCount');
+      const prevBtnEl = document.getElementById('btnApiSearchPrev');
+      const nextBtnEl = document.getElementById('btnApiSearchNext');
+      if (cntEl) {
+        cntEl.textContent = hasQ ? `${a._resMatchPos || 0}/${a._resMatchCount || 0}` : '';
+        cntEl.hidden = !hasQ;
+      }
+      if (prevBtnEl) prevBtnEl.hidden = !hasQ;
+      if (nextBtnEl) nextBtnEl.hidden = !hasQ;
+    };
+    const resSearchInp = document.getElementById('apiResSearch');
+    if (resSearchInp && a.response) {
+      resSearchInp.oninput = () => {
+        a.resSearch = resSearchInp.value;
+        a.resMatchIdx = 0;
+        if (resBodyWrap) resBodyWrap.innerHTML = renderBodyContent(a.response);
+        updateSearchControls();
+        scrollToActiveMatch();
+      };
+    }
+    const prevMatch = document.getElementById('btnApiSearchPrev');
+    if (prevMatch && a.response) {
+      prevMatch.onclick = () => {
+        a.resMatchIdx--;
+        if (resBodyWrap) resBodyWrap.innerHTML = renderBodyContent(a.response);
+        updateSearchControls();
+        scrollToActiveMatch();
+      };
+    }
+    const nextMatch = document.getElementById('btnApiSearchNext');
+    if (nextMatch && a.response) {
+      nextMatch.onclick = () => {
+        a.resMatchIdx++;
+        if (resBodyWrap) resBodyWrap.innerHTML = renderBodyContent(a.response);
+        updateSearchControls();
+        scrollToActiveMatch();
+      };
+    }
+
     const copyResBtn = document.getElementById('btnApiCopyRes');
     if (copyResBtn && a.response) {
       copyResBtn.onclick = async () => {
