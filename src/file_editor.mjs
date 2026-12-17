@@ -17,12 +17,12 @@ import {
 import { basename, dirname, extname, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { fileLimits } from './file_limits.mjs';
 import { resolveInsideWorkspaceNoFollow } from './file_ops.mjs';
 import { isBinaryBuffer, realPath as realpathSync } from './shared.mjs';
 import { detectLanguage, resolveInsideWorkspace, resolveWorkspaceRoot } from './workspace.mjs';
 
 const execFileAsync = promisify(execFile);
-export const MAX_IMAGE_PREVIEW_BYTES = 512 * 1024;
 export const IMAGE_MIME_BY_EXT = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -107,7 +107,8 @@ export function readWorkspaceFile(workspaceRoot, relPath, { maxBytes = 2 * 1024 
     let imageDataUrl = null;
     let imageTooLarge = false;
     if (imageMime) {
-      if (st.size <= MAX_IMAGE_PREVIEW_BYTES) {
+      // Settings → Files & Preview; never above what was actually read into the buffer
+      if (st.size <= Math.min(fileLimits.get().imagePreviewBytes, readLimit)) {
         imageDataUrl = `data:${imageMime};base64,${buf.subarray(0, bytesRead).toString('base64')}`;
       } else {
         imageTooLarge = true;
