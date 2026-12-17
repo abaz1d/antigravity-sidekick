@@ -901,7 +901,7 @@ export function createMongoView(deps) {
           <div class="mg-panel-head"><strong>Import into ${esc(db.table)}</strong><span class="db-toolbar-spacer"></span>
             <button type="button" class="btn-sm secondary" id="btnMgImportFile">Choose File…</button><input type="file" id="mgImportFileInput" accept=".json,.ndjson,.jsonl,application/json" hidden />
           </div>
-          <textarea id="mgImportText" class="db-sql-input mg-editor-ta" rows="8" spellcheck="false" placeholder='[ { "name": "Ada" }, { "name": "Linus" } ]  — JSON array, NDJSON (one document per line) or mongosh syntax'>${esc(db.importPanel.text || '')}</textarea>
+          <textarea id="mgImportText" class="db-sql-input mg-editor-ta" rows="8" spellcheck="false" aria-label="JSON or NDJSON documents to import" placeholder='[ { "name": "Ada" }, { "name": "Linus" } ]  — JSON array, NDJSON (one document per line) or mongosh syntax'>${esc(db.importPanel.text || '')}</textarea>
           ${db.importPanel.error ? `<div class="hosts-error">${esc(db.importPanel.error)}</div>` : ''}
           <div class="mg-panel-actions"><button type="button" class="btn-sm primary" id="btnMgImportRun" ${db.importPanel.busy ? 'disabled' : ''}>${db.importPanel.busy ? 'Importing…' : 'Import'}</button><button type="button" class="btn-sm secondary" id="btnMgImportCancel">Cancel</button></div>
         </div>`;

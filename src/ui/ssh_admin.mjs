@@ -75,7 +75,7 @@ export function createSshAdminPanels({ callTool, showToast, rerender, onClose, c
     const names = keys.map((k) => `<div class="host-card"><div class="host-card-main" style="cursor:default"><span class="host-card-title"><span class="sk-sensitive">${esc(k)}</span></span></div></div>`).join('');
     const generated = state.generated
       ? `<div class="hosts-hint">Public key for <code>${esc(state.generated.path)}</code> (add it to the server's authorized_keys):</div>
-         <textarea id="skPubKey" class="sk-sensitive" readonly rows="3" style="width:100%">${esc(state.generated.publicKey)}</textarea>
+         <textarea id="skPubKey" class="sk-sensitive" aria-label="Generated SSH public key" readonly rows="3" style="width:100%">${esc(state.generated.publicKey)}</textarea>
          <div class="hosts-form-actions"><button type="button" class="btn-sm secondary" id="skCopyPub">Copy public key</button></div>`
       : '';
     return `
@@ -83,24 +83,24 @@ export function createSshAdminPanels({ callTool, showToast, rerender, onClose, c
       ${state.keysError ? `<div class="hosts-error" role="alert">${esc(state.keysError)}</div>` : ''}
       <div class="hosts-list-inner">${names || '<div class="sidebar-empty">No private keys in ~/.ssh yet.</div>'}</div>
       ${generated}
-      <form id="skGenKeyForm" class="hosts-form" novalidate>
+      <form id="skGenKeyForm" class="hosts-form db-conn-form" novalidate>
         <div class="hosts-field"><label for="skGenName">Generate new key (name in ~/.ssh)</label>
           <div class="input-wrap"><input id="skGenName" type="text" placeholder="id_work" autocomplete="off" spellcheck="false" /></div></div>
         <div class="hosts-field-row even">
           <div class="hosts-field"><label for="skGenType">Type</label>
-            <select id="skGenType"><option value="ed25519">ed25519</option><option value="rsa">RSA 4096</option></select></div>
+            <select id="skGenType" class="hosts-select"><option value="ed25519">ed25519</option><option value="rsa">RSA 4096</option></select></div>
           <div class="hosts-field"><label for="skGenComment">Comment</label>
             <div class="input-wrap"><input id="skGenComment" type="text" placeholder="you@laptop" autocomplete="off" /></div></div>
         </div>
         <div class="hosts-hint">Generated keys have no passphrase. To add one later, run <code>ssh-keygen -p -f ~/.ssh/NAME</code> in a terminal.</div>
         <div class="hosts-form-actions"><button type="submit" class="btn-sm primary" ${state.busy ? 'disabled' : ''}>Generate</button></div>
       </form>
-      <form id="skImportKeyForm" class="hosts-form" novalidate>
+      <form id="skImportKeyForm" class="hosts-form db-conn-form" novalidate>
         <div class="hosts-field"><label for="skImpName">Import existing key (name in ~/.ssh)</label>
           <div class="input-wrap"><input id="skImpName" type="text" placeholder="id_old" autocomplete="off" spellcheck="false" /></div></div>
         <div class="hosts-field"><label for="skImpText">Private key (paste, or choose a file)</label>
           <textarea id="skImpText" class="sk-sensitive" rows="5" spellcheck="false" style="width:100%"></textarea>
-          <input id="skImpFile" type="file" accept="*" /></div>
+          <input id="skImpFile" type="file" accept="*" aria-label="Choose private key file" /></div>
         <div class="hosts-hint">Only unencrypted keys can be imported. The file is written with mode 0600.</div>
         <div class="hosts-form-actions"><button type="submit" class="btn-sm primary" ${state.busy ? 'disabled' : ''}>Import</button></div>
       </form>`;
@@ -108,7 +108,7 @@ export function createSshAdminPanels({ callTool, showToast, rerender, onClose, c
 
   function render(mode) {
     const inner = mode === 'known' ? renderKnown() : mode === 'keys' ? renderKeys() : '';
-    return inner ? `<div class="hosts-form ssh-admin-panel">${inner}</div>` : '';
+    return inner ? `<div class="hosts-form db-conn-form ssh-admin-panel">${inner}</div>` : '';
   }
 
   function bind(container, mode) {

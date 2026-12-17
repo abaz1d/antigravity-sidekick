@@ -638,17 +638,30 @@ export function createServicesController({
       ),
     );
 
+    const portChips =
+      !compact && ports.length
+        ? ports
+            .map(
+              (p) =>
+                `<button type="button" class="svc-port-pill" data-svc-open-url="${esc(p.url)}" title="Open ${esc(p.url)}">:${esc(String(p.port))}</button>`,
+            )
+            .join('')
+        : '';
+
     const tags = [
       multiRoot ? `<span class="host-meta-tag">${esc(e.wsName)}</span>` : '',
       showDir && task.dir ? `<span class="host-meta-tag">${esc(task.dir)}/</span>` : '',
       showDir || compact ? '' : `<span class="host-meta-tag">${esc(task.source)}</span>`,
     ].join('');
 
+    const stripCls = running ? 'is-running' : run?.alive ? 'is-idle' : pinned ? 'is-pinned' : '';
     return `
-      <div class="svc-row svc-hover-acts ${compact ? 'svc-compact' : ''} ${busy ? 'is-busy' : ''} ${running ? 'is-running' : ''}" style="--svc-acts:${12 + acts.length * 24}px" title="${compact ? `${esc(task.name)}\n` : ''}${esc(task.command)}${task.detail ? `\n${esc(task.detail)}` : ''}${task.dir ? `\n${esc(task.dir)}/` : ''}${compact ? `\n${esc(task.source)}` : ''}">
+      <div class="svc-row svc-hover-acts ${compact ? 'svc-compact' : ''} ${busy ? 'is-busy' : ''} ${running ? 'is-running' : ''}" data-svc-inspect="task" data-svc-inspect-id="${esc(key)}" style="--svc-acts:${12 + acts.length * 24}px" title="${compact ? `${esc(task.name)}\n` : ''}${esc(task.command)}${task.detail ? `\n${esc(task.detail)}` : ''}${task.dir ? `\n${esc(task.dir)}/` : ''}${compact ? `\n${esc(task.source)}` : ''}">
+        <span class="svc-strip ${stripCls}" aria-hidden="true"></span>
         <div class="svc-row-main">
           ${dotState ? `<span class="svc-state-dot ${dotState}" aria-hidden="true"></span>` : ''}
           <span class="svc-row-title">${esc(task.name)}</span>
+          ${portChips}
           ${tags}
         </div>
         <div class="svc-row-sub">${esc(sub)}</div>
@@ -673,7 +686,8 @@ export function createServicesController({
       ),
     ];
     return `
-      <div class="svc-row" ${rowStyle(acts.length)} title="${esc(cf.file)}">
+      <div class="svc-row" data-svc-inspect="compose" data-svc-inspect-id="${esc(cf.id)}" ${rowStyle(acts.length)} title="${esc(cf.file)}">
+        <span class="svc-strip ${up ? 'is-running' : 'is-pinned'}" aria-hidden="true"></span>
         <div class="svc-row-main">
           <span class="svc-state-dot ${up ? 'running' : 'stopped'}" aria-hidden="true"></span>
           <span class="svc-row-title">${esc(cf.relPath)}</span>
@@ -742,66 +756,80 @@ export function createServicesController({
     return `<section class="svc-section">${renderSectionHeader('project', 'Pinned & Running', entries.length ? `${runningN}/${entries.length}` : '')}${body}</section>`;
   }
 
+  function renderTasksRows() {
+    const q = svcState.portFilter.trim().toLowerCase();
+    const allTasks = svcState.taskGroups.reduce((sum, g) => sum + (g.tasks?.length || 0), 0);
+    if (allTasks === 0) {
+      return '<div class="svc-empty">No runnable scripts detected in this workspace.</div>';
+    }
+    const multiRoot = svcState.taskGroups.length > 1;
+    const html = svcState.taskGroups
+      .map((g) => {
+        const list = (g.tasks || []).filter(
+          (t) =>
+            !q ||
+            t.name.toLowerCase().includes(q) ||
+            String(t.command || '').toLowerCase().includes(q) ||
+            String(t.dir || '').toLowerCase().includes(q) ||
+            String(t.source || '').toLowerCase().includes(q),
+        );
+        if (!list.length) return '';
+        const byDir = new Map();
+        for (const t of list) {
+          const d = t.dir || '';
+          if (!byDir.has(d)) byDir.set(d, []);
+          byDir.get(d).push(t);
+        }
+        const dirs = [...byDir.keys()].sort((a, b) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)));
+        const showDirLabels = dirs.length > 1 || dirs[0] !== '';
+        return dirs
+          .map((d) => {
+            const label = multiRoot
+              ? `${g.workspaceName}${d ? ` / ${d}` : ''}`
+              : showDirLabels
+                ? d || g.workspaceName
+                : '';
+            const tasks = byDir.get(d);
+            const toggleId = `dir:${g.workspace}::${d}`;
+            const folded = Boolean(label) && !q && svcState.collapsed.has(toggleId);
+            const showSource = new Set(tasks.map((t) => t.source)).size > 1;
+            const running = tasks.filter((t) => isRunning(taskSlotKey(g.workspace, t.id))).length;
+            const rows = folded
+              ? ''
+              : tasks
+                  .map((t) =>
+                    renderTaskRow(
+                      { kind: 'task', ws: g.workspace, wsName: g.workspaceName, task: t, id: t.id, key: taskSlotKey(g.workspace, t.id) },
+                      { compact: true, showSource },
+                    ),
+                  )
+                  .join('');
+            const header = label
+              ? `<button type="button" class="svc-group-label" data-svc-toggle="${esc(toggleId)}" aria-expanded="${!folded}" title="${esc(label)}${d ? '/' : ''}">
+                  <span class="tree-chevron">${folded ? ICONS.chevronRight : ICONS.chevronDown}</span>
+                  <span class="svc-group-name">${esc(label)}</span>
+                  ${running ? `<span class="svc-group-running">${running} running</span>` : `<span class="svc-group-count">${tasks.length}</span>`}
+                </button>`
+              : '';
+            return `<div class="svc-task-group ${label ? 'has-label' : ''}">${header}${rows}</div>`;
+          })
+          .join('');
+      })
+      .join('');
+    return html || '<div class="svc-empty">No tasks match this filter.</div>';
+  }
+
   function renderTasksSection() {
     const allTasks = svcState.taskGroups.reduce((sum, g) => sum + (g.tasks?.length || 0), 0);
     const collapsed = svcState.collapsed.has('tasks');
     let body = '';
     let nameWidth = 0;
     if (!collapsed) {
-      if (allTasks === 0) {
-        body = '<div class="svc-empty">No scripts found in package.json, Makefile, Cargo.toml, go.mod, or task manifests.</div>';
-      } else {
-        const multiRoot = svcState.taskGroups.length > 1;
-        // One shared name column, so commands line up across every folder
+      if (allTasks > 0) {
         const longest = Math.max(...svcState.taskGroups.flatMap((g) => (g.tasks || []).map((t) => t.name.length)));
         nameWidth = Math.min(22, Math.max(8, longest)) * 0.92;
-        body = svcState.taskGroups
-          .map((g) => {
-            if (!g.tasks?.length) return '';
-            const byDir = new Map();
-            for (const t of g.tasks) {
-              const d = t.dir || '';
-              if (!byDir.has(d)) byDir.set(d, []);
-              byDir.get(d).push(t);
-            }
-            const dirs = [...byDir.keys()].sort((a, b) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)));
-            const showDirLabels = dirs.length > 1 || dirs[0] !== '';
-            return dirs
-              .map((d) => {
-                const label = multiRoot
-                  ? `${g.workspaceName}${d ? ` / ${d}` : ''}`
-                  : showDirLabels
-                    ? d || g.workspaceName
-                    : '';
-                const tasks = byDir.get(d);
-                const toggleId = `dir:${g.workspace}::${d}`;
-                const folded = Boolean(label) && svcState.collapsed.has(toggleId);
-                const showSource = new Set(tasks.map((t) => t.source)).size > 1;
-                const running = tasks.filter((t) => isRunning(taskSlotKey(g.workspace, t.id))).length;
-                const rows = folded
-                  ? ''
-                  : tasks
-                      .map((t) =>
-                        renderTaskRow(
-                          { kind: 'task', ws: g.workspace, wsName: g.workspaceName, task: t, id: t.id, key: taskSlotKey(g.workspace, t.id) },
-                          { compact: true, showSource },
-                        ),
-                      )
-                      .join('');
-                const header = label
-                  ? `<button type="button" class="svc-group-label" data-svc-toggle="${esc(toggleId)}" aria-expanded="${!folded}" title="${esc(label)}${d ? '/' : ''}">
-                      <span class="tree-chevron">${folded ? ICONS.chevronRight : ICONS.chevronDown}</span>
-                      <span class="svc-group-name">${esc(label)}</span>
-                      ${running ? `<span class="svc-group-running">${running} running</span>` : `<span class="svc-group-count">${tasks.length}</span>`}
-                    </button>`
-                  : '';
-                // Each folder is its own box, so its sticky header is pushed away by the next folder's
-                return `<div class="svc-task-group ${label ? 'has-label' : ''}">${header}${rows}</div>`;
-              })
-              .join('');
-          })
-          .join('');
       }
+      body = `<div id="svcTasksRows">${renderTasksRows()}</div>`;
     }
     return `<section class="svc-section"${nameWidth ? ` style="--svc-name-w:${nameWidth.toFixed(1)}ch"` : ''}>${renderSectionHeader('tasks', 'Tasks & Scripts', String(allTasks))}${body}</section>`;
   }
@@ -818,7 +846,8 @@ export function createServicesController({
     const subText = p.pid > 0 ? `PID ${esc(String(p.pid))} · ${esc(p.address)}` : esc(p.address);
     const owner = taskNameForSlot(p.taskSlot);
     return `
-      <div class="svc-row">
+      <div class="svc-row" data-svc-inspect="port" data-svc-inspect-id="${esc(`${p.port}:${p.pid}`)}">
+        <span class="svc-strip ${p.scope === 'project' ? 'is-running' : ''}" aria-hidden="true"></span>
         <div class="svc-row-main">
           <span class="svc-port-badge">:${esc(String(p.port))}</span>
           <span class="svc-row-title">${esc(p.command)}</span>
@@ -902,17 +931,124 @@ export function createServicesController({
             <button type="button" class="btn-sm secondary" data-svc-retry="1">Retry</button>
           </div>`;
       } else {
-        const filterHtml = `
-          <div class="svc-filter-wrap">
-            <input type="text" id="svcPortFilter" class="svc-filter-input" value="${esc(svcState.portFilter)}" placeholder="Filter port, process, PID, or task..." aria-label="Filter listening ports" autocomplete="off" spellcheck="false" />
-          </div>
-        `;
-        body = `${filterHtml}<div id="svcPortsRows">${renderPortsRows()}</div>`;
+        body = `<div id="svcPortsRows">${renderPortsRows()}</div>`;
       }
     }
     const projN = svcState.ports.filter((p) => p.scope === 'project').length;
     const count = portsAreScoped() ? `${projN}/${svcState.ports.length}` : String(svcState.ports.length);
     return `<section class="svc-section">${renderSectionHeader('ports', 'Listening Ports', count)}${body}</section>`;
+  }
+
+  function renderDockerContainerRow(c, { nested = false } = {}) {
+    const busy = svcState.busyDockerIds.has(c.id);
+    const confirmingStop = svcState.confirmDockerStopId === c.id;
+    return `
+      <div class="svc-row ${nested ? 'svc-nested' : ''} ${busy ? 'is-busy' : ''}" data-svc-inspect="container" data-svc-inspect-id="${esc(c.id)}" ${rowStyle(c.running ? 4 : 2)}>
+        <span class="svc-strip ${c.running ? 'is-running' : 'is-stopped'}" aria-hidden="true"></span>
+        <div class="svc-row-main">
+          <span class="svc-state-dot ${c.running ? 'running' : 'stopped'}" aria-hidden="true"></span>
+          <span class="svc-row-title">${esc(c.name || c.id.slice(0, 12))}</span>
+          ${!nested && isProjectContainer(c) ? '<span class="host-meta-tag">project</span>' : ''}
+        </div>
+        <div class="svc-row-sub">${esc(c.image)} · ${esc(c.status)}${c.ports ? ` · ${esc(c.ports)}` : ''}</div>
+        <div class="svc-row-actions">
+          ${
+            c.running
+              ? `
+            <button type="button" class="row-action-btn" data-svc-docker-exec="${esc(c.id)}" title="Open Shell (docker exec)" aria-label="Shell in ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.shell}</button>
+            <button type="button" class="row-action-btn" data-svc-docker-logs="${esc(c.id)}" title="Tail Container Logs in Terminal" aria-label="Logs for ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.logs}</button>
+            <button type="button" class="row-action-btn" data-svc-docker-act="restart" data-svc-docker-id="${esc(c.id)}" title="Restart Container" aria-label="Restart ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.restart}</button>
+            <button type="button" class="row-action-btn danger" data-svc-docker-ask-stop="${esc(c.id)}" title="Stop Container" aria-label="Stop ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.stop}</button>
+          `
+              : `
+            <button type="button" class="row-action-btn" data-svc-docker-act="start" data-svc-docker-id="${esc(c.id)}" title="Start Container" aria-label="Start ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.play}</button>
+            <button type="button" class="row-action-btn" data-svc-docker-logs="${esc(c.id)}" title="View Container Logs" aria-label="Logs for ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.logs}</button>
+          `
+          }
+        </div>
+      </div>
+      ${
+        confirmingStop
+          ? `
+        <div class="svc-confirm" role="alert">
+          <span>Stop container "${esc(c.name || c.id.slice(0, 12))}"?</span>
+          <div class="svc-confirm-btns">
+            <button type="button" class="btn-sm danger" data-svc-docker-do-stop="${esc(c.id)}">Stop Container</button>
+            <button type="button" class="btn-sm secondary" data-svc-docker-cancel-stop="1">Cancel</button>
+          </div>
+        </div>`
+          : ''
+      }
+    `;
+  }
+
+  function renderDockerRows() {
+    if (!svcState.dockerAvailable) {
+      return `
+        <div class="svc-empty">
+          <div>${esc(svcState.dockerError || 'Docker is unavailable.')}</div>
+          <button type="button" class="btn-sm secondary" data-svc-retry="1">Retry</button>
+        </div>`;
+    }
+    if (svcState.containers.length === 0 && svcState.composeFiles.length === 0) {
+      return '<div class="svc-empty">No Docker containers or Compose files found.</div>';
+    }
+    const q = svcState.portFilter.trim().toLowerCase();
+    const matchContainer = (c) =>
+      !q ||
+      String(c.name || '').toLowerCase().includes(q) ||
+      String(c.image || '').toLowerCase().includes(q) ||
+      String(c.ports || '').toLowerCase().includes(q);
+    const groupedIds = new Set();
+    const composeHtml = svcState.composeFiles
+      .map((cf) => {
+        const allKids = composeContainers(cf);
+        for (const c of allKids) groupedIds.add(c.id);
+        const kids = allKids.filter(matchContainer);
+        if (q && !cf.relPath.toLowerCase().includes(q) && kids.length === 0) return '';
+        const up = allKids.filter((c) => c.running).length;
+        const confirmingDown = svcState.confirmComposeDownId === cf.id;
+        const pinId = composePinId(cf.relPath);
+        const pinned = isPinned(cf.workspace, pinId);
+        const compFolded = !q && svcState.collapsed.has(`compose:${cf.id}`);
+        return `
+          <div class="svc-compose-group">
+            <div class="svc-row" data-svc-inspect="compose" data-svc-inspect-id="${esc(cf.id)}" ${rowStyle(5)} title="${esc(cf.file)}">
+              <span class="svc-strip ${up ? 'is-running' : ''}" aria-hidden="true"></span>
+              <div class="svc-row-main">
+                ${allKids.length ? `<button type="button" class="svc-fold-btn" data-svc-toggle="compose:${esc(cf.id)}" aria-expanded="${!compFolded}" title="Toggle Compose containers">${compFolded ? ICONS.chevronRight : ICONS.chevronDown}</button>` : ''}
+                <span class="svc-row-title">${esc(cf.relPath)}</span>
+                <span class="host-meta-tag">compose</span>
+              </div>
+              <div class="svc-row-sub">${allKids.length ? `${up}/${allKids.length} running` : esc(cf.workspaceName)}</div>
+              <div class="svc-row-actions">
+                <button type="button" class="row-action-btn" data-svc-compose-act="up" data-svc-compose-id="${esc(cf.id)}" title="Docker Compose Up (-d)" aria-label="Compose Up ${esc(cf.relPath)}">${SVC_ICONS.play}</button>
+                <button type="button" class="row-action-btn" data-svc-compose-act="logs" data-svc-compose-id="${esc(cf.id)}" title="Tail Compose Logs" aria-label="Compose Logs ${esc(cf.relPath)}">${SVC_ICONS.logs}</button>
+                <button type="button" class="row-action-btn" data-svc-compose-act="restart" data-svc-compose-id="${esc(cf.id)}" title="Restart Compose Services" aria-label="Compose Restart ${esc(cf.relPath)}">${SVC_ICONS.restart}</button>
+                <button type="button" class="row-action-btn danger" data-svc-compose-ask-down="${esc(cf.id)}" title="Docker Compose Down" aria-label="Compose Down ${esc(cf.relPath)}">${SVC_ICONS.stop}</button>
+                ${actionBtn(`data-svc-pin-ws="${esc(cf.workspace)}" data-svc-pin-id="${esc(pinId)}" aria-pressed="${pinned}"`, pinned ? 'Unpin' : 'Pin (Start All runs compose up)', SVC_ICONS.pin, `svc-pin ${pinned ? 'is-pinned' : ''}`)}
+              </div>
+            </div>
+            ${
+              confirmingDown
+                ? `<div class="svc-confirm" role="alert">
+                    <span>Stop &amp; remove containers for "${esc(cf.relPath)}"?</span>
+                    <div class="svc-confirm-btns">
+                      <button type="button" class="btn-sm danger" data-svc-compose-do-down="${esc(cf.id)}">Compose Down</button>
+                      <button type="button" class="btn-sm secondary" data-svc-compose-cancel-down="1">Cancel</button>
+                    </div>
+                  </div>`
+                : ''
+            }
+            ${compFolded ? '' : kids.map((c) => renderDockerContainerRow(c, { nested: true })).join('')}
+          </div>
+        `;
+      })
+      .join('');
+    const remaining = svcState.containers
+      .filter((c) => !groupedIds.has(c.id) && matchContainer(c))
+      .sort((a, b) => Number(isProjectContainer(b)) - Number(isProjectContainer(a)));
+    return `${composeHtml}${remaining.map((c) => renderDockerContainerRow(c)).join('')}` || '<div class="svc-empty">No containers match this filter.</div>';
   }
 
   function renderDockerSection() {
@@ -921,102 +1057,7 @@ export function createServicesController({
     const countLabel = svcState.dockerAvailable
       ? `${runningCount}/${svcState.containers.length}`
       : 'off';
-
-    let body = '';
-    if (!collapsed) {
-      if (!svcState.dockerAvailable) {
-        body = `
-          <div class="svc-empty">
-            <div>${esc(svcState.dockerError || 'Docker is unavailable.')}</div>
-            <button type="button" class="btn-sm secondary" data-svc-retry="1">Retry</button>
-          </div>`;
-      } else if (svcState.containers.length === 0 && svcState.composeFiles.length === 0) {
-        body = '<div class="svc-empty">No Docker containers or Compose files found.</div>';
-      } else {
-        const composeHtml = svcState.composeFiles.length
-          ? svcState.composeFiles
-              .map((cf) => {
-                const confirmingDown = svcState.confirmComposeDownId === cf.id;
-                const pinId = composePinId(cf.relPath);
-                const pinned = isPinned(cf.workspace, pinId);
-                return `
-                  <div class="svc-row" ${rowStyle(5)} title="${esc(cf.file)}">
-                    <div class="svc-row-main">
-                      <span class="svc-row-title">${esc(cf.relPath)}</span>
-                      <span class="host-meta-tag">compose</span>
-                    </div>
-                    <div class="svc-row-sub">${esc(cf.workspaceName)}</div>
-                    <div class="svc-row-actions">
-                      <button type="button" class="row-action-btn" data-svc-compose-act="up" data-svc-compose-id="${esc(cf.id)}" title="Docker Compose Up (-d)" aria-label="Compose Up ${esc(cf.relPath)}">${SVC_ICONS.play}</button>
-                      <button type="button" class="row-action-btn" data-svc-compose-act="logs" data-svc-compose-id="${esc(cf.id)}" title="Tail Compose Logs" aria-label="Compose Logs ${esc(cf.relPath)}">${SVC_ICONS.logs}</button>
-                      <button type="button" class="row-action-btn" data-svc-compose-act="restart" data-svc-compose-id="${esc(cf.id)}" title="Restart Compose Services" aria-label="Compose Restart ${esc(cf.relPath)}">${SVC_ICONS.restart}</button>
-                      <button type="button" class="row-action-btn danger" data-svc-compose-ask-down="${esc(cf.id)}" title="Docker Compose Down" aria-label="Compose Down ${esc(cf.relPath)}">${SVC_ICONS.stop}</button>
-                      ${actionBtn(`data-svc-pin-ws="${esc(cf.workspace)}" data-svc-pin-id="${esc(pinId)}" aria-pressed="${pinned}"`, pinned ? 'Unpin' : 'Pin (Start All runs compose up)', SVC_ICONS.pin, `svc-pin ${pinned ? 'is-pinned' : ''}`)}
-                    </div>
-                  </div>
-                  ${
-                    confirmingDown
-                      ? `
-                    <div class="svc-confirm" role="alert">
-                      <span>Stop &amp; remove containers for "${esc(cf.relPath)}"?</span>
-                      <div class="svc-confirm-btns">
-                        <button type="button" class="btn-sm danger" data-svc-compose-do-down="${esc(cf.id)}">Compose Down</button>
-                        <button type="button" class="btn-sm secondary" data-svc-compose-cancel-down="1">Cancel</button>
-                      </div>
-                    </div>`
-                      : ''
-                  }
-                `;
-              })
-              .join('')
-          : '';
-        const ordered = [...svcState.containers].sort((a, b) => Number(isProjectContainer(b)) - Number(isProjectContainer(a)));
-        const containersHtml = ordered
-          .map((c) => {
-            const busy = svcState.busyDockerIds.has(c.id);
-            const confirmingStop = svcState.confirmDockerStopId === c.id;
-            return `
-              <div class="svc-row ${busy ? 'is-busy' : ''}" ${rowStyle(c.running ? 4 : 2)}>
-                <div class="svc-row-main">
-                  <span class="svc-state-dot ${c.running ? 'running' : 'stopped'}" aria-hidden="true"></span>
-                  <span class="svc-row-title">${esc(c.name || c.id.slice(0, 12))}</span>
-                  ${isProjectContainer(c) ? '<span class="host-meta-tag">project</span>' : ''}
-                </div>
-                <div class="svc-row-sub">${esc(c.image)} · ${esc(c.status)}${c.ports ? ` · ${esc(c.ports)}` : ''}</div>
-                <div class="svc-row-actions">
-                  ${
-                    c.running
-                      ? `
-                    <button type="button" class="row-action-btn" data-svc-docker-exec="${esc(c.id)}" title="Open Shell (docker exec)" aria-label="Shell in ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.shell}</button>
-                    <button type="button" class="row-action-btn" data-svc-docker-logs="${esc(c.id)}" title="Tail Container Logs in Terminal" aria-label="Logs for ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.logs}</button>
-                    <button type="button" class="row-action-btn" data-svc-docker-act="restart" data-svc-docker-id="${esc(c.id)}" title="Restart Container" aria-label="Restart ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.restart}</button>
-                    <button type="button" class="row-action-btn danger" data-svc-docker-ask-stop="${esc(c.id)}" title="Stop Container" aria-label="Stop ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.stop}</button>
-                  `
-                      : `
-                    <button type="button" class="row-action-btn" data-svc-docker-act="start" data-svc-docker-id="${esc(c.id)}" title="Start Container" aria-label="Start ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.play}</button>
-                    <button type="button" class="row-action-btn" data-svc-docker-logs="${esc(c.id)}" title="View Container Logs" aria-label="Logs for ${esc(c.name)}" ${busy ? 'disabled' : ''}>${SVC_ICONS.logs}</button>
-                  `
-                  }
-                </div>
-              </div>
-              ${
-                confirmingStop
-                  ? `
-                <div class="svc-confirm" role="alert">
-                  <span>Stop container "${esc(c.name || c.id.slice(0, 12))}"?</span>
-                  <div class="svc-confirm-btns">
-                    <button type="button" class="btn-sm danger" data-svc-docker-do-stop="${esc(c.id)}">Stop Container</button>
-                    <button type="button" class="btn-sm secondary" data-svc-docker-cancel-stop="1">Cancel</button>
-                  </div>
-                </div>`
-                  : ''
-              }
-            `;
-          })
-          .join('');
-        body = `${composeHtml}${containersHtml}`;
-      }
-    }
+    const body = collapsed ? '' : `<div id="svcDockerRows">${renderDockerRows()}</div>`;
     return `<section class="svc-section">${renderSectionHeader('docker', 'Docker Containers', countLabel)}${body}</section>`;
   }
 
@@ -1215,12 +1256,40 @@ export function createServicesController({
     const selStart = wasFilterFocused ? prevFilter.selectionStart : null;
     const selEnd = wasFilterFocused ? prevFilter.selectionEnd : null;
 
+    const allTasks = svcState.taskGroups.reduce((sum, g) => sum + (g.tasks?.length || 0), 0);
+    const scope = svcState.sidebarScope || 'all';
+    const showTasks = scope === 'all' || scope === 'tasks';
+    const showPorts = scope === 'all' || scope === 'ports';
+    const showDocker = scope === 'all' || scope === 'docker';
+
+    const topControls = `
+      <div class="svc-top-bar">
+        <div class="svc-filter-wrap">
+          <input type="text" id="svcPortFilter" class="svc-filter-input" value="${esc(svcState.portFilter)}" placeholder="Filter tasks, ports, PID, or containers..." aria-label="Filter services, ports, and tasks" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="svc-scope-row">
+          <div class="svc-scope-pills" role="tablist" aria-label="Services filter scope">
+            <button type="button" class="svc-scope-btn ${scope === 'all' ? 'active' : ''}" data-svc-scope="all">All</button>
+            <button type="button" class="svc-scope-btn ${scope === 'tasks' ? 'active' : ''}" data-svc-scope="tasks" title="${allTasks} task(s)">Tasks</button>
+            <button type="button" class="svc-scope-btn ${scope === 'ports' ? 'active' : ''}" data-svc-scope="ports" title="${svcState.ports.length} listening port(s)">Ports</button>
+            <button type="button" class="svc-scope-btn ${scope === 'docker' ? 'active' : ''}" data-svc-scope="docker" title="${svcState.containers.length} container(s)">Docker</button>
+          </div>
+          ${
+            openServicesWorkbench
+              ? `<button type="button" class="btn-sm secondary svc-wb-launch" data-svc-open-wb="1" title="Open Services Workbench (Stack, Topology Map & Ports)">${SVC_ICONS.workbench} Map</button>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+
     container.innerHTML = `
       <div class="svc-list scroller">
-        ${renderProjectSection()}
-        ${renderTasksSection()}
-        ${renderPortsSection()}
-        ${renderDockerSection()}
+        ${topControls}
+        ${showTasks ? renderProjectSection() : ''}
+        ${showTasks ? renderTasksSection() : ''}
+        ${showPorts ? renderPortsSection() : ''}
+        ${showDocker ? renderDockerSection() : ''}
       </div>
     `;
 
@@ -1241,9 +1310,13 @@ export function createServicesController({
       }
       filterInput.oninput = () => {
         svcState.portFilter = filterInput.value;
-        const rowsEl = container.querySelector('#svcPortsRows');
-        if (rowsEl) {
-          rowsEl.innerHTML = renderPortsRows();
+        const portsRowsEl = container.querySelector('#svcPortsRows');
+        const tasksRowsEl = container.querySelector('#svcTasksRows');
+        const dockerRowsEl = container.querySelector('#svcDockerRows');
+        if (portsRowsEl || tasksRowsEl || dockerRowsEl) {
+          if (portsRowsEl) portsRowsEl.innerHTML = renderPortsRows();
+          if (tasksRowsEl) tasksRowsEl.innerHTML = renderTasksRows();
+          if (dockerRowsEl) dockerRowsEl.innerHTML = renderDockerRows();
         } else {
           rerenderSidebar();
         }

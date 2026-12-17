@@ -695,3 +695,79 @@ test('services_view: pinned & running section, Start All, stop, pins and project
   assert.equal(items.length, 4);
   ctrl.dispose();
 });
+
+test('services_workbench: topology graph connects tasks, compose containers, and listening ports, and renders Stack/Map/Ports + Inspector', async () => {
+  const devKey = taskSlotKey('/ws', 'web/pkg:dev');
+  const runs = new Map([[devKey, { slotKey: devKey, sessionId: 's1', alive: true, running: true, process: 'vite', pids: [41890] }]]);
+  const cf = { id: 'cf1', relPath: 'compose.yaml', workspace: '/ws', workspaceName: 'ws', file: '/ws/compose.yaml' };
+  const container = { id: 'c1', name: 'pg-dev', image: 'postgres:16', status: 'Up 1h', running: true, ports: '0.0.0.0:5432->5432/tcp', composeDir: '/ws' };
+  const ports = [
+    { pid: 41890, port: 5173, address: '127.0.0.1', command: 'node', url: 'http://localhost:5173', scope: 'project', taskSlot: devKey },
+    { pid: 2222, port: 5432, address: '0.0.0.0', command: 'docker-proxy', url: 'http://localhost:5432', scope: 'project', docker: true },
+    { pid: 9999, port: 7000, address: '*', command: 'ControlCe', url: 'http://localhost:7000', scope: 'other' },
+  ];
+  const tasks = [{ kind: 'task', ws: '/ws', wsName: 'ws', task: { id: 'web/pkg:dev', source: 'package.json', name: 'dev', command: 'pnpm run dev', dir: 'web' }, id: 'web/pkg:dev', key: devKey }];
+
+  const projGraph = buildServiceTopologyGraph({
+    tasks,
+    composeFiles: [cf],
+    containers: [container],
+    ports,
+    runs,
+    pins: { '/ws': ['web/pkg:dev'] },
+    composeContainers: () => [container],
+    isProjectContainer: () => true,
+    projectOnly: true,
+  });
+  assert.ok(projGraph.nodes.some((n) => n.id === `task:${devKey}`));
+  assert.ok(projGraph.nodes.some((n) => n.id === 'port:5173:41890'));
+  assert.ok(projGraph.nodes.some((n) => n.id === 'compose:cf1'));
+  assert.ok(projGraph.nodes.some((n) => n.id === 'container:c1'));
+  assert.ok(projGraph.edges.some((e) => e.from === 'container:c1' && e.to === 'port:5432:2222'));
+  assert.ok(!projGraph.nodes.some((n) => n.title === ':7000'), 'projectOnly excludes system ports');
+
+  let wbOpened = 0;
+  const ctrl = createServicesController({
+    callTool: async () => ({
+      tasks: { groups: [{ workspace: '/ws', workspaceName: 'ws', tasks: [tasks[0].task] }] },
+      ports: { available: true, ports },
+      docker: { available: true, containers: [container] },
+      compose: { files: [cf] },
+      runs: [...runs.values()],
+      pins: { '/ws': ['web/pkg:dev'] },
+    }),
+    ICONS: { refresh: 'R', chevronRight: '>', chevronDown: 'v' },
+    getWorkspaces: () => ['/ws'],
+    runCommandInTerminal: async () => {},
+    openExternalUrl: () => {},
+    showToast: () => {},
+    rerenderSidebar: () => {},
+    openServicesWorkbench: () => {
+      wbOpened++;
+    },
+  });
+
+  const actionsEl = { innerHTML: '', querySelector: () => null };
+  ctrl.renderSidebarHeader(actionsEl);
+  assert.ok(actionsEl.innerHTML.includes('id="btnSvcWorkbench"'));
+
+  await ctrl.refresh();
+  const wbBody = { innerHTML: '', ownerDocument: { activeElement: null }, querySelector: () => null };
+  ctrl.renderWorkbenchBody({ kind: 'services' }, wbBody);
+  assert.ok(wbBody.innerHTML.includes('Pinned &amp; Active Stack'));
+  assert.ok(wbBody.innerHTML.includes('Service Inspector') || wbBody.innerHTML.includes('Inspector'));
+  assert.ok(wbBody.innerHTML.includes('pnpm run dev'));
+
+  ctrl.getState().workbench.mode = 'map';
+  ctrl.renderWorkbenchBody({ kind: 'services' }, wbBody);
+  assert.ok(wbBody.innerHTML.includes('id="svcMapStage"'));
+  assert.ok(wbBody.innerHTML.includes('pg-dev'));
+  assert.ok(wbBody.innerHTML.includes(':5173'));
+
+  ctrl.getState().workbench.mode = 'ports';
+  ctrl.renderWorkbenchBody({ kind: 'services' }, wbBody);
+  assert.ok(wbBody.innerHTML.includes('svc-wb-port-row'));
+  assert.ok(wbBody.innerHTML.includes(':7000'));
+  assert.equal(wbOpened, 0);
+  ctrl.dispose();
+});

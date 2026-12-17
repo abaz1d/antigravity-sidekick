@@ -8,6 +8,15 @@ const VPN_ICONS = {
   settings: ci('settings-gear'),
   play: ci('play'),
   stop: ci('debug-stop'),
+  copy: ci('copy'),
+  edit: ci('edit'),
+  export: ci('export'),
+  trash: ci('trash'),
+  chevronDown: ci('chevron-down'),
+  chevronRight: ci('chevron-right'),
+  shield: ci('shield'),
+  warning: ci('warning'),
+  guard: ci('shield'),
 };
 
 export function createVpnController({
@@ -34,6 +43,13 @@ export function createVpnController({
     wgQuickAvailable: false,
     selectedTunnelId: null,
     filter: '',
+
+    // Workbench navigation & inspector state
+    activeTabMode: 'overview', // 'overview' | 'routes' | 'config'
+    inspectorOpen: true,
+    selectedPeerByTunnel: {},
+    peekIds: new Set(),
+    confPreviewCache: {}, // tunnelId -> { confText, loading, error }
 
     // Sidebar inline panels: 'import_file' | 'import_macos' | null
     sidebarPanel: null,
@@ -77,6 +93,62 @@ export function createVpnController({
     if (p === 'pptp') return 'PPTP';
     if (p === 'tailscale') return 'Tailscale';
     return t?.engine === 'scutil' ? 'macOS' : 'VPN';
+  }
+
+  function engineDisplayLabel(t) {
+    if (t?.engine === 'wg-quick') return 'wg-quick';
+    if (t?.engine === 'openvpn') return 'openvpn';
+    if (t?.engine === 'scutil') return 'macOS scutil';
+    if (t?.engine === 'unlinked') return 'Unlinked (no wg-quick)';
+    if (t?.engine === 'unlinked_openvpn') return 'Unlinked (no openvpn)';
+    if (t?.engine === 'needs_conf') return 'Missing config';
+    return t?.engine || 'VPN';
+  }
+
+  function classifyRouting(t) {
+    if (!t) return { mode: 'none', label: 'NONE', cidrs: [] };
+    if (t.protocol === 'wireguard' && Array.isArray(t.peers)) {
+      const cidrs = [];
+      t.peers.forEach((peer, idx) => {
+        for (const cidr of peer.allowedIPs || []) {
+          const clean = String(cidr || '').trim();
+          if (clean) cidrs.push({ cidr: clean, peerIdx: idx, endpoint: peer.endpoint || '' });
+        }
+      });
+      const isFull = cidrs.some((c) => c.cidr === '0.0.0.0/0' || c.cidr === '::/0');
+      if (cidrs.length === 0) return { mode: 'none', label: 'NO ROUTES', cidrs };
+      return { mode: isFull ? 'full' : 'split', label: isFull ? 'FULL' : 'SPLIT', cidrs };
+    }
+    if (t.protocol === 'openvpn' && t.openvpn) {
+      const remotes = Array.isArray(t.openvpn.remotes) ? t.openvpn.remotes : [];
+      return {
+        mode: 'ovpn',
+        label: t.openvpn.dev ? String(t.openvpn.dev).toUpperCase() : 'TUN',
+        cidrs: remotes.map((r) => ({ cidr: r, peerIdx: 0, endpoint: r })),
+      };
+    }
+    return { mode: 'system', label: 'SYSTEM', cidrs: [] };
+  }
+
+  function tunnelEndpointText(t) {
+    if (t?.protocol === 'wireguard' && Array.isArray(t.peers) && t.peers.length > 0) {
+      const first = t.peers[0]?.endpoint || '';
+      if (!first) return '';
+      return t.peers.length > 1 ? `${first} (+${t.peers.length - 1})` : first;
+    }
+    if (t?.protocol === 'openvpn' && Array.isArray(t.openvpn?.remotes) && t.openvpn.remotes.length > 0) {
+      return t.openvpn.remotes[0];
+    }
+    return t?.scutilSubtype || '';
+  }
+
+  function tunnelDnsList(t) {
+    if (Array.isArray(t?.interface?.dns)) return t.interface.dns.filter(Boolean);
+    return [];
+  }
+
+  function isDefaultRouteCidr(cidr) {
+    return cidr === '0.0.0.0/0' || cidr === '::/0';
   }
 
   let followupTimers = [];
@@ -130,6 +202,29 @@ export function createVpnController({
     }
   }
 
+  async function loadConfPreview(tunnelId) {
+    const cur = vpnState.confPreviewCache[tunnelId];
+    if (cur?.loading) return;
+    vpnState.confPreviewCache[tunnelId] = { confText: cur?.confText || '', loading: true, error: null };
+    rerenderViewer();
+    try {
+      const data = await callTool('sidekick_vpn', { action: 'get_conf', id: tunnelId });
+      vpnState.confPreviewCache[tunnelId] = {
+        confText: data.confText || '',
+        hasConf: Boolean(data.hasConf),
+        loading: false,
+        error: null,
+      };
+    } catch (err) {
+      vpnState.confPreviewCache[tunnelId] = {
+        confText: '',
+        loading: false,
+        error: err.message,
+      };
+    }
+    rerenderViewer();
+  }
+
   async function toggleMenuBarIcon() {
     if (vpnState.menuBarBusy) return;
     vpnState.menuBarBusy = true;
@@ -160,6 +255,7 @@ export function createVpnController({
     if (vpnState.repairBusy) return;
     vpnState.repairBusy = true;
     rerenderSidebar();
+    rerenderViewer();
     try {
       const res = await callTool('sidekick_vpn', { action: 'repair_network' });
       applySnapshot(res);
@@ -173,6 +269,7 @@ export function createVpnController({
     } finally {
       vpnState.repairBusy = false;
       rerenderSidebar();
+      rerenderViewer();
     }
   }
 
@@ -376,7 +473,6 @@ export function createVpnController({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err || '');
       if (/Failed to fetch|NetworkError|ERR_NETWORK_CHANGED/i.test(msg)) {
-        // The VPN interface route change reset Chromium's in-flight fetch right as the tunnel switched.
         const wasConnected = target.state === 'connected';
         showToast(
           wasConnected ? `Deactivating ${target.name}...` : `Activating ${target.name}...`,
@@ -425,6 +521,7 @@ export function createVpnController({
       const res = await callTool('sidekick_vpn', { action: 'delete', id: tunnelId });
       applySnapshot(res);
       vpnState.confirmDeleteId = null;
+      delete vpnState.confPreviewCache[tunnelId];
       closeVpnTabById(tunnelId);
       showToast('Deleted VPN profile', 'success');
     } catch (err) {
@@ -521,7 +618,7 @@ export function createVpnController({
           <textarea id="vpnPasteConf" class="hosts-textarea sk-sensitive" placeholder="[Interface] (WireGuard) or client / remote ... (OpenVPN)" spellcheck="false">${esc(vpnState.importConf)}</textarea>
         </div>
         <div class="hosts-field">
-          <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--sk-text-muted);cursor:pointer">
+          <label class="hosts-check">
             <input id="vpnImportOverwrite" type="checkbox" ${vpnState.importOverwrite ? 'checked' : ''} />
             <span>Overwrite existing profile with same name</span>
           </label>
@@ -573,6 +670,75 @@ export function createVpnController({
     `;
   }
 
+  function renderTunnelRowHtml(t) {
+    const isSelected = t.id === vpnState.selectedTunnelId;
+    const isConnected = t.state === 'connected';
+    const isConnecting = vpnState.busyId === t.id || t.state === 'connecting';
+    const failed = vpnState.busyId !== t.id && t.state === 'disconnected' && Boolean(t.lastError);
+    const st = vpnState.busyId === t.id ? 'connecting' : failed ? 'failed' : t.state;
+    const tag = protocolShortTag(t);
+    const routeInfo = classifyRouting(t);
+    const addr = tunnelAddressText(t);
+    const ep = tunnelEndpointText(t);
+    const dnsList = tunnelDnsList(t);
+    const peekOpen = vpnState.peekIds.has(t.id);
+    const subParts = [
+      addr || (failed ? 'Failed' : isConnecting ? 'Activating…' : t.protocolLabel || ''),
+      addr && failed ? 'Failed' : addr && isConnecting ? 'Activating…' : '',
+    ].filter(Boolean);
+    const sub = subParts.join(' · ');
+    const toggleHint = vpnState.supported
+      ? ` · Double-click to ${isConnected ? 'disconnect' : 'connect'}`
+      : '';
+    const hasPeekData = Boolean(addr || ep || dnsList.length > 0 || routeInfo.cidrs.length > 0);
+    const routeBadge =
+      t.protocol === 'wireguard' && routeInfo.mode !== 'none'
+        ? `<span class="vpn-route-tag is-${routeInfo.mode}">${routeInfo.label}</span>`
+        : '';
+
+    const peekHtml =
+      peekOpen && hasPeekData
+        ? `
+        <div class="vpn-peek-drawer">
+          ${ep ? `<div class="vpn-peek-line"><span class="vpn-peek-k">Endpoint</span><span class="vpn-peek-v sk-sensitive">${esc(ep)}</span></div>` : ''}
+          ${addr ? `<div class="vpn-peek-line"><span class="vpn-peek-k">Address</span><span class="vpn-peek-v sk-sensitive">${esc(addr)}</span></div>` : ''}
+          ${dnsList.length ? `<div class="vpn-peek-line"><span class="vpn-peek-k">DNS</span><span class="vpn-peek-v sk-sensitive">${esc(dnsList.join(', '))}</span></div>` : ''}
+          ${routeInfo.cidrs.length ? `<div class="vpn-peek-line"><span class="vpn-peek-k">Routes</span><span class="vpn-peek-v">${routeInfo.mode === 'full' ? 'Full tunnel (0.0.0.0/0)' : `${routeInfo.cidrs.length} CIDR${routeInfo.cidrs.length === 1 ? '' : 's'}`}</span></div>` : ''}
+          ${failed ? `<div class="vpn-peek-line is-err"><span class="vpn-peek-k">Error</span><span class="vpn-peek-v">${esc(t.lastError)}</span></div>` : ''}
+        </div>`
+        : '';
+
+    return `
+      <div class="vpn-tunnel-wrap">
+        <div class="vpn-tunnel-row ${isSelected ? 'selected' : ''} ${isConnected ? 'is-connected' : ''} ${failed ? 'is-failed' : ''}" data-vpn-select="${esc(t.id)}" title="${esc(t.name)} · ${esc(t.protocolLabel || tag)} (${esc(t.status)})${esc(toggleHint)}">
+          <span class="vpn-dot ${esc(st)}" aria-hidden="true"></span>
+          <button type="button" class="vpn-tunnel-main">
+            <span class="tree-name">${esc(t.name)}</span>
+            ${
+              routeBadge || sub
+                ? `<span class="vpn-tunnel-sub-line">${routeBadge}${sub ? `<span class="vpn-tunnel-sub sk-sensitive">${esc(sub)}</span>` : ''}</span>`
+                : ''
+            }
+          </button>
+          <span class="host-meta-tag${isConnected ? ' is-on' : ''}">${esc(tag)}</span>
+          <span class="row-actions${isConnected ? ' is-pinned-action' : ''}">
+            ${
+              hasPeekData
+                ? `<button type="button" class="row-action-btn" data-vpn-peek-row="${esc(t.id)}" title="${peekOpen ? 'Hide details' : 'Quick peek endpoint &amp; DNS'}" aria-label="Peek ${esc(t.name)}" aria-expanded="${peekOpen ? 'true' : 'false'}">${peekOpen ? VPN_ICONS.chevronDown : VPN_ICONS.chevronRight}</button>`
+                : ''
+            }
+            ${
+              vpnState.supported
+                ? `<button type="button" class="row-action-btn${isConnected ? ' danger' : ''}" data-vpn-toggle-row="${esc(t.id)}" title="${isConnected ? 'Disconnect' : 'Connect'}" aria-label="${isConnected ? 'Disconnect' : 'Connect'} ${esc(t.name)}" ${vpnState.busyId === t.id ? 'disabled' : ''}>${isConnected ? VPN_ICONS.stop : VPN_ICONS.play}</button>`
+                : ''
+            }
+          </span>
+        </div>
+        ${peekHtml}
+      </div>
+    `;
+  }
+
   function renderVpnSidebarBody(container) {
     if (!vpnState.loaded && !vpnState.loading) {
       queueMicrotask(() => refresh({ silent: false, ensureMenuBar: true }));
@@ -605,12 +771,13 @@ export function createVpnController({
           (t) =>
             String(t.name || '').toLowerCase().includes(q) ||
             String(t.protocolLabel || protocolShortTag(t)).toLowerCase().includes(q) ||
-            tunnelAddressText(t).toLowerCase().includes(q),
+            tunnelAddressText(t).toLowerCase().includes(q) ||
+            tunnelEndpointText(t).toLowerCase().includes(q),
         )
       : vpnState.tunnels;
 
     const filterHtml =
-      vpnState.tunnels.length > 5
+      vpnState.tunnels.length > 4
         ? `
       <div class="ops-filter-bar">
         <div class="input-wrap"><input id="vpnFilterInput" type="text" placeholder="Filter tunnels…" value="${esc(vpnState.filter)}" autocomplete="off" spellcheck="false" aria-label="Filter VPN tunnels" /></div>
@@ -640,49 +807,43 @@ export function createVpnController({
     } else if (shownTunnels.length === 0) {
       listHtml = '<div class="sidebar-empty">No VPN profiles match this filter.</div>';
     } else {
-      listHtml = shownTunnels
-        .map((t) => {
-          const isSelected = t.id === vpnState.selectedTunnelId;
-          const isConnected = t.state === 'connected';
-          const failed = vpnState.busyId !== t.id && t.state === 'disconnected' && Boolean(t.lastError);
-          const st = vpnState.busyId === t.id ? 'connecting' : failed ? 'failed' : t.state;
-          const tag = protocolShortTag(t);
-          const sub = [tunnelAddressText(t) || t.protocolLabel || '', t.status && t.status !== 'disconnected' ? t.status : ''].filter(Boolean).join(' · ');
-          const toggleHint = vpnState.supported
-            ? ` · Double-click to ${isConnected ? 'disconnect' : 'connect'}`
-            : '';
-          return `
-            <div class="vpn-tunnel-row ${isSelected ? 'selected' : ''} ${isConnected ? 'is-connected' : ''} ${failed ? 'is-failed' : ''}" data-vpn-select="${esc(t.id)}" title="${esc(t.name)} · ${esc(t.protocolLabel || tag)} (${esc(t.status)})${esc(toggleHint)}">
-              <span class="vpn-dot ${esc(st)}" aria-hidden="true"></span>
-              <button type="button" class="vpn-tunnel-main">
-                <span class="tree-name">${esc(t.name)}</span>
-                ${sub ? `<span class="vpn-tunnel-sub sk-sensitive">${esc(sub)}</span>` : ''}
-              </button>
-              <span class="host-meta-tag${isConnected ? ' is-on' : ''}">${esc(tag)}</span>
-              ${
-                vpnState.supported
-                  ? `<span class="row-actions">
-                      <button type="button" class="row-action-btn${isConnected ? ' danger' : ''}" data-vpn-toggle-row="${esc(t.id)}" title="${isConnected ? 'Disconnect' : 'Connect'}" aria-label="${isConnected ? 'Disconnect' : 'Connect'} ${esc(t.name)}" ${vpnState.busyId === t.id ? 'disabled' : ''}>${isConnected ? VPN_ICONS.stop : VPN_ICONS.play}</button>
-                    </span>`
-                  : ''
-              }
-            </div>
-          `;
-        })
-        .join('');
+      const isHighlighted = (t) =>
+        t.state === 'connected' ||
+        t.state === 'connecting' ||
+        vpnState.busyId === t.id ||
+        (t.state === 'disconnected' && Boolean(t.lastError));
+      const activeGroup = shownTunnels.filter(isHighlighted);
+      const restGroup = shownTunnels.filter((t) => !isHighlighted(t));
+
+      if (activeGroup.length > 0 && restGroup.length > 0) {
+        listHtml = `
+          <div class="vpn-sidebar-group">Active &amp; Alerts (${activeGroup.length})</div>
+          ${activeGroup.map(renderTunnelRowHtml).join('')}
+          <div class="vpn-sidebar-group">Profiles (${restGroup.length})</div>
+          ${restGroup.map(renderTunnelRowHtml).join('')}
+        `;
+      } else {
+        listHtml = shownTunnels.map(renderTunnelRowHtml).join('');
+      }
     }
 
     const unsupportedHtml =
       vpnState.loaded && !vpnState.supported
-        ? '<div class="wg-card-note wg-warn-box">VPN tunnel activation and Menu Bar integration are only supported on macOS.</div>'
+        ? '<div class="vpn-stale-banner is-info">VPN tunnel activation and Menu Bar integration are only supported on macOS.</div>'
         : '';
 
     const staleDnsHtml = vpnState.staleDns?.length
-      ? `<div class="wg-card-note wg-warn-box" role="alert">
-          DNS on ${esc(vpnState.staleDns.map((s) => s.service).join(', '))} is still set to your VPN's DNS
-          (<code>${esc([...new Set(vpnState.staleDns.flatMap((s) => s.servers))].join(', '))}</code>)
-          but no tunnel is active, so websites may not load without the VPN.
-          <button type="button" class="btn-sm primary" id="btnVpnRepairDns" ${vpnState.repairBusy ? 'disabled' : ''}>${vpnState.repairBusy ? 'Repairing…' : 'Repair network'}</button>
+      ? `<div class="vpn-stale-banner" role="alert">
+          <div class="vpn-stale-head">
+            ${VPN_ICONS.warning}
+            <span>Stale VPN DNS on ${esc(vpnState.staleDns.map((s) => s.service).join(', '))}</span>
+          </div>
+          <div class="vpn-stale-sub">
+            DNS (<code>${esc([...new Set(vpnState.staleDns.flatMap((s) => s.servers))].join(', '))}</code>) remains while no tunnel is active.
+          </div>
+          <div class="vpn-stale-actions">
+            <button type="button" class="btn-sm primary" id="btnVpnRepairDns" ${vpnState.repairBusy ? 'disabled' : ''}>${vpnState.repairBusy ? 'Repairing…' : 'Repair network'}</button>
+          </div>
         </div>`
       : '';
 
@@ -725,7 +886,6 @@ export function createVpnController({
     const empMac = document.getElementById('btnVpnEmptyImportMac');
     if (empMac) empMac.onclick = () => openSystemImportPanel();
 
-    // Wire file/paste import form
     const impForm = document.getElementById('vpnImportFileForm');
     if (impForm) {
       const closeImp = () => {
@@ -802,7 +962,6 @@ export function createVpnController({
       };
     }
 
-    // Wire macOS system import panel
     const sysCancel = document.getElementById('vpnSysCancel');
     if (sysCancel) {
       sysCancel.onclick = () => {
@@ -814,7 +973,6 @@ export function createVpnController({
       btn.onclick = () => importFromSystem(btn.dataset.vpnImpSys);
     });
 
-    // Wire tunnel list selection (single click) and direct toggle (double click)
     const listEl = document.getElementById('vpnTunnelList');
     if (listEl) {
       const clearPendingSelect = () => {
@@ -830,6 +988,16 @@ export function createVpnController({
         if (vpnState.supported) toggleTunnel(id, 'toggle');
       };
       listEl.onclick = (e) => {
+        const peekBtn = e.target.closest('[data-vpn-peek-row]');
+        if (peekBtn) {
+          e.stopPropagation();
+          clearPendingSelect();
+          const pid = peekBtn.dataset.vpnPeekRow;
+          if (vpnState.peekIds.has(pid)) vpnState.peekIds.delete(pid);
+          else vpnState.peekIds.add(pid);
+          rerenderSidebar();
+          return;
+        }
         const toggleBtn = e.target.closest('[data-vpn-toggle-row]');
         if (toggleBtn) {
           e.stopPropagation();
@@ -863,6 +1031,9 @@ export function createVpnController({
         }, 240);
       };
       listEl.ondblclick = (e) => {
+        if (e.target.closest('[data-vpn-peek-row]') || e.target.closest('[data-vpn-toggle-row]')) {
+          return;
+        }
         const row = e.target.closest('[data-vpn-select]');
         if (!row) return;
         const id = row.dataset.vpnSelect;
@@ -872,19 +1043,448 @@ export function createVpnController({
     }
   }
 
-  // ---- Main Left Pane: VPN Detail & Config Editor ----
-  function kvRow(label, value, { mono = false, copy = false, sensitive = false } = {}) {
+  // ---- Main Workbench Pane: 2-Tier Studio + Route-Guard Rail ----
+  function specRow(label, value, { mono = false, copy = false, sensitive = false } = {}) {
     if (value === null || value === undefined || value === '') return '';
     return `
-      <div class="wg-kv-row">
-        <span class="wg-kv-key">${esc(label)}</span>
-        <span class="wg-kv-val ${mono ? 'mono' : ''} ${sensitive ? 'sk-sensitive' : ''}">${esc(String(value))}</span>
+      <div class="vpn-spec-row">
+        <span class="vpn-spec-key">${esc(label)}</span>
+        <span class="vpn-spec-val ${mono ? 'mono' : ''} ${sensitive ? 'sk-sensitive' : ''}">${esc(String(value))}</span>
         ${
           copy
-            ? `<button type="button" class="action-chip" data-wg-copy="${esc(String(value))}" data-wg-copy-label="${esc(label)}" title="Copy ${esc(label)}">Copy</button>`
+            ? `<button type="button" class="icon-btn vpn-copy-btn" data-wg-copy="${esc(String(value))}" data-wg-copy-label="${esc(label)}" title="Copy ${esc(label)}" aria-label="Copy ${esc(label)}">${VPN_ICONS.copy}</button>`
             : ''
         }
       </div>
+    `;
+  }
+
+  function renderEditorWorkbench(d, isNew) {
+    const isOpenVpn = d.protocol === 'openvpn';
+    const detachSysNotice =
+      !isNew && !d.hasConf && d.scutilService
+        ? `<div class="vpn-notice-strip is-warn">Saving a local configuration will switch "${esc(d.name)}" from macOS Network Settings (<code>scutil</code>) to standalone Sidekick management.</div>`
+        : '';
+
+    const formHtml = `
+      <form id="wgEditorForm" class="vpn-editor-panel" novalidate>
+        <div class="vpn-panel">
+          <div class="vpn-panel-head">
+            <span>${isNew ? 'Create New VPN Profile' : !d.hasConf && d.scutilService ? `Attach Config: ${esc(d.name)}` : `Edit Configuration: ${esc(d.name)}`}</span>
+            <span class="host-meta-tag">${isOpenVpn ? '.ovpn' : '.conf'}</span>
+          </div>
+          ${detachSysNotice}
+          <div class="wg-editor-fields">
+            <div class="vpn-editor-meta-grid">
+              <div class="hosts-field">
+                <label for="wgEditProtocol">VPN Type</label>
+                <div class="input-wrap">
+                  <select id="wgEditProtocol" ${!isNew && d.id ? 'disabled' : ''}>
+                    <option value="wireguard" ${!isOpenVpn ? 'selected' : ''}>WireGuard (.conf)</option>
+                    <option value="openvpn" ${isOpenVpn ? 'selected' : ''}>OpenVPN (.ovpn)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="hosts-field">
+                <label for="wgEditName">Name</label>
+                <div class="input-wrap">
+                  <input id="wgEditName" type="text" placeholder="${isOpenVpn ? 'office-ovpn' : 'office-wg'}" value="${esc(d.name)}" autocomplete="off" spellcheck="false" required />
+                </div>
+              </div>
+            </div>
+            ${
+              !isOpenVpn && d.publicKey
+                ? `
+            <div class="hosts-field">
+              <label for="wgEditPub">Public key</label>
+              <div class="input-wrap">
+                <input id="wgEditPub" class="sk-sensitive" type="text" value="${esc(d.publicKey)}" readonly />
+              </div>
+            </div>`
+                : ''
+            }
+            ${
+              isOpenVpn
+                ? `
+            <div class="vpn-editor-meta-grid">
+              <div class="hosts-field">
+                <label for="wgEditUser">Username (optional, auth-user-pass)</label>
+                <div class="input-wrap">
+                  <input id="wgEditUser" class="sk-sensitive" type="text" placeholder="vpn-user" value="${esc(d.username || '')}" autocomplete="off" spellcheck="false" />
+                </div>
+              </div>
+              <div class="hosts-field">
+                <label for="wgEditPass">Password (macOS Keychain)</label>
+                <div class="input-wrap">
+                  <input id="wgEditPass" type="password" placeholder="${d.hasPassword && !d.clearAuth ? '•••••••• (saved in Keychain — leave blank to keep)' : 'Password'}" value="${esc(d.password || '')}" autocomplete="new-password" />
+                </div>
+                ${
+                  d.hasPassword
+                    ? `<label class="hosts-check" style="margin-top:4px"><input id="wgEditClearPass" type="checkbox" ${d.clearAuth ? 'checked' : ''} /><span>Remove saved credentials from Keychain</span></label>`
+                    : ''
+                }
+              </div>
+            </div>`
+                : ''
+            }
+            <div class="hosts-field">
+              <label for="wgEditConf">Configuration (${isOpenVpn ? '.ovpn' : '.conf'})</label>
+              <textarea id="wgEditConf" class="wg-conf-editor sk-sensitive" spellcheck="false" required>${esc(d.confText)}</textarea>
+            </div>
+            ${vpnState.editorError ? `<div class="hosts-error" role="alert">${esc(vpnState.editorError)}</div>` : ''}
+            <div class="hosts-form-actions">
+              <button type="submit" class="btn-sm primary" ${vpnState.editorBusy ? 'disabled' : ''}>${vpnState.editorBusy ? 'Saving…' : 'Save'}</button>
+              <button type="button" class="btn-sm secondary" id="wgEditCancel">Cancel</button>
+            </div>
+          </div>
+        </div>
+      </form>
+    `;
+
+    const guardHtml = `
+      <aside class="vpn-guard-rail">
+        <div class="vpn-guard-head">
+          <span>Security &amp; Storage</span>
+          <span class="host-meta-tag is-on">KEYCHAIN</span>
+        </div>
+        <div class="vpn-guard-box">
+          <div class="vpn-guard-label">Credential Handling</div>
+          <div class="vpn-guard-note">
+            ${
+              isOpenVpn
+                ? 'Configuration and optional auth-user-pass secrets are stored encrypted in macOS Keychain. Unsafe script directives are blocked on save.'
+                : 'Private keys and full .conf payloads are stored in macOS Keychain rather than plaintext JSON.'
+            }
+          </div>
+        </div>
+        <div class="vpn-guard-box">
+          <div class="vpn-guard-label">Tunnel Engine</div>
+          <div class="vpn-guard-kv">
+            <span>Mode</span>
+            <span class="mono">${isOpenVpn ? 'openvpn' : 'wg-quick'}</span>
+          </div>
+          <div class="vpn-guard-kv">
+            <span>Stale DNS</span>
+            <span class="${vpnState.staleDns?.length ? 'is-warn' : 'is-ok'}">${vpnState.staleDns?.length ? `${vpnState.staleDns.length} service(s)` : 'Clean'}</span>
+          </div>
+        </div>
+      </aside>
+    `;
+
+    return `
+      <div class="vpn-workbench">
+        <div class="vpn-wb-tier1">
+          <div class="db-segmented vpn-segmented" role="tablist" aria-label="VPN editor mode">
+            <button type="button" class="btn-sm secondary" disabled>Overview</button>
+            <button type="button" class="btn-sm secondary" disabled>Routing &amp; DNS</button>
+            <button type="button" class="btn-sm primary" aria-selected="true">Config (${isOpenVpn ? '.ovpn' : '.conf'})</button>
+          </div>
+          <div class="vpn-wb-actions">
+            <span class="host-meta-tag">${isNew ? 'New Profile' : 'Editing'}</span>
+          </div>
+        </div>
+        <div class="vpn-wb-grid${vpnState.inspectorOpen ? '' : ' is-rail-collapsed'}">
+          <div class="vpn-wb-main scroller">${formHtml}</div>
+          ${vpnState.inspectorOpen ? guardHtml : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderOverviewMainHtml(tunnel, selectedPeerIdx) {
+    let ifacePanelHtml = '';
+    if (tunnel.hasConf && tunnel.protocol === 'openvpn' && tunnel.openvpn) {
+      const ov = tunnel.openvpn;
+      ifacePanelHtml = `
+        <section class="vpn-panel">
+          <div class="vpn-panel-head">
+            <span>OpenVPN Interface &amp; Profile</span>
+            <span class="host-meta-tag mono">${esc((ov.proto || 'udp').toUpperCase())} · ${esc(ov.dev || 'tun')}</span>
+          </div>
+          <div class="vpn-spec-list">
+            ${specRow('Protocol', 'OpenVPN (.ovpn)')}
+            ${specRow('Remote(s)', (ov.remotes || []).join(', '), { mono: true, copy: true, sensitive: true })}
+            ${specRow('Transport', ov.proto || 'udp', { mono: true })}
+            ${specRow('Device', ov.dev || 'tun', { mono: true })}
+            ${specRow('Cipher', ov.cipher, { mono: true })}
+            ${specRow('Auth digest', ov.auth, { mono: true })}
+            ${ov.inlineBlocks?.length ? specRow('Embedded blocks', ov.inlineBlocks.join(', '), { mono: true }) : ''}
+            ${ov.needsUserPass ? specRow('Credentials', ov.hasAuth ? `Saved in Keychain (${ov.username || 'user'})` : 'Required (click Edit to set)', { sensitive: true }) : ''}
+          </div>
+        </section>
+      `;
+    } else if (tunnel.hasConf && tunnel.interface) {
+      const iface = tunnel.interface;
+      ifacePanelHtml = `
+        <section class="vpn-panel">
+          <div class="vpn-panel-head">
+            <span>Interface · Local Identity</span>
+            ${iface.mtu ? `<span class="host-meta-tag mono">MTU ${esc(String(iface.mtu))}</span>` : ''}
+          </div>
+          <div class="vpn-spec-list">
+            ${specRow('Public key', iface.publicKey, { mono: true, copy: true, sensitive: true })}
+            ${specRow('Addresses', (iface.addresses || []).join(', '), { mono: true, copy: true, sensitive: true })}
+            ${specRow('DNS servers', (iface.dns || []).join(', '), { mono: true, copy: true, sensitive: true })}
+            ${specRow('Listen port', iface.listenPort, { mono: true })}
+          </div>
+        </section>
+      `;
+    } else {
+      const protoLabel = tunnel.protocolLabel || protocolShortTag(tunnel);
+      ifacePanelHtml = `
+        <section class="vpn-panel">
+          <div class="vpn-panel-head">
+            <span>macOS System VPN</span>
+            <span class="host-meta-tag">${esc(protoLabel)}</span>
+          </div>
+          <div class="vpn-spec-list">
+            ${specRow('Protocol', protoLabel)}
+            ${specRow('Engine', `macOS scutil (${tunnel.scutilSubtype || 'NetworkExtension'})`)}
+            ${specRow('Service name', tunnel.scutilService || tunnel.name, { mono: true, copy: true })}
+            ${specRow('Service UUID', tunnel.scutilUuid || '', { mono: true, sensitive: true })}
+            ${specRow('Last change', tunnel.lastStatusChange || '')}
+          </div>
+          <div class="vpn-panel-note">Credentials and routing are managed by macOS Network Settings. Toggle directly from Sidekick or the macOS Menu Bar.</div>
+        </section>
+      `;
+    }
+
+    const peers = Array.isArray(tunnel.peers) ? tunnel.peers : [];
+    const peersPanelHtml =
+      peers.length > 0
+        ? `
+        <section class="vpn-panel">
+          <div class="vpn-panel-head">
+            <span>Peers (${peers.length})</span>
+            <span class="vpn-panel-hint">Select peer to inspect routes &amp; keys</span>
+          </div>
+          <div class="vpn-peer-list">
+            ${peers
+              .map((peer, idx) => {
+                const isSel = idx === selectedPeerIdx;
+                const cidrs = Array.isArray(peer.allowedIPs) ? peer.allowedIPs : [];
+                const isFull = cidrs.some(isDefaultRouteCidr);
+                return `
+                  <button type="button" class="vpn-peer-row${isSel ? ' selected' : ''}" data-vpn-peer-idx="${idx}">
+                    <div class="vpn-peer-top">
+                      <span class="vpn-peer-title">Peer${peers.length > 1 ? ` #${idx + 1}` : ''}</span>
+                      <span class="vpn-peer-badges">
+                        ${peer.hasPresharedKey ? '<span class="host-meta-tag">PSK</span>' : ''}
+                        <span class="vpn-route-tag is-${isFull ? 'full' : 'split'}">${isFull ? 'FULL' : `${cidrs.length} CIDR${cidrs.length === 1 ? '' : 's'}`}</span>
+                      </span>
+                    </div>
+                    <div class="vpn-peer-sub sk-sensitive">
+                      ${esc(peer.endpoint || 'No endpoint')}${peer.persistentKeepalive ? ` · keepalive ${esc(String(peer.persistentKeepalive))}s` : ''}
+                    </div>
+                  </button>
+                `;
+              })
+              .join('')}
+          </div>
+        </section>
+      `
+        : '';
+
+    return `${ifacePanelHtml}${peersPanelHtml}`;
+  }
+
+  function renderRoutesMainHtml(tunnel) {
+    const routeInfo = classifyRouting(tunnel);
+    const dnsList = tunnelDnsList(tunnel);
+    const routesRowsHtml =
+      routeInfo.cidrs.length > 0
+        ? routeInfo.cidrs
+            .map((r) => {
+              const isAll = isDefaultRouteCidr(r.cidr);
+              return `
+              <div class="vpn-route-row">
+                <span class="vpn-route-cidr sk-sensitive">${esc(r.cidr)}</span>
+                <span class="vpn-route-target sk-sensitive">${esc(r.endpoint || `Peer #${r.peerIdx + 1}`)}</span>
+                <span class="vpn-route-scope ${isAll ? 'is-full' : 'is-split'}">${isAll ? 'All Traffic' : 'Subnet / VPC'}</span>
+                <button type="button" class="icon-btn vpn-copy-btn" data-wg-copy="${esc(r.cidr)}" data-wg-copy-label="CIDR" title="Copy CIDR" aria-label="Copy CIDR">${VPN_ICONS.copy}</button>
+              </div>
+            `;
+            })
+            .join('')
+        : `<div class="vpn-panel-note">${tunnel.engine === 'scutil' ? 'Routes are managed by macOS Network Settings.' : 'No AllowedIPs or remote routes configured yet.'}</div>`;
+
+    const staleBlockHtml = vpnState.staleDns?.length
+      ? `
+        <div class="vpn-notice-strip is-warn">
+          <span>Stale VPN DNS detected on <strong>${esc(vpnState.staleDns.map((s) => s.service).join(', '))}</strong> (<code>${esc([...new Set(vpnState.staleDns.flatMap((s) => s.servers))].join(', '))}</code>).</span>
+          <button type="button" class="btn-sm primary" id="wgBtnTabRepairDns" ${vpnState.repairBusy ? 'disabled' : ''}>${vpnState.repairBusy ? 'Repairing…' : 'Repair network'}</button>
+        </div>`
+      : '';
+
+    return `
+      <section class="vpn-panel">
+        <div class="vpn-panel-head">
+          <span>${tunnel.protocol === 'openvpn' ? 'Remote Gateways' : 'Allowed IPs &amp; Split-Tunnel Routes'} (${routeInfo.cidrs.length})</span>
+          <span class="vpn-route-tag is-${routeInfo.mode}">${routeInfo.label}</span>
+        </div>
+        <div class="vpn-route-table">
+          ${routeInfo.cidrs.length ? '<div class="vpn-route-row is-head"><span>CIDR / Remote</span><span>Target</span><span>Scope</span><span></span></div>' : ''}
+          ${routesRowsHtml}
+        </div>
+      </section>
+      <section class="vpn-panel">
+        <div class="vpn-panel-head">
+          <span>DNS &amp; Privilege Posture</span>
+          <span class="host-meta-tag${vpnState.staleDns?.length ? ' is-warn' : ' is-on'}">${vpnState.staleDns?.length ? 'STALE DNS' : 'CLEAN'}</span>
+        </div>
+        ${staleBlockHtml}
+        <div class="vpn-spec-list">
+          ${specRow('VPN DNS', dnsList.length ? dnsList.join(', ') : 'System default', { mono: dnsList.length > 0, copy: dnsList.length > 0, sensitive: dnsList.length > 0 })}
+          ${specRow('Engine', engineDisplayLabel(tunnel), { mono: true })}
+          ${
+            tunnel.protocol !== 'openvpn'
+              ? specRow(
+                  'Root helper',
+                  vpnState.rootHelperInstalled
+                    ? `Installed (${vpnState.rootHelperPaths?.helper || 'sidekick-wg-root'})`
+                    : 'Not installed (password prompt on WireGuard up)',
+                  { mono: vpnState.rootHelperInstalled },
+                )
+              : ''
+          }
+        </div>
+        ${
+          vpnState.rootHelperInstalled && tunnel.protocol !== 'openvpn'
+            ? `<div class="vpn-panel-note">
+                Any admin-user process can invoke the root helper (<code>${esc(vpnState.rootHelperPaths?.helper || '')}</code>) via sudoers (<code>${esc(vpnState.rootHelperPaths?.sudoers || '')}</code>) with a validated WireGuard config.
+                <button type="button" class="btn-sm secondary" id="wgBtnRemoveHelper" style="margin-left:8px">Remove helper</button>
+              </div>`
+            : ''
+        }
+      </section>
+    `;
+  }
+
+  function renderConfigPreviewMainHtml(tunnel) {
+    const canEdit = tunnel.hasConf || tunnel.protocol === 'wireguard' || tunnel.protocol === 'openvpn';
+    const cached = vpnState.confPreviewCache[tunnel.id];
+    if (tunnel.hasConf && !cached) {
+      queueMicrotask(() => loadConfPreview(tunnel.id));
+    }
+
+    let bodyHtml = '';
+    if (!tunnel.hasConf) {
+      bodyHtml = `
+        <div class="vpn-panel-note">
+          This profile is linked to macOS Network Settings (<code>scutil</code>) and does not store a local <code>.conf</code> / <code>.ovpn</code> file in Sidekick.
+          ${canEdit ? `<div style="margin-top:10px"><button type="button" class="btn-sm primary" id="wgBtnConfStartEdit">Attach Local Config</button></div>` : ''}
+        </div>
+      `;
+    } else if (cached?.loading) {
+      bodyHtml = '<div class="vpn-panel-note">Loading configuration from macOS Keychain…</div>';
+    } else if (cached?.error) {
+      bodyHtml = `<div class="vpn-notice-strip is-err">${esc(cached.error)}</div>`;
+    } else {
+      const text = cached?.confText || '';
+      bodyHtml = `<pre class="vpn-conf-preview sk-sensitive scroller">${esc(text || '(Empty configuration)')}</pre>`;
+    }
+
+    return `
+      <section class="vpn-panel">
+        <div class="vpn-panel-head">
+          <span>Stored Configuration (${tunnel.protocol === 'openvpn' ? '.ovpn' : '.conf'})</span>
+          <div style="display:flex;gap:6px">
+            ${tunnel.hasConf && cached?.confText ? `<button type="button" class="btn-sm secondary" data-wg-copy="${esc(cached.confText)}" data-wg-copy-label="config">Copy</button>` : ''}
+            ${canEdit ? `<button type="button" class="btn-sm primary" id="wgBtnConfEdit">${!tunnel.hasConf && tunnel.scutilService ? 'Attach Config' : 'Edit Config'}</button>` : ''}
+          </div>
+        </div>
+        ${bodyHtml}
+      </section>
+    `;
+  }
+
+  function renderGuardRailHtml(tunnel, selectedPeerIdx) {
+    const routeInfo = classifyRouting(tunnel);
+    const peers = Array.isArray(tunnel.peers) ? tunnel.peers : [];
+    const peer = peers[selectedPeerIdx] || peers[0] || null;
+    const dnsList = tunnelDnsList(tunnel);
+
+    let focusBoxHtml = '';
+    if (peer) {
+      const cidrs = Array.isArray(peer.allowedIPs) ? peer.allowedIPs : [];
+      focusBoxHtml = `
+        <div class="vpn-guard-box">
+          <div class="vpn-guard-head-inline">
+            <span class="vpn-guard-label">Peer${peers.length > 1 ? ` #${selectedPeerIdx + 1}` : ''} Key &amp; Routes</span>
+            <button type="button" class="icon-btn vpn-copy-btn" data-wg-copy="${esc(peer.publicKey || '')}" data-wg-copy-label="Peer public key" title="Copy peer public key" aria-label="Copy peer public key">${VPN_ICONS.copy}</button>
+          </div>
+          <div class="vpn-guard-mono sk-sensitive">${esc(peer.publicKey || '—')}</div>
+          <div class="vpn-guard-kv"><span>Endpoint</span><span class="mono sk-sensitive">${esc(peer.endpoint || '—')}</span></div>
+          <div class="vpn-guard-kv"><span>Keepalive</span><span class="mono">${peer.persistentKeepalive ? `${esc(String(peer.persistentKeepalive))}s` : 'Off'}</span></div>
+          <div class="vpn-guard-kv"><span>Preshared key</span><span class="${peer.hasPresharedKey ? 'is-ok' : ''}">${peer.hasPresharedKey ? 'Enabled' : 'None'}</span></div>
+          ${
+            cidrs.length
+              ? `<div class="vpn-guard-cidrs">
+                  ${cidrs
+                    .map((c) => {
+                      const isAll = isDefaultRouteCidr(c);
+                      return `<div class="vpn-guard-cidr-row"><span class="mono sk-sensitive">${esc(c)}</span><span class="vpn-route-scope ${isAll ? 'is-full' : 'is-split'}">${isAll ? 'All' : 'Subnet'}</span></div>`;
+                    })
+                    .join('')}
+                </div>`
+              : ''
+          }
+        </div>
+      `;
+    } else if (tunnel.protocol === 'openvpn' && tunnel.openvpn) {
+      const ov = tunnel.openvpn;
+      focusBoxHtml = `
+        <div class="vpn-guard-box">
+          <div class="vpn-guard-label">OpenVPN Security</div>
+          <div class="vpn-guard-kv"><span>Cipher</span><span class="mono">${esc(ov.cipher || 'default')}</span></div>
+          <div class="vpn-guard-kv"><span>Auth</span><span class="mono">${esc(ov.auth || 'default')}</span></div>
+          <div class="vpn-guard-kv"><span>Keychain auth</span><span class="${ov.hasAuth ? 'is-ok' : ''}">${ov.needsUserPass ? (ov.hasAuth ? 'Saved' : 'Missing') : 'Not required'}</span></div>
+        </div>
+      `;
+    } else {
+      focusBoxHtml = `
+        <div class="vpn-guard-box">
+          <div class="vpn-guard-label">System Profile</div>
+          <div class="vpn-guard-note">Managed via macOS <code>scutil</code>. Routing and credentials live in macOS Network Settings.</div>
+        </div>
+      `;
+    }
+
+    const badgeClass = vpnState.staleDns?.length
+      ? 'is-warn'
+      : routeInfo.mode === 'full'
+        ? 'is-warn'
+        : 'is-on';
+    const badgeText = vpnState.staleDns?.length ? 'DNS ALERT' : routeInfo.label;
+
+    return `
+      <aside class="vpn-guard-rail">
+        <div class="vpn-guard-head">
+          <span>Route &amp; Security Guard</span>
+          <span class="host-meta-tag ${badgeClass}">${esc(badgeText)}</span>
+        </div>
+        ${focusBoxHtml}
+        <div class="vpn-guard-box">
+          <div class="vpn-guard-label">DNS &amp; System Helper</div>
+          <div class="vpn-guard-kv"><span>DNS override</span><span class="mono sk-sensitive">${esc(dnsList.length ? dnsList.join(', ') : 'System')}</span></div>
+          <div class="vpn-guard-kv"><span>Stale DNS</span><span class="${vpnState.staleDns?.length ? 'is-warn' : 'is-ok'}">${vpnState.staleDns?.length ? `${vpnState.staleDns.length} service(s)` : 'Clean'}</span></div>
+          ${
+            tunnel.protocol !== 'openvpn'
+              ? `<div class="vpn-guard-kv"><span>Root helper</span><span class="${vpnState.rootHelperInstalled ? 'is-ok' : ''}">${vpnState.rootHelperInstalled ? 'Active' : 'Prompt'}</span></div>`
+              : ''
+          }
+          ${
+            vpnState.staleDns?.length
+              ? `<button type="button" class="btn-sm primary" id="wgBtnRailRepairDns" style="width:100%;margin-top:6px" ${vpnState.repairBusy ? 'disabled' : ''}>${vpnState.repairBusy ? 'Repairing…' : 'Repair DNS'}</button>`
+              : ''
+          }
+          ${
+            vpnState.rootHelperInstalled && tunnel.protocol !== 'openvpn'
+              ? `<button type="button" class="btn-sm secondary" id="wgBtnRailRemoveHelper" style="width:100%;margin-top:6px">Remove root helper</button>`
+              : ''
+          }
+        </div>
+      </aside>
     `;
   }
 
@@ -901,80 +1501,7 @@ export function createVpnController({
     if (isEditingThisTab) {
       const d = vpnState.editorDraft;
       const isNew = vpnState.editorMode === 'new';
-      const isOpenVpn = d.protocol === 'openvpn';
-      const detachSysNotice =
-        !isNew && !d.hasConf && d.scutilService
-          ? `<div class="wg-card-note wg-warn-box">Saving a local configuration will switch "${esc(d.name)}" from macOS Network Settings (<code>scutil</code>) to standalone Sidekick management.</div>`
-          : '';
-      body.innerHTML = `
-        <form id="wgEditorForm" class="wg-detail-wrap" novalidate>
-          <div class="wg-card">
-            <div class="wg-card-head">
-              <span>${isNew ? 'Create New VPN Profile' : !d.hasConf && d.scutilService ? `Attach Config: ${esc(d.name)}` : `Edit VPN: ${esc(d.name)}`}</span>
-            </div>
-            ${detachSysNotice}
-            <div class="wg-editor-fields">
-              <div class="hosts-field">
-                <label for="wgEditProtocol">VPN Type</label>
-                <div class="input-wrap">
-                  <select id="wgEditProtocol" ${!isNew && d.id ? 'disabled' : ''}>
-                    <option value="wireguard" ${!isOpenVpn ? 'selected' : ''}>WireGuard (.conf)</option>
-                    <option value="openvpn" ${isOpenVpn ? 'selected' : ''}>OpenVPN (.ovpn)</option>
-                  </select>
-                </div>
-              </div>
-              <div class="hosts-field">
-                <label for="wgEditName">Name</label>
-                <div class="input-wrap">
-                  <input id="wgEditName" type="text" placeholder="${isOpenVpn ? 'office-ovpn' : 'office-wg'}" value="${esc(d.name)}" autocomplete="off" spellcheck="false" required />
-                </div>
-              </div>
-              ${
-                !isOpenVpn && d.publicKey
-                  ? `
-              <div class="hosts-field">
-                <label for="wgEditPub">Public key</label>
-                <div class="input-wrap">
-                  <input id="wgEditPub" class="sk-sensitive" type="text" value="${esc(d.publicKey)}" readonly />
-                </div>
-              </div>`
-                  : ''
-              }
-              ${
-                isOpenVpn
-                  ? `
-              <div class="hosts-field">
-                <label for="wgEditUser">Username (optional, for auth-user-pass)</label>
-                <div class="input-wrap">
-                  <input id="wgEditUser" class="sk-sensitive" type="text" placeholder="vpn-user" value="${esc(d.username || '')}" autocomplete="off" spellcheck="false" />
-                </div>
-              </div>
-              <div class="hosts-field">
-                <label for="wgEditPass">Password (optional, stored in macOS Keychain)</label>
-                <div class="input-wrap">
-                  <input id="wgEditPass" type="password" placeholder="${d.hasPassword && !d.clearAuth ? '•••••••• (saved in Keychain — leave blank to keep)' : 'Password'}" value="${esc(d.password || '')}" autocomplete="new-password" />
-                </div>
-                ${
-                  d.hasPassword
-                    ? `<label style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:11.5px;color:var(--sk-text-muted);cursor:pointer"><input id="wgEditClearPass" type="checkbox" ${d.clearAuth ? 'checked' : ''} /><span>Remove saved credentials from Keychain</span></label>`
-                    : ''
-                }
-              </div>`
-                  : ''
-              }
-              <div class="hosts-field">
-                <label for="wgEditConf">Configuration (${isOpenVpn ? '.ovpn' : '.conf'})</label>
-                <textarea id="wgEditConf" class="wg-conf-editor sk-sensitive" spellcheck="false" required>${esc(d.confText)}</textarea>
-              </div>
-              ${vpnState.editorError ? `<div class="hosts-error" role="alert">${esc(vpnState.editorError)}</div>` : ''}
-              <div class="hosts-form-actions">
-                <button type="submit" class="btn-sm primary" ${vpnState.editorBusy ? 'disabled' : ''}>${vpnState.editorBusy ? 'Saving…' : 'Save'}</button>
-                <button type="button" class="btn-sm secondary" id="wgEditCancel">Cancel</button>
-              </div>
-            </div>
-          </div>
-        </form>
-      `;
+      body.innerHTML = renderEditorWorkbench(d, isNew);
 
       const editNameEl = document.getElementById('wgEditName');
       if (editNameEl) {
@@ -1087,6 +1614,7 @@ export function createVpnController({
           vpnState.editorMode = null;
           vpnState.editorTabId = null;
           vpnState.editorDraft = null;
+          if (editId) delete vpnState.confPreviewCache[editId];
           if (wasNew) closeVpnTabById('__new__');
           if (res.saved) selectTunnel(res.saved);
           showToast(`Saved VPN "${name}"`);
@@ -1102,7 +1630,7 @@ export function createVpnController({
       return;
     }
 
-    // VPN Profile Detail View
+    // VPN Profile Detail Workbench View
     const tunnel = vpnState.tunnels.find((t) => t.id === tab.vpnId) || null;
     if (!tunnel) {
       body.innerHTML = '<div class="sidebar-empty">VPN profile not found. Select a profile from the VPN sidebar.</div>';
@@ -1121,14 +1649,19 @@ export function createVpnController({
           : failed
             ? 'Failed'
             : 'Inactive';
-    const toggleBtnLabel =
-      st === 'connected' || st === 'connecting' ? 'Deactivate' : 'Activate';
+    const toggleBtnLabel = st === 'connected' || st === 'connecting' ? 'Deactivate' : 'Activate';
     const protoLabel = tunnel.protocolLabel || protocolShortTag(tunnel);
+    const routeInfo = classifyRouting(tunnel);
+    const addrText = tunnelAddressText(tunnel);
+
+    const peers = Array.isArray(tunnel.peers) ? tunnel.peers : [];
+    const rawPeerIdx = vpnState.selectedPeerByTunnel[tunnel.id] ?? 0;
+    const selectedPeerIdx = rawPeerIdx >= 0 && rawPeerIdx < peers.length ? rawPeerIdx : 0;
 
     const confirmDelHtml =
       vpnState.confirmDeleteId === tunnel.id
         ? `
-      <div class="inline-confirm" style="margin:0 0 12px">
+      <div class="inline-confirm" style="margin:0">
         <div>Delete VPN "${esc(tunnel.name)}" from Sidekick and remove its stored Keychain configuration?</div>
         <div class="inline-confirm-actions">
           <button type="button" class="btn-sm danger" id="wgConfirmDelYes">Delete VPN</button>
@@ -1137,139 +1670,96 @@ export function createVpnController({
       </div>`
         : '';
 
-    let ifaceCardHtml = '';
-    if (tunnel.hasConf && tunnel.protocol === 'openvpn' && tunnel.openvpn) {
-      const ov = tunnel.openvpn;
-      ifaceCardHtml = `
-        <div class="wg-card">
-          <div class="wg-card-head">OpenVPN Profile: ${esc(tunnel.name)}</div>
-          <div class="wg-kv-list">
-            ${kvRow('Protocol', 'OpenVPN (.ovpn)')}
-            ${kvRow('Remote(s)', (ov.remotes || []).join(', '), { mono: true, copy: true, sensitive: true })}
-            ${kvRow('Transport', ov.proto || 'udp', { mono: true })}
-            ${kvRow('Device', ov.dev || 'tun', { mono: true })}
-            ${kvRow('Cipher', ov.cipher, { mono: true })}
-            ${kvRow('Auth digest', ov.auth, { mono: true })}
-            ${ov.inlineBlocks?.length ? kvRow('Embedded blocks', ov.inlineBlocks.join(', '), { mono: true }) : ''}
-            ${ov.needsUserPass ? kvRow('Credentials', ov.hasAuth ? `Saved in Keychain (${ov.username || 'user'})` : 'Required (click Edit to set)', { sensitive: true }) : ''}
-          </div>
-        </div>
-      `;
-    } else if (tunnel.hasConf && tunnel.interface) {
-      const iface = tunnel.interface;
-      ifaceCardHtml = `
-        <div class="wg-card">
-          <div class="wg-card-head">WireGuard Interface: ${esc(tunnel.name)}</div>
-          <div class="wg-kv-list">
-            ${kvRow('Public key', iface.publicKey, { mono: true, copy: true, sensitive: true })}
-            ${kvRow('Addresses', (iface.addresses || []).join(', '), { mono: true, sensitive: true })}
-            ${kvRow('Listen port', iface.listenPort, { mono: true })}
-            ${kvRow('DNS servers', (iface.dns || []).join(', '), { mono: true, sensitive: true })}
-            ${kvRow('MTU', iface.mtu, { mono: true })}
-          </div>
-        </div>
-      `;
-    } else {
-      ifaceCardHtml = `
-        <div class="wg-card">
-          <div class="wg-card-head">${esc(protoLabel)}: ${esc(tunnel.name)} (macOS System VPN)</div>
-          <div class="wg-kv-list">
-            ${kvRow('Protocol', protoLabel)}
-            ${kvRow('Engine', `macOS scutil (${tunnel.scutilSubtype || 'NetworkExtension'})`)}
-            ${kvRow('Service name', tunnel.scutilService || tunnel.name, { mono: true })}
-            ${kvRow('Service UUID', tunnel.scutilUuid || '', { mono: true, sensitive: true })}
-            ${kvRow('Last change', tunnel.lastStatusChange || '')}
-          </div>
-          <div class="wg-card-note">Credentials and routing are managed by macOS Network Settings. You can toggle this VPN directly from Sidekick or the macOS Menu Bar icon.</div>
-        </div>
-      `;
-    }
-
-    const peersHtml = (tunnel.peers || [])
-      .map(
-        (peer, idx) => `
-      <div class="wg-card">
-        <div class="wg-card-head">Peer${tunnel.peers.length > 1 ? ` #${idx + 1}` : ''}</div>
-        <div class="wg-kv-list">
-          ${kvRow('Public key', peer.publicKey, { mono: true, copy: true, sensitive: true })}
-          ${peer.hasPresharedKey ? kvRow('Preshared key', 'enabled') : ''}
-          ${kvRow('Allowed IPs', (peer.allowedIPs || []).join(', '), { mono: true, sensitive: true })}
-          ${kvRow('Endpoint', peer.endpoint, { mono: true, sensitive: true })}
-          ${peer.persistentKeepalive ? kvRow('Persistent keepalive', `every ${peer.persistentKeepalive} seconds`) : ''}
-        </div>
-      </div>`,
-      )
-      .join('');
-
     const engineNoticeHtml =
       tunnel.engine === 'needs_conf'
-        ? `
-      <div class="wg-card-note wg-warn-box">
-        This profile has no local config saved in Sidekick and is not currently linked to an active macOS VPN service. Click <strong>Edit</strong> or <strong>Import</strong> to attach a <code>.conf</code> / <code>.ovpn</code> file.
-      </div>`
+        ? `<div class="vpn-notice-strip is-warn">This profile has no local config saved in Sidekick and is not currently linked to an active macOS VPN service. Click <strong>Edit</strong> or <strong>Import</strong> to attach a <code>.conf</code> / <code>.ovpn</code> file.</div>`
         : tunnel.engine === 'unlinked'
-          ? `
-      <div class="wg-card-note wg-warn-box">
-        Standalone WireGuard config saved in macOS Keychain. Install Homebrew (<code>brew install wireguard-tools</code>) to activate it directly from Sidekick.
-      </div>`
+          ? `<div class="vpn-notice-strip is-warn">Standalone WireGuard config saved in macOS Keychain. Install Homebrew (<code>brew install wireguard-tools</code>) to activate it directly from Sidekick.</div>`
           : tunnel.engine === 'unlinked_openvpn'
-            ? `
-      <div class="wg-card-note wg-warn-box">
-        OpenVPN profile saved in macOS Keychain. Install OpenVPN CLI (<code>brew install openvpn</code>) to activate standalone <code>.ovpn</code> profiles directly from Sidekick.
-      </div>`
+            ? `<div class="vpn-notice-strip is-warn">OpenVPN profile saved in macOS Keychain. Install OpenVPN CLI (<code>brew install openvpn</code>) to activate standalone <code>.ovpn</code> profiles directly from Sidekick.</div>`
             : '';
 
-    const rootHelperHtml =
-      vpnState.rootHelperInstalled && tunnel.protocol !== 'openvpn'
-        ? `
-      <div class="wg-card-note">
-        Sidekick installed a root helper (<code>${esc(vpnState.rootHelperPaths?.helper || '')}</code>) and a sudoers rule
-        (<code>${esc(vpnState.rootHelperPaths?.sudoers || '')}</code>) so WireGuard tunnels toggle without a password prompt.
-        Any process running as an admin user can use it to bring up a validated WireGuard config.
-        <button type="button" class="btn-sm secondary" id="wgBtnRemoveHelper" style="margin-left:6px">Remove helper</button>
-      </div>`
-        : '';
+    const errorStripHtml = failed
+      ? `<div class="vpn-notice-strip is-err" role="alert"><strong>Last error:</strong> ${esc(tunnel.lastError)}</div>`
+      : '';
 
     const exportExt = tunnel.protocol === 'openvpn' ? '.ovpn' : '.conf';
     const canEdit = tunnel.hasConf || tunnel.protocol === 'wireguard' || tunnel.protocol === 'openvpn';
     const editBtnLabel = !tunnel.hasConf && tunnel.scutilService ? 'Attach Config' : 'Edit';
 
+    const mode = vpnState.activeTabMode || 'overview';
+    const mainBodyHtml =
+      mode === 'routes'
+        ? renderRoutesMainHtml(tunnel)
+        : mode === 'config'
+          ? renderConfigPreviewMainHtml(tunnel)
+          : renderOverviewMainHtml(tunnel, selectedPeerIdx);
+
+    const routeTagHtml =
+      tunnel.protocol === 'wireguard' && routeInfo.mode !== 'none'
+        ? `<span class="vpn-route-tag is-${routeInfo.mode}">${routeInfo.label}</span>`
+        : '';
+
     body.innerHTML = `
-      <div class="wg-detail-wrap">
-        ${confirmDelHtml}
-        <div class="wg-card wg-status-card">
-          <div class="wg-status-top">
-            <div class="wg-status-title-col">
-              <div class="wg-tunnel-name">${esc(tunnel.name)} <span class="host-meta-tag" style="vertical-align:middle;margin-left:4px">${esc(protoLabel)}</span></div>
-              <div class="wg-status-row">
-                <span class="vpn-dot ${esc(failed ? 'failed' : st)}" aria-hidden="true"></span>
-                <span class="wg-status-text ${esc(failed ? 'failed' : st)}">${esc(statusLabel)}</span>
-                ${tunnel.lastStatusChange ? `<span class="status-muted">· ${esc(tunnel.lastStatusChange)}</span>` : ''}
-              </div>
-              ${failed ? `<div class="wg-status-error" role="alert">${esc(tunnel.lastError)}</div>` : ''}
-            </div>
-            <div class="wg-status-actions">
-              <button type="button" class="btn-sm ${st === 'connected' ? 'secondary' : 'primary'}" id="wgBtnToggle" ${isBusy || !vpnState.supported ? 'disabled' : ''}>${esc(toggleBtnLabel)}</button>
-              ${canEdit ? `<button type="button" class="btn-sm secondary" id="wgBtnEdit">${esc(editBtnLabel)}</button>` : ''}
-              ${tunnel.hasConf ? `<button type="button" class="btn-sm secondary" id="wgBtnExport">Export ${exportExt}</button>` : ''}
-              <button type="button" class="btn-sm secondary" id="wgBtnDelete">Delete</button>
-            </div>
+      <div class="vpn-workbench">
+        <div class="vpn-wb-tier1">
+          <div class="db-segmented vpn-segmented" role="tablist" aria-label="VPN view mode">
+            <button type="button" class="btn-sm ${mode === 'overview' ? 'primary' : 'secondary'}" data-vpn-tab-mode="overview" role="tab" aria-selected="${mode === 'overview'}">Overview</button>
+            <button type="button" class="btn-sm ${mode === 'routes' ? 'primary' : 'secondary'}" data-vpn-tab-mode="routes" role="tab" aria-selected="${mode === 'routes'}">Routing &amp; DNS</button>
+            <button type="button" class="btn-sm ${mode === 'config' ? 'primary' : 'secondary'}" data-vpn-tab-mode="config" role="tab" aria-selected="${mode === 'config'}">Config (${exportExt})</button>
           </div>
-          ${engineNoticeHtml}
-          ${rootHelperHtml}
+          <div class="vpn-wb-actions">
+            <button type="button" class="btn-sm ${st === 'connected' ? 'danger' : 'primary'}" id="wgBtnToggle" ${isBusy || !vpnState.supported ? 'disabled' : ''}>${esc(toggleBtnLabel)}</button>
+            ${canEdit ? `<button type="button" class="btn-sm secondary" id="wgBtnEdit">${esc(editBtnLabel)}</button>` : ''}
+            ${tunnel.hasConf ? `<button type="button" class="btn-sm secondary" id="wgBtnExport">Export ${exportExt}</button>` : ''}
+            <button type="button" class="btn-sm secondary" id="wgBtnDelete">Delete</button>
+            <button type="button" class="icon-btn${vpnState.inspectorOpen ? ' is-active' : ''}" id="wgBtnInspector" title="${vpnState.inspectorOpen ? 'Hide Route &amp; Security Guard' : 'Show Route &amp; Security Guard'}" aria-label="Toggle Route &amp; Security Guard" aria-pressed="${vpnState.inspectorOpen ? 'true' : 'false'}">${VPN_ICONS.guard}</button>
+          </div>
         </div>
-        ${ifaceCardHtml}
-        ${peersHtml}
+        <div class="vpn-ctx-bar is-${esc(failed ? 'failed' : st)}">
+          <span class="vpn-dot ${esc(failed ? 'failed' : st)}" aria-hidden="true"></span>
+          <span class="wg-status-text ${esc(failed ? 'failed' : st)}">${esc(statusLabel)}</span>
+          <span class="vpn-ctx-name">${esc(tunnel.name)}</span>
+          <span class="host-meta-tag">${esc(protoLabel)} · ${esc(engineDisplayLabel(tunnel))}</span>
+          ${routeTagHtml}
+          <span class="vpn-ctx-meta">
+            ${addrText ? `<span class="sk-sensitive">${esc(addrText)}</span>` : ''}${addrText && tunnel.lastStatusChange ? ' · ' : ''}${tunnel.lastStatusChange ? esc(tunnel.lastStatusChange) : ''}
+          </span>
+        </div>
+        ${confirmDelHtml || errorStripHtml || engineNoticeHtml ? `<div class="vpn-wb-banners">${confirmDelHtml}${errorStripHtml}${engineNoticeHtml}</div>` : ''}
+        <div class="vpn-wb-grid${vpnState.inspectorOpen ? '' : ' is-rail-collapsed'}">
+          <div class="vpn-wb-main scroller">${mainBodyHtml}</div>
+          ${vpnState.inspectorOpen ? renderGuardRailHtml(tunnel, selectedPeerIdx) : ''}
+        </div>
       </div>
     `;
 
     document.getElementById('wgBtnToggle').onclick = () => toggleTunnel(tunnel.id, 'toggle');
     const editBtn = document.getElementById('wgBtnEdit');
     if (editBtn) editBtn.onclick = () => openEditTunnelEditor(tunnel.id);
+    const confEditBtn = document.getElementById('wgBtnConfEdit') || document.getElementById('wgBtnConfStartEdit');
+    if (confEditBtn) confEditBtn.onclick = () => openEditTunnelEditor(tunnel.id);
     const expBtn = document.getElementById('wgBtnExport');
     if (expBtn) expBtn.onclick = () => exportTunnel(tunnel.id);
-    const removeHelperBtn = document.getElementById('wgBtnRemoveHelper');
-    if (removeHelperBtn) {
+    const inspBtn = document.getElementById('wgBtnInspector');
+    if (inspBtn) {
+      inspBtn.onclick = () => {
+        vpnState.inspectorOpen = !vpnState.inspectorOpen;
+        rerenderViewer();
+      };
+    }
+
+    const repairBtns = [
+      document.getElementById('wgBtnTabRepairDns'),
+      document.getElementById('wgBtnRailRepairDns'),
+    ].filter(Boolean);
+    for (const btn of repairBtns) btn.onclick = () => repairNetwork();
+
+    const removeHelperBtns = [
+      document.getElementById('wgBtnRemoveHelper'),
+      document.getElementById('wgBtnRailRemoveHelper'),
+    ].filter(Boolean);
+    for (const removeHelperBtn of removeHelperBtns) {
       removeHelperBtn.onclick = async () => {
         removeHelperBtn.disabled = true;
         try {
@@ -1303,6 +1793,21 @@ export function createVpnController({
         rerenderViewer();
       };
     }
+
+    body.querySelectorAll('[data-vpn-tab-mode]').forEach((btn) => {
+      btn.onclick = () => {
+        vpnState.activeTabMode = btn.dataset.vpnTabMode;
+        rerenderViewer();
+      };
+    });
+
+    body.querySelectorAll('[data-vpn-peer-idx]').forEach((btn) => {
+      btn.onclick = () => {
+        vpnState.selectedPeerByTunnel[tunnel.id] = Number(btn.dataset.vpnPeerIdx) || 0;
+        vpnState.inspectorOpen = true;
+        rerenderViewer();
+      };
+    });
 
     body.onclick = async (e) => {
       const cp = e.target.closest('[data-wg-copy]');

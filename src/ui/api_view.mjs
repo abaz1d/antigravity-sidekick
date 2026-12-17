@@ -576,20 +576,10 @@ export function createApiController({
         </button>`;
       })
       .join('');
-    el.innerHTML = `
-      <select id="apiTabEnvSel" class="hosts-select" aria-label="Project environment" title="Project environment">${envOptionsHtml()}</select>
-      ${isEditableEnv(env) ? '<button type="button" class="action-chip" id="btnApiTabEnvEdit" title="Edit the project environment">Edit</button>' : ''}
-      <button type="button" class="action-chip" id="btnApiTabGlobal" title="Variables shared by every project">Global (${apiState.globalEnv.varCount})</button>
-      ${chips}
-    `;
-    el.querySelector('#apiTabEnvSel').onchange = (e) => {
-      setActiveEnv(e.target.value);
-      rerenderSidebar();
-      paintEnvStrip();
-    };
-    const editBtn = el.querySelector('#btnApiTabEnvEdit');
-    if (editBtn) editBtn.onclick = () => openEnvEditor('project');
-    el.querySelector('#btnApiTabGlobal').onclick = () => openEnvEditor('global');
+    el.innerHTML = chips
+      ? `<span class="api-env-strip-label">${API_ICONS.vars} Vars</span>${chips}`
+      : '';
+    el.hidden = !chips;
     el.querySelectorAll('[data-var]').forEach((chip) => {
       chip.onclick = () => {
         const key = chip.dataset.var;
@@ -1238,7 +1228,7 @@ export function createApiController({
 
     const envEditorHtml = apiState.envEditor
       ? `
-      <form id="apiEnvForm" class="hosts-form" novalidate>
+      <form id="apiEnvForm" class="hosts-form db-conn-form api-env-form" novalidate>
         <div class="hosts-form-title">
           <span>${apiState.envEditor.scope === 'global' ? 'Global Env (all projects)' : apiState.envEditor.id ? `Edit Env: ${esc(apiState.envEditor.name)}` : 'New .bru Environment'}</span>
           <button type="button" class="icon-btn" id="apiEnvCancelTop" title="Close" aria-label="Close">${ICONS.clear}</button>
@@ -2577,6 +2567,19 @@ export function createApiController({
     const activeVars = liveRows(req.vars?.pre) + liveRows(req.vars?.post);
     const activeAsserts = liveRows(req.assertions);
 
+    const varsMap = variableMap(req);
+    const usedVars = usedVariables(req);
+    const missingVarsCount = usedVars.filter((k) => !varsMap.has(k)).length;
+
+    const breadcrumbGroup = req.relPath
+      ? req.relPath
+          .replace(/^\.sidekick\/api\//, '')
+          .replace(/^@ext\/[^/]+\//, '')
+          .split('/')
+          .slice(0, -1)
+          .join(' / ')
+      : 'Draft';
+
     const saveStripHtml = a.savePromptOpen
       ? `
       <form id="apiSaveForm" class="sftp-inline-bar" novalidate>
@@ -2932,19 +2935,12 @@ export function createApiController({
               )
               .join('')}
           </div>`;
-      } else if (r.isBinary) {
-        resContent = `<div class="sidebar-empty">Binary response (${esc(r.contentType || 'application/octet-stream')}, ${esc(formatBytes(r.sizeBytes))}).</div>`;
       } else {
-        const display = formatResponseBody(r, a.resPretty);
-        const lines = display.split(/\r?\n/);
-        resContent = `
-          ${r.truncated ? `<div class="notice-banner">Response truncated to 256 KB preview (total ${esc(formatBytes(r.sizeBytes))}).</div>` : ''}
-          <pre class="api-res-code">${
-            r.isJson
-              ? lines.map((l) => highlightLine(l, 'json')).join('\n')
-              : esc(display || '(empty response body)')
-          }</pre>`;
+        resContent = renderBodyContent(r);
       }
+
+      const showSearch = a.resSubTab === 'body' && !r.isBinary && a.resViewMode !== 'tree' && a.resViewMode !== 'preview';
+      const matchBadge = a.resSearch.trim() ? `${a._resMatchPos || 0}/${a._resMatchCount || 0}` : '';
 
       responseHtml = `
         <div class="api-res-head">
@@ -2959,75 +2955,238 @@ export function createApiController({
           </div>
           <div class="api-res-meta">
             <span class="api-status-pill ${stCls}">${r.status} ${esc(r.statusText)}</span>
-            ${checkRows.length ? `<span class="api-status-pill ${checksPassed === checkRows.length ? 'ok' : 'err'}" title="Assertions passed">${checksPassed}/${checkRows.length} passed</span>` : ''}
+            ${checkRows.length ? `<button type="button" class="api-status-pill ${checksPassed === checkRows.length ? 'ok' : 'err'}" id="btnApiJumpTests" title="Open Tests tab">${checksPassed}/${checkRows.length} passed</button>` : ''}
             <span>${r.durationMs} ms</span>
             <span>${esc(formatBytes(r.sizeBytes))}</span>
             ${
               r.isJson && a.resSubTab === 'body'
-                ? `<button type="button" id="btnApiPrettyToggle" class="action-chip">${a.resPretty ? 'Raw' : 'Pretty'}</button>`
+                ? `<div class="api-seg-group">
+                     <button type="button" id="btnApiPrettyToggle" class="api-seg-btn ${a.resViewMode !== 'tree' ? 'active' : ''}" title="Toggle Pretty / Raw">${a.resPretty && a.resViewMode !== 'raw' ? 'Raw' : 'Pretty'}</button>
+                     <button type="button" id="btnApiTreeToggle" class="api-seg-btn ${a.resViewMode === 'tree' ? 'active' : ''}" title="Interactive JSON tree (+ Var / + Assert)">Tree</button>
+                   </div>`
+                : canPreview && a.resSubTab === 'body'
+                  ? `<button type="button" id="btnApiPreviewToggle" class="action-chip ${a.resViewMode === 'preview' ? 'active' : ''}">${a.resViewMode === 'preview' ? 'Source' : 'Preview'}</button>`
+                  : ''
+            }
+            ${
+              showSearch
+                ? `<div class="api-res-search-wrap">
+                     <input id="apiResSearch" type="text" placeholder="Find…" value="${esc(a.resSearch)}" autocomplete="off" spellcheck="false" aria-label="Search response body" />
+                     <span id="apiResMatchCount" class="api-res-match-count" ${matchBadge ? '' : 'hidden'}>${matchBadge}</span>
+                     <button type="button" id="btnApiSearchPrev" class="icon-btn" title="Previous match" ${matchBadge ? '' : 'hidden'}>${API_ICONS.up}</button>
+                     <button type="button" id="btnApiSearchNext" class="icon-btn" title="Next match" ${matchBadge ? '' : 'hidden'}>${API_ICONS.down}</button>
+                   </div>`
                 : ''
             }
             ${
               !r.isBinary && a.resSubTab === 'body'
-                ? '<button type="button" id="btnApiCopyRes" class="action-chip">Copy</button>'
+                ? `<button type="button" id="btnApiCopyRes" class="action-chip">${API_ICONS.copy} Copy</button>`
                 : ''
             }
           </div>
         </div>
-        <div class="api-res-body scroller">${resContent}</div>
+        <div id="apiResBodyWrap" class="api-res-body scroller">${resContent}</div>
       `;
     }
 
+    // Right Inspector Rail HTML
+    const inspectorHtml = (() => {
+      if (!apiState.inspectorOpen) return '';
+      const iTab = apiState.inspectorTab === 'frame' && !isWs ? 'vars' : apiState.inspectorTab;
+      let inspBody = '';
+      if (iTab === 'code') {
+        const snippet = generateCodeSnippet(apiState.codeLang, req, varsMap);
+        inspBody = `
+          <div class="api-insp-sec">
+            <div class="api-seg-group api-code-langs" role="group" aria-label="Code language">
+              ${['curl', 'fetch', 'axios', 'python', 'go']
+                .map((lang) => `<button type="button" class="api-seg-btn ${apiState.codeLang === lang ? 'active' : ''}" data-code-lang="${lang}">${lang === 'curl' ? 'cURL' : lang === 'fetch' ? 'fetch' : lang === 'axios' ? 'Axios' : lang === 'python' ? 'Python' : 'Go'}</button>`)
+                .join('')}
+            </div>
+          </div>
+          <div class="api-insp-code-wrap scroller">
+            <pre class="api-insp-code">${esc(snippet)}</pre>
+          </div>
+          <div class="api-insp-actions">
+            <button type="button" class="btn-sm primary" id="btnApiCopySnippet">${API_ICONS.copy} Copy Snippet</button>
+          </div>`;
+      } else if (iTab === 'trace') {
+        const resolvedUrl = String(req.url || '').replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (m, k) => varsMap.get(k)?.value ?? m);
+        const inheritedHeaders = req.inherited?.headers || [];
+        const effAuth = req.auth.type === 'inherit' ? `${req.effectiveAuth?.type || 'none'} (from ${req.inheritedFrom || 'collection'})` : req.auth.type;
+        inspBody = `
+          <div class="api-insp-sec">
+            <div class="db-erd-insp-sec-title">Resolved URL</div>
+            <code class="api-insp-mono">${esc(resolvedUrl || '(empty URL)')}</code>
+          </div>
+          ${
+            a.response?.finalUrl && a.response.finalUrl !== resolvedUrl
+              ? `<div class="api-insp-sec">
+                   <div class="db-erd-insp-sec-title">Final URL (after redirects)</div>
+                   <code class="api-insp-mono">${esc(a.response.finalUrl)}</code>
+                 </div>`
+              : ''
+          }
+          <div class="api-insp-sec">
+            <div class="db-erd-insp-sec-title">Effective Auth</div>
+            <div class="status-muted" style="font-size:12px">${esc(effAuth)}</div>
+          </div>
+          <div class="api-insp-sec">
+            <div class="db-erd-insp-sec-title">Inherited Headers (${inheritedHeaders.length})</div>
+            ${
+              inheritedHeaders.length === 0
+                ? '<div class="db-erd-insp-empty">None from parent collection or folder.</div>'
+                : inheritedHeaders.map((h) => `<div class="api-env-var-row"><span class="api-env-key">${esc(h.key)}</span><span class="api-env-val">${esc(h.from)}</span></div>`).join('')
+            }
+          </div>`;
+      } else if (iTab === 'frame' && isWs) {
+        const selEv = wsState.events.find((ev) => ev._uid === wsState.expandedSeq) || wsState.events.at(-1) || null;
+        if (!selEv) {
+          inspBody = '<div class="api-insp-sec"><div class="db-erd-insp-empty">Select a WebSocket frame in the log to inspect its payload.</div></div>';
+        } else {
+          let formatted = String(selEv.data ?? '');
+          if (selEv.isJson) {
+            try {
+              formatted = JSON.stringify(JSON.parse(formatted), null, 2);
+            } catch {
+              // keep raw
+            }
+          }
+          inspBody = `
+            <div class="api-insp-sec">
+              <div class="db-erd-insp-sec-title">${selEv.dir === 'in' ? 'Received' : selEv.dir === 'out' ? 'Sent' : 'System'} · ${esc(formatWsTime(selEv.ts))}</div>
+              ${selEv.bytes != null ? `<div class="status-muted" style="font-size:11.5px">${esc(formatBytes(selEv.bytes))}</div>` : ''}
+            </div>
+            <div class="api-insp-code-wrap scroller"><pre class="api-insp-code">${esc(formatted)}</pre></div>`;
+        }
+      } else {
+        // vars tab
+        const env = activeEnvironment();
+        const usedRows = usedVars.map((key) => {
+          const v = varsMap.get(key);
+          return `
+            <button type="button" class="api-insp-var-row${v ? '' : ' is-missing'}" data-insp-var="${esc(key)}">
+              <span class="api-env-key">{{${esc(key)}}}</span>
+              <span class="api-env-val sk-sensitive">${v ? esc(v.value) : 'not set'}</span>
+              <span class="api-var-from">${v ? esc(v.from) : 'missing'}</span>
+            </button>`;
+        });
+        inspBody = `
+          <div class="api-insp-sec">
+            <div class="db-erd-insp-sec-title">Used in Request (${usedVars.length})</div>
+            ${usedRows.length ? usedRows.join('') : '<div class="db-erd-insp-empty">No {{VAR}} placeholders referenced in this request.</div>'}
+          </div>
+          <div class="api-insp-sec">
+            <div class="db-erd-insp-sec-title">Active Env: ${esc(env ? env.name : 'None')}</div>
+            <div class="api-insp-actions-inline">
+              ${isEditableEnv(env) ? '<button type="button" class="btn-sm secondary" id="btnApiInspEnvEdit">Edit Env</button>' : ''}
+              <button type="button" class="btn-sm secondary" id="btnApiInspGlobalEdit">Global (${apiState.globalEnv.varCount})</button>
+            </div>
+          </div>
+          ${
+            apiState.runtimeVars.length > 0
+              ? `<div class="api-insp-sec">
+                   <div class="db-erd-insp-sec-title" style="display:flex;align-items:center;justify-content:space-between">
+                     <span>Captured (${apiState.runtimeVars.length})</span>
+                     <button type="button" class="action-chip" id="btnApiInspRuntimeClear">Clear</button>
+                   </div>
+                   ${apiState.runtimeVars.map((v) => `<div class="api-env-var-row"><span class="api-env-key">{{${esc(v.key)}}}</span><span class="api-env-val sk-sensitive">${esc(v.value)}</span></div>`).join('')}
+                 </div>`
+              : ''
+          }`;
+      }
+
+      return `
+        <aside class="api-inspector" aria-label="Request Inspector">
+          <div class="api-inspector-head">
+            <div class="api-subtabs" role="tablist">
+              <button type="button" class="api-subtab ${iTab === 'vars' ? 'active' : ''}" data-insp-tab="vars">Vars${missingVarsCount ? ` (${missingVarsCount}!)` : ''}</button>
+              <button type="button" class="api-subtab ${iTab === 'code' ? 'active' : ''}" data-insp-tab="code">Code</button>
+              <button type="button" class="api-subtab ${iTab === 'trace' ? 'active' : ''}" data-insp-tab="trace">Trace</button>
+              ${isWs ? `<button type="button" class="api-subtab ${iTab === 'frame' ? 'active' : ''}" data-insp-tab="frame">Frame</button>` : ''}
+            </div>
+            <button type="button" class="icon-btn" id="btnApiInspectorClose" title="Close Inspector" aria-label="Close Inspector">${API_ICONS.close}</button>
+          </div>
+          <div class="api-inspector-body scroller">${inspBody}</div>
+        </aside>
+      `;
+    })();
+
     const wsActive = wsState.status === 'open' || wsState.status === 'connecting';
+    const splitPct = Math.round(apiState.splitRatio * 100);
     body.innerHTML = `
       <div class="api-workbench" ${isWs ? `data-ws-tab-key="${esc(tab.key)}"` : ''}>
-        <div class="api-url-bar">
-          <div class="api-method-wrap">
-            <select id="apiMethodSel" class="hosts-select api-method-sel ${methodClass(req.method)}" aria-label="Request Protocol or Method">
-              ${METHODS.map((m) => `<option class="${methodClass(m)}" value="${m}" ${m === req.method ? 'selected' : ''}>${m}</option>`).join('')}
-            </select>
+        <div class="api-toolbar">
+          <div class="api-breadcrumb">
+            <span class="api-crumb-root">API</span>
+            <span class="api-crumb-sep">/</span>
+            <span class="api-crumb-group">${esc(breadcrumbGroup || 'Root')}</span>
+            <span class="api-crumb-sep">/</span>
+            <strong class="api-crumb-title">${esc(req.name)}</strong>
           </div>
-          <div class="input-wrap api-url-input-wrap">
-            <input id="apiUrlInput" type="text" placeholder="${isWs ? 'wss://echo.websocket.org  (or ws://localhost:8080/ws)' : 'https://api.example.com/v1/users  (or paste cURL)'}" value="${esc(req.url)}" autocomplete="off" spellcheck="false" aria-label="${isWs ? 'WebSocket URL' : 'Request URL or paste cURL'}" />
+          <div class="api-toolbar-spacer"></div>
+          <select id="apiTabEnvSel" class="hosts-select api-toolbar-env" aria-label="Project environment" title="Project environment">${envOptionsHtml()}</select>
+          <button type="button" id="btnApiLayoutToggle" class="icon-btn" title="Switch Request/Response Split (${apiState.splitLayout === 'horizontal' ? 'Horizontal' : 'Vertical'})" aria-label="Toggle Split Layout">${apiState.splitLayout === 'horizontal' ? API_ICONS.splitV : API_ICONS.splitH}</button>
+          <button type="button" id="btnApiInspectorToggle" class="btn-sm ${apiState.inspectorOpen ? 'primary' : 'secondary'}" title="Toggle Right Inspector (Vars, Code, Trace)">${API_ICONS.code} Inspector${missingVarsCount ? ` · ${missingVarsCount}!` : ''}</button>
+          <button type="button" id="btnApiSave" class="btn-sm secondary" title="Save request file">${a.dirty ? 'Save*' : 'Save'}</button>
+          ${isWs ? '' : '<button type="button" id="btnApiCopyCurl" class="btn-sm secondary" title="Copy request as cURL">cURL</button>'}
+        </div>
+
+        <div class="api-url-bar">
+          <div class="api-omnibar">
+            <div class="api-method-wrap">
+              <select id="apiMethodSel" class="hosts-select api-method-sel ${methodClass(req.method)}" aria-label="Request Protocol or Method">
+                ${METHODS.map((m) => `<option class="${methodClass(m)}" value="${m}" ${m === req.method ? 'selected' : ''}>${m}</option>`).join('')}
+              </select>
+            </div>
+            <div class="input-wrap api-url-input-wrap">
+              <input id="apiUrlInput" type="text" placeholder="${isWs ? 'wss://echo.websocket.org  (or ws://localhost:8080/ws)' : 'https://api.example.com/v1/users  (or paste cURL)'}" value="${esc(req.url)}" autocomplete="off" spellcheck="false" aria-label="${isWs ? 'WebSocket URL' : 'Request URL or paste cURL'}" />
+            </div>
+            ${missingVarsCount ? `<button type="button" id="btnApiMissingVarsBadge" class="api-omnibar-warn" title="Unresolved {{VAR}} in request">${missingVarsCount} unset</button>` : ''}
           </div>
           ${
             isWs
               ? `<button type="button" id="btnApiConnect" class="btn-sm ${wsActive ? 'danger' : 'primary'}">${wsActive ? 'Disconnect' : 'Connect'}</button>`
               : `<button type="button" id="btnApiSend" class="btn-sm primary" ${a.sending ? 'disabled' : ''}>${a.sending ? 'Sending…' : 'Send'}</button>`
           }
-          <button type="button" id="btnApiSave" class="btn-sm secondary" title="Save request file">${a.dirty ? 'Save*' : 'Save'}</button>
-          ${isWs ? '' : '<button type="button" id="btnApiCopyCurl" class="btn-sm secondary" title="Copy request as cURL">cURL</button>'}
         </div>
         ${saveStripHtml}
-        <div id="apiEnvStrip" class="api-env-strip"></div>
+        <div id="apiEnvStrip" class="api-env-strip" hidden></div>
 
-        <div class="api-req-section">
-          <div class="api-subtabs" role="tablist">
-            ${
-              isWs
-                ? `<button type="button" class="api-subtab ${a.reqSubTab === 'message' ? 'active' : ''}" data-req-tab="message" role="tab" aria-selected="${a.reqSubTab === 'message'}">Message</button>`
-                : ''
-            }
-            <button type="button" class="api-subtab ${a.reqSubTab === 'params' ? 'active' : ''}" data-req-tab="params" role="tab" aria-selected="${a.reqSubTab === 'params'}">Params${activeParams ? ` (${activeParams})` : ''}</button>
-            <button type="button" class="api-subtab ${a.reqSubTab === 'auth' ? 'active' : ''}" data-req-tab="auth" role="tab" aria-selected="${a.reqSubTab === 'auth'}">Auth${hasAuth ? ' ·' : ''}</button>
-            <button type="button" class="api-subtab ${a.reqSubTab === 'headers' ? 'active' : ''}" data-req-tab="headers" role="tab" aria-selected="${a.reqSubTab === 'headers'}">Headers${activeHeaders ? ` (${activeHeaders})` : ''}</button>
-            ${
-              isWs
-                ? ''
-                : `<button type="button" class="api-subtab ${a.reqSubTab === 'body' ? 'active' : ''}" data-req-tab="body" role="tab" aria-selected="${a.reqSubTab === 'body'}">Body${hasBody ? ' ·' : ''}</button>`
-            }
-            ${
-              isWs
-                ? ''
-                : `<button type="button" class="api-subtab ${a.reqSubTab === 'vars' ? 'active' : ''}" data-req-tab="vars" role="tab" aria-selected="${a.reqSubTab === 'vars'}">Vars${activeVars ? ` (${activeVars})` : ''}</button>
-            <button type="button" class="api-subtab ${a.reqSubTab === 'assert' ? 'active' : ''}" data-req-tab="assert" role="tab" aria-selected="${a.reqSubTab === 'assert'}">Assert${activeAsserts ? ` (${activeAsserts})` : ''}</button>`
-            }
-            <button type="button" class="api-subtab ${a.reqSubTab === 'docs' ? 'active' : ''}" data-req-tab="docs" role="tab" aria-selected="${a.reqSubTab === 'docs'}">Docs${hasDocs ? ' ·' : ''}</button>
+        <div class="api-main-grid${apiState.inspectorOpen ? ' is-inspector-open' : ''}">
+          <div class="api-split is-${apiState.splitLayout}" style="--api-split-pct:${splitPct}%">
+            <div class="api-req-section">
+              <div class="api-subtabs" role="tablist">
+                ${
+                  isWs
+                    ? `<button type="button" class="api-subtab ${a.reqSubTab === 'message' ? 'active' : ''}" data-req-tab="message" role="tab" aria-selected="${a.reqSubTab === 'message'}">Message</button>`
+                    : ''
+                }
+                <button type="button" class="api-subtab ${a.reqSubTab === 'params' ? 'active' : ''}" data-req-tab="params" role="tab" aria-selected="${a.reqSubTab === 'params'}">Params${activeParams ? ` (${activeParams})` : ''}</button>
+                <button type="button" class="api-subtab ${a.reqSubTab === 'auth' ? 'active' : ''}" data-req-tab="auth" role="tab" aria-selected="${a.reqSubTab === 'auth'}">Auth${hasAuth ? ' ·' : ''}</button>
+                <button type="button" class="api-subtab ${a.reqSubTab === 'headers' ? 'active' : ''}" data-req-tab="headers" role="tab" aria-selected="${a.reqSubTab === 'headers'}">Headers${activeHeaders ? ` (${activeHeaders})` : ''}</button>
+                ${
+                  isWs
+                    ? ''
+                    : `<button type="button" class="api-subtab ${a.reqSubTab === 'body' ? 'active' : ''}" data-req-tab="body" role="tab" aria-selected="${a.reqSubTab === 'body'}">Body${hasBody ? ' ·' : ''}</button>`
+                }
+                ${
+                  isWs
+                    ? ''
+                    : `<button type="button" class="api-subtab ${a.reqSubTab === 'vars' ? 'active' : ''}" data-req-tab="vars" role="tab" aria-selected="${a.reqSubTab === 'vars'}">Vars${activeVars ? ` (${activeVars})` : ''}</button>
+                <button type="button" class="api-subtab ${a.reqSubTab === 'assert' ? 'active' : ''}" data-req-tab="assert" role="tab" aria-selected="${a.reqSubTab === 'assert'}">Assert${activeAsserts ? ` (${activeAsserts})` : ''}</button>`
+                }
+                <button type="button" class="api-subtab ${a.reqSubTab === 'docs' ? 'active' : ''}" data-req-tab="docs" role="tab" aria-selected="${a.reqSubTab === 'docs'}">Docs${hasDocs ? ' ·' : ''}</button>
+              </div>
+              <div class="api-req-pane scroller">${reqTabBodyHtml}</div>
+            </div>
+
+            <div class="api-split-sash" id="apiSplitSash" role="separator" aria-orientation="${apiState.splitLayout === 'horizontal' ? 'vertical' : 'horizontal'}" title="Drag to resize · Double-click to reset"></div>
+
+            <div class="api-res-section">${responseHtml}</div>
           </div>
-          <div class="api-req-pane scroller">${reqTabBodyHtml}</div>
+          ${inspectorHtml}
         </div>
-
-        <div class="api-res-section">${responseHtml}</div>
       </div>
     `;
 

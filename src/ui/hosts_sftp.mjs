@@ -536,7 +536,7 @@ export function createHostsAndSftpController({
 
   function renderExportHtml() {
     return `
-      <div class="hosts-form">
+      <div class="hosts-form db-conn-form">
         <div class="hosts-form-title">
           <span>Export Saved Hosts</span>
           <button type="button" class="icon-btn" id="hostExportClose" title="Close" aria-label="Close Export">${ICONS.clear}</button>
@@ -664,7 +664,7 @@ export function createHostsAndSftpController({
       .map((g) => `<option value="${esc(g)}"></option>`)
       .join('');
     return `
-      <form id="snippetForm" class="hosts-form" novalidate>
+      <form id="snippetForm" class="hosts-form db-conn-form" novalidate>
         <div class="hosts-form-title">
           <span>${isEdit ? 'Edit Snippet' : 'New Command Snippet'}</span>
           <button type="button" class="icon-btn" id="snippetFormCancelTop" title="Close Form (Esc)" aria-label="Close Form">${ICONS.clear}</button>
@@ -750,7 +750,7 @@ export function createHostsAndSftpController({
             <div class="input-wrap"><input id="hfPort" type="number" min="1" max="65535" value="${esc(String(h.port || 22))}" /></div>
           </div>
         </div>
-        <div class="hosts-field-row">
+        <div class="hosts-field-row even">
           <div class="hosts-field">
             <label for="hfUser">Username</label>
             <div class="input-wrap"><input id="hfUser" class="sk-sensitive" type="text" placeholder="ubuntu" value="${esc(h.username)}" autocomplete="off" spellcheck="false" /></div>
@@ -780,21 +780,25 @@ export function createHostsAndSftpController({
           <summary>Advanced options${h.portForwards.length ? ` · ${h.portForwards.length} forwarding rule(s)` : ''}</summary>
           ${
             h.protocol === 'ssh' || h.protocol === 'mosh'
-              ? `<div class="hosts-field-row even">
-            <div class="hosts-field">
+              ? `<div class="hosts-field">
               <label for="hfKeepAlive" title="ServerAliveInterval in seconds; 0 turns it off">Keepalive (sec)</label>
               <div class="input-wrap"><input id="hfKeepAlive" type="number" min="0" max="3600" value="${esc(String(h.keepAliveInterval || 0))}" /></div>
-            </div>
-            <label class="hosts-check"><input id="hfAgent" type="checkbox" ${h.agentForwarding ? 'checked' : ''} /> Agent forwarding</label>
-          </div>`
+            </div>`
               : ''
           }
           <div class="hosts-field">
             <label for="hfStartup">Startup command (runs after login)</label>
             <div class="input-wrap"><input id="hfStartup" class="sk-sensitive" type="text" placeholder="cd /srv/app && tmux attach || tmux" value="${esc(h.startupCommand)}" autocomplete="off" spellcheck="false" /></div>
           </div>
-          <label class="hosts-check"><input id="hfReconnect" type="checkbox" ${h.autoReconnect ? 'checked' : ''} /> Reconnect automatically when the connection drops</label>
-          <label class="hosts-check"><input id="hfLog" type="checkbox" ${h.sessionLog ? 'checked' : ''} /> Record session output to a log file</label>
+          <div class="db-check-row">
+            ${
+              h.protocol === 'ssh' || h.protocol === 'mosh'
+                ? `<label class="db-checkbox"><input id="hfAgent" type="checkbox" ${h.agentForwarding ? 'checked' : ''} /> Agent forwarding</label>`
+                : ''
+            }
+            <label class="db-checkbox"><input id="hfReconnect" type="checkbox" ${h.autoReconnect ? 'checked' : ''} /> Auto-reconnect</label>
+            <label class="db-checkbox"><input id="hfLog" type="checkbox" ${h.sessionLog ? 'checked' : ''} /> Session log</label>
+          </div>
           ${
             h.protocol === 'ssh'
               ? `<div class="hosts-subtitle">Port forwarding</div>
@@ -867,7 +871,7 @@ export function createHostsAndSftpController({
               ? 'MobaXterm: Settings > Configuration > General > Export sessions, then pick the .mxtsessions file'
               : 'label,hostname,port,username,group,tags\nprod-api,10.0.0.12,22,ubuntu,Production,web;prod';
     return `
-      <form id="hostImportForm" class="hosts-form" novalidate>
+      <form id="hostImportForm" class="hosts-form db-conn-form" novalidate>
         <div class="hosts-form-title">
           <span>Import SSH Hosts</span>
           <button type="button" class="icon-btn" id="hostImportCancelTop" title="Close Import (Esc)" aria-label="Close Import">${ICONS.clear}</button>
@@ -2909,15 +2913,25 @@ export function createHostsAndSftpController({
       contentHtml = `<div class="sidebar-empty">Connecting SFTP to ${esc(pane.host?.label || '')} (${esc(pane.host?.hostname || '')}:${pane.host?.port || 22})…</div>`;
     } else if (isRemote && !pane.connId && pane.needsAuth) {
       const target = `${pane.host?.username ? `${pane.host.username}@` : ''}${pane.host?.hostname || ''}:${pane.host?.port || 22}`;
+      const canSavePw = Boolean(pane.host?.id && pane.host?.source !== 'ssh_config' && hostState.keychainAvailable);
       contentHtml = `
-        <form class="sftp-auth-box" data-sftp-auth-form="${slot}" novalidate>
+        <form class="sftp-auth-box hosts-form db-conn-form" data-sftp-auth-form="${slot}" novalidate>
           <div class="sftp-auth-title">Authenticate SFTP: ${esc(pane.host?.label || '')}</div>
-          <div class="sftp-auth-sub">${esc(target)}</div>
+          <div class="sftp-auth-sub sk-sensitive">${esc(target)}</div>
           ${pane.connectError ? `<div class="hosts-error" role="alert">${esc(pane.connectError)}</div>` : ''}
           <div class="hosts-field">
             <label for="sftpAuthPw_${slot}">Password (or key passphrase)</label>
-            <div class="input-wrap"><input id="sftpAuthPw_${slot}" type="password" placeholder="Enter password or passphrase" autocomplete="current-password" /></div>
+            <div class="db-password-wrap">
+              <input id="sftpAuthPw_${slot}" type="${pane.showPassword ? 'text' : 'password'}" placeholder="Enter password or passphrase" autocomplete="current-password" />
+              <button type="button" class="db-password-toggle" data-sftp-pw-toggle="${slot}" title="${pane.showPassword ? 'Hide password' : 'Show password'}" aria-label="${pane.showPassword ? 'Hide password' : 'Show password'}" aria-pressed="${pane.showPassword ? 'true' : 'false'}">${pane.showPassword ? HOST_ICONS.eyeClosed : HOST_ICONS.eye}</button>
+            </div>
           </div>
+          ${canSavePw
+            ? `<div class="db-check-row">
+                 <input id="sftpSavePw_${slot}" type="checkbox" class="db-checkbox" ${pane.savePassword !== false ? 'checked' : ''} />
+                 <label for="sftpSavePw_${slot}">Save password to OS Credential Store</label>
+               </div>`
+            : ''}
           <div class="hosts-form-actions">
             <button type="submit" class="btn-sm primary">Connect SFTP</button>
           </div>

@@ -16,6 +16,7 @@ import {
   statementAtOffset,
 } from './db_sql_tools.mjs';
 import { createMongoView } from './mongo_view.mjs';
+import { buildInteractiveErd } from './db_erd.mjs';
 import { renderMermaidSvg } from './rich_preview.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
 
@@ -2505,7 +2506,7 @@ export function createDbController({
           </div>
         </label>
 
-        <div class="hosts-field-row">
+        <div class="hosts-field-row even">
           <label class="hosts-field">
             <span>Driver</span>
             <select id="dbFieldDriver" class="hosts-select">
@@ -3314,58 +3315,100 @@ export function createDbController({
             ${schemas.map((s) => `<option value="${esc(s)}" ${q.schema === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
           </select>`
         : '';
-    const relMeta =
-      erd.inferredRelationCount > 0
-        ? `${erd.relationCount || 0} relations (${erd.inferredRelationCount} inferred)`
-        : `${erd.relationCount || 0} relations`;
-    const countMeta = erd.truncated
-      ? `${erd.tableCount || 0} of ${erd.totalTables} tables · ${relMeta} · ${erd.durationMs ?? 0} ms`
-      : `${erd.tableCount || 0} tables · ${relMeta} · ${erd.durationMs ?? 0} ms`;
+    const relCount = erd.relationCount || 0;
+    const infCount = erd.inferredRelationCount || 0;
+    const countLabel = erd.truncated
+      ? `${erd.tableCount || 0}/${erd.totalTables} tables · ${relCount} rels`
+      : `${erd.tableCount || 0} tables · ${relCount} rels`;
+    const countTitle = [
+      erd.truncated ? `Showing ${erd.tableCount || 0} of ${erd.totalTables} tables` : `${erd.tableCount || 0} tables`,
+      infCount > 0 ? `${relCount} relations (${infCount} inferred)` : `${relCount} relations`,
+      erd.durationMs != null ? `Generated in ${erd.durationMs} ms` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
     const targetCap = Math.min(erd.totalTables || 0, 200);
     const loadMoreBtn =
       erd.truncated && (erd.tableCount || 0) < targetCap
-        ? `<button type="button" class="btn-sm secondary" id="btnDbErdMore" title="Load up to ${targetCap} tables">${erd.totalTables <= 200 ? `Load all (${erd.totalTables})` : `Load ${targetCap}`}</button>`
+        ? `<button type="button" class="db-link-btn" id="btnDbErdMore" title="Load up to ${targetCap} tables">${erd.totalTables <= 200 ? `Load all (${erd.totalTables})` : `Load ${targetCap}`}</button>`
         : '';
-    const inferActive = q.inferRelations === 'on' || (q.inferRelations !== 'off' && (erd.inferredRelationCount || 0) > 0);
+    const inferActive = q.inferRelations === 'on' || (q.inferRelations !== 'off' && infCount > 0);
     const zoom = Number.isFinite(q.erdZoom) ? q.erdZoom : 1;
     const erdTheme = q.erdTheme === 'light' || q.erdTheme === 'dark' ? q.erdTheme : currentThemeKind() === 'light' ? 'light' : 'dark';
     const hasTables = (erd.tableCount || 0) > 0;
-    const rendered = hasTables ? renderMermaidSvg(erd.mermaid || '') : null;
+    const colsMode = q.erdColsMode === 'keys' ? 'keys' : 'all';
+
+    const erdThemeIconHtml = (theme) =>
+      theme === 'dark'
+        ? '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v1.4M8 13.1v1.4M1.5 8h1.4M13.1 8h1.4M3.4 3.4l1 1M11.6 11.6l1 1M12.6 3.4l-1 1M4.4 11.6l-1 1"/></svg>'
+        : '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.4 9.8A5.6 5.6 0 0 1 6.2 2.6a5.6 5.6 0 1 0 7.2 7.2z"/></svg>';
+
+    const layout = hasTables
+      ? buildInteractiveErd(erd, {
+          focusTable: q.erdSelected || '',
+          focus1Hop: Boolean(q.erdFocus1Hop),
+          hideIsolated: Boolean(q.erdHideIsolated),
+          colsMode,
+          expandedTables: q.erdExpandedTables,
+          searchQuery: q.erdSearch || '',
+        })
+      : null;
+    const fallbackRendered = hasTables && !layout ? renderMermaidSvg(erd.mermaid || '') : null;
+
+    const pan = q.erdPan && Number.isFinite(q.erdPan.x) && Number.isFinite(q.erdPan.y) ? q.erdPan : { x: 24, y: 24 };
+    const stageInnerHtml = layout
+      ? `<div class="db-erd-viewport" style="width:${layout.width}px;height:${layout.height}px;transform:translate3d(${pan.x}px,${pan.y}px,0) scale(${zoom})">
+            ${layout.svgHtml}
+            <div class="db-erd-nodes">${layout.nodesHtml}</div>
+        </div>`
+      : fallbackRendered?.html || '';
 
     body.innerHTML = `
       <div class="db-toolbar db-erd-toolbar">
         <div class="db-toolbar-group">
-          <strong class="db-toolbar-title">${esc(q.connLabel || '')}${erd.database ? ` · ${esc(erd.database)}` : ''}</strong>
           ${schemaSelHtml}
-          <span class="db-page-meta">${esc(countMeta)}</span>
+          ${
+            hasTables
+              ? `<input type="text" id="inpDbErdSearch" class="db-filter-input db-erd-search" value="${esc(q.erdSearch || '')}" placeholder="Filter / jump table…" aria-label="Search tables or columns in diagram" spellcheck="false" autocomplete="off" />`
+              : ''
+          }
+          <span class="db-page-meta" title="${esc(countTitle)}">${esc(countLabel)}</span>
           ${loadMoreBtn}
         </div>
         <div class="db-toolbar-spacer"></div>
         <div class="db-actionbar">
           ${
             hasTables
-              ? `<button type="button" class="btn-sm ${inferActive ? 'primary' : 'secondary'}" id="btnDbErdInfer" title="Infer relationships from matching *_id columns when foreign key constraints are missing" aria-pressed="${inferActive}">Infer FKs</button>
-                <div class="db-erd-theme" role="group" aria-label="Diagram theme">
-                  <button type="button" class="btn-sm ${erdTheme === 'light' ? 'primary' : 'secondary'}" id="btnDbErdThemeLight" title="Light diagram theme" aria-pressed="${erdTheme === 'light'}">Light</button>
-                  <button type="button" class="btn-sm ${erdTheme === 'dark' ? 'primary' : 'secondary'}" id="btnDbErdThemeDark" title="Dark diagram theme" aria-pressed="${erdTheme === 'dark'}">Dark</button>
-                </div>
-                <div class="db-erd-zoom">
-                  <button type="button" class="btn-sm secondary" id="btnDbErdZoomOut" title="Zoom out" aria-label="Zoom out">−</button>
-                  <button type="button" class="btn-sm secondary" id="btnDbErdZoomReset" title="Reset zoom (100%)">${Math.round(zoom * 100)}%</button>
-                  <button type="button" class="btn-sm secondary" id="btnDbErdZoomIn" title="Zoom in" aria-label="Zoom in">+</button>
-                  <button type="button" class="btn-sm secondary" id="btnDbErdZoomFit" title="Fit diagram to view">Fit</button>
-                </div>
-                <button type="button" class="btn-sm secondary" id="btnDbErdCopySvg">Copy SVG</button>
-                <button type="button" class="btn-sm secondary" id="btnDbErdCopy">Copy Mermaid</button>`
+              ? `<button type="button" class="btn-sm ${colsMode === 'keys' ? 'primary' : 'secondary'}" id="btnDbErdColsMode" title="Show only Primary & Foreign Key columns" aria-pressed="${colsMode === 'keys'}">Keys Only</button>
+                <button type="button" class="btn-sm ${inferActive ? 'primary' : 'secondary'}" id="btnDbErdInfer" title="Infer relationships from matching *_id columns when foreign key constraints are missing" aria-pressed="${inferActive}">Infer FKs</button>
+                <button type="button" class="db-action" id="btnDbErdTheme" title="${erdTheme === 'dark' ? 'Diagram theme: Dark (switch to Light)' : 'Diagram theme: Light (switch to Dark)'}" aria-label="Toggle diagram theme" aria-pressed="${erdTheme === 'dark'}">${erdThemeIconHtml(erdTheme)}</button>
+                ${actionBtn({ id: 'btnDbErdExport', icon: 'export', title: 'Export diagram (SVG / Mermaid)…' })}`
               : ''
           }
           ${actionBtn({ id: 'btnDbErdRefresh', icon: 'refresh', title: q.running ? 'Loading…' : 'Refresh', disabled: q.running, extraClass: q.running ? 'is-spinning' : '' })}
         </div>
       </div>
+      ${hasTables ? '<div class="db-ctx-bar" id="dbErdCtxBar" hidden></div>' : ''}
       ${q.error ? `<div class="db-query-status is-error" role="alert">${esc(q.error)}</div>` : ''}
       ${
         hasTables
-          ? `<div class="db-erd-stage scroller" id="dbErdStage" data-erd-theme="${erdTheme}"><div class="db-erd-canvas">${rendered?.html || ''}</div></div>`
+          ? `<div class="db-split db-erd-split">
+              <div class="db-split-main db-erd-stage-wrap">
+                <div class="db-erd-stage" id="dbErdStage" tabindex="0" data-erd-theme="${erdTheme}"><div class="db-erd-canvas">${stageInnerHtml}</div></div>
+                <div class="db-erd-legend" aria-hidden="true">
+                  <span class="db-erd-legend-item"><span class="db-erd-swatch is-fk"></span>FK</span>
+                  <span class="db-erd-legend-item"><span class="db-erd-swatch is-inf"></span>Inferred</span>
+                  <span class="db-erd-legend-tip">Drag/swipe pan · ⌘+scroll zoom</span>
+                </div>
+                <div class="db-erd-hud" role="group" aria-label="Diagram zoom">
+                  <button type="button" class="db-erd-hud-btn" id="btnDbErdZoomOut" title="Zoom out" aria-label="Zoom out">−</button>
+                  <button type="button" class="db-erd-hud-btn is-pct" id="btnDbErdZoomReset" title="Reset zoom (100%)">${Math.round(zoom * 100)}%</button>
+                  <button type="button" class="db-erd-hud-btn" id="btnDbErdZoomIn" title="Zoom in" aria-label="Zoom in">+</button>
+                  <button type="button" class="db-erd-hud-btn" id="btnDbErdZoomFit" title="Fit diagram to view">Fit</button>
+                </div>
+              </div>
+              <aside class="db-row-form db-erd-inspector" id="dbErdInspector" aria-label="Table relation inspector" hidden></aside>
+            </div>`
           : `<div class="sidebar-empty">No tables found${q.schema ? ` in schema "${esc(q.schema)}"` : ''}.</div>`
       }
     `;
@@ -3383,6 +3426,13 @@ export function createDbController({
       moreBtn.onclick = () => {
         q.maxTables = Math.min(erd.totalTables || 200, 200);
         loadSchemaDiagramTab(tab);
+      };
+    }
+    const colsBtn = body.querySelector('#btnDbErdColsMode');
+    if (colsBtn) {
+      colsBtn.onclick = () => {
+        q.erdColsMode = colsMode === 'keys' ? 'all' : 'keys';
+        rerenderViewer();
       };
     }
     const inferBtn = body.querySelector('#btnDbErdInfer');
@@ -6208,6 +6258,7 @@ export function createDbController({
         <div class="db-viewtabs" role="tablist" aria-label="Table view mode">
           <button type="button" role="tab" aria-selected="${mode === 'data'}" class="db-viewtab ${mode === 'data' ? 'is-active' : ''}" id="btnDbModeData">Data</button>
           <button type="button" role="tab" aria-selected="${mode === 'schema'}" class="db-viewtab ${mode === 'schema' ? 'is-active' : ''}" id="btnDbModeSchema">Structure<span class="db-count">${(res.schemaColumns || []).length}</span></button>
+          ${!isRedis ? '<button type="button" class="db-viewtab" id="btnDbModeErd" title="Open ER Diagram for this database">ERD</button>' : ''}
         </div>
         ${actionsHtml}
         <div class="db-toolbar-spacer"></div>

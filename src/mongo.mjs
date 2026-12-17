@@ -1,9 +1,10 @@
 // MongoDB support for the Database Monitor: a small mongosh-style parser (no eval), URI helpers and a command
 // executor. The `mongodb` driver is only imported when a MongoDB connection is actually used.
 
+import { dbLimits } from './db_limits.mjs';
+
 const MAX_DOC_BYTES = 200 * 1024;
 const MAX_RESULT_BYTES = 600 * 1024;
-const DEFAULT_MAX_TIME_MS = 15000;
 
 let mongoModPromise = null;
 export function loadMongoModule() {
@@ -779,7 +780,7 @@ export async function executeMongoPlan({ mongo, client, defaultDb, plan, limit =
   if (cursorOps.length && !['find', 'aggregate'].includes(t)) {
     throw new Error(`Cursor methods can only follow find() or aggregate().`);
   }
-  const maxTimeMS = DEFAULT_MAX_TIME_MS;
+  const maxTimeMS = dbLimits.get().statementTimeoutMs; // Settings → Database
 
   switch (t) {
     case 'find': {

@@ -818,3 +818,255 @@ test('UI: PostgreSQL multi-database sidebar lazy-loads DBs and Query Runner swit
     assert.equal(rq.database, 'postgres');
   });
 });
+
+test('UI: Interactive ERD supports column anchors, 1-hop isolation, keys-only, search, and inspector', async () => {
+  await withDom(async (doc) => {
+    const viewerEl = doc.getElementById('viewer');
+    const conn = { id: 'c1', label: 'acme', driver: 'postgres', source: 'saved', host: 'localhost', port: 5432, database: 'acme' };
+    const erdPayload = {
+      connId: 'c1',
+      driver: 'postgres',
+      database: 'acme',
+      schema: '',
+      schemas: ['public'],
+      totalTables: 4,
+      tableCount: 4,
+      relationCount: 2,
+      explicitRelationCount: 1,
+      inferredRelationCount: 1,
+      truncated: false,
+      tables: [
+        { schema: 'public', name: 'customers', approxRows: 3400, columns: [{ name: 'id', type: 'bigint', pk: true }, { name: 'email', type: 'text', pk: false }] },
+        { schema: 'public', name: 'orders', approxRows: 5120, columns: [{ name: 'id', type: 'bigint', pk: true }, { name: 'customer_id', type: 'bigint', pk: false }, { name: 'coupon_id', type: 'uuid', pk: false }] },
+        { schema: 'public', name: 'coupons', approxRows: 64, columns: [{ name: 'id', type: 'uuid', pk: true }, { name: 'code', type: 'varchar', pk: false }] },
+        { schema: 'public', name: 'audit_logs', approxRows: 14200, columns: [{ name: 'id', type: 'bigint', pk: true }] },
+      ],
+      relations: [
+        { fromSchema: 'public', from: 'orders', toSchema: 'public', to: 'customers', fromColumns: ['customer_id'], toColumns: ['id'], toColumn: 'id', label: 'customer_id', inferred: false },
+        { fromSchema: 'public', from: 'orders', toSchema: 'public', to: 'coupons', fromColumns: ['coupon_id'], toColumns: ['id'], toColumn: 'id', label: 'coupon_id', inferred: true },
+      ],
+      mermaid: 'erDiagram',
+      durationMs: 4,
+    };
+    const openedTables = [];
+    const { ctrl, views } = makeCtrl(
+      async (_n, args) => {
+        if (args.action === 'list_connections') return { connections: [conn] };
+        if (args.action === 'schema_diagram') return erdPayload;
+        return {};
+      },
+      {
+        openTable: (c, t) => {
+          openedTables.push(t);
+          return { key: `db-table:${c.id}:${t.name}`, db: { connId: c.id, table: t.name } };
+        },
+      },
+    );
+    await ctrl.refresh({ silent: true });
+    const erdTab = { key: 'db-query:c1:erd', dbQuery: { connId: 'c1', connLabel: 'acme', driver: 'postgres', mode: 'erd', database: 'acme' } };
+    views.viewer = () => ctrl.renderDbQueryTabBody(erdTab, viewerEl);
+    views.viewer();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const stage = viewerEl.querySelector('#dbErdStage');
+    assert.ok(stage.querySelectorAll('.db-erd-node[data-erd-table]').length === 4);
+    assert.ok(stage.querySelector('.erd-edge[data-erd-from-col="customer_id"][data-erd-to-col="id"]'));
+    assert.ok(stage.querySelector('.erd-edge.is-inferred[data-erd-from-col="coupon_id"]'));
+
+    // Click orders card -> highlights neighborhood and opens Right Inspector + contextual bar
+    const ordersNode = stage.querySelector('.db-erd-node[data-erd-table="orders"]');
+    stage.onclick({ target: ordersNode });
+    assert.ok(stage.classList.contains('has-focus'));
+    assert.ok(ordersNode.classList.contains('is-focus'));
+    const insp = viewerEl.querySelector('#dbErdInspector');
+    assert.equal(insp.hidden, false);
+    assert.ok(insp.textContent.includes('customer_id → customers.id'));
+    assert.equal(viewerEl.querySelector('#dbErdCtxBar').hidden, false);
+
+    // Focus 1-Hop hides isolated audit_logs card
+    viewerEl.querySelector('#btnDbErdFocus1Hop').click();
+    assert.equal(viewerEl.querySelectorAll('#dbErdStage .db-erd-node').length, 3);
+    assert.equal(viewerEl.querySelector('#dbErdStage .db-erd-node[data-erd-table="audit_logs"]'), null);
+
+    // Keys Only mode keeps only PK/FK columns
+    viewerEl.querySelector('#btnDbErdColsMode').click();
+    const customersCols = [...viewerEl.querySelectorAll('#dbErdStage .db-erd-node[data-erd-table="customers"] .db-erd-col-row')];
+    assert.equal(customersCols.length, 1);
+    assert.ok(customersCols[0].textContent.includes('id'));
+
+    // Open Data from Inspector launches table preview
+    viewerEl.querySelector('#btnDbErdInspOpenData').click();
+    assert.equal(openedTables[0].name, 'orders');
+
+    // Draw.io-style 2D wheel pan and Ctrl+wheel focal zoom update viewport transform
+    const vp = stage.querySelector('.db-erd-viewport');
+    assert.ok(vp);
+    const panBefore = { ...erdTab.dbQuery.erdPan };
+    stage.onwheel({ deltaX: 40, deltaY: -25, ctrlKey: false, metaKey: false, shiftKey: false, preventDefault() {} });
+    assert.equal(erdTab.dbQuery.erdPan.x, panBefore.x - 40);
+    assert.equal(erdTab.dbQuery.erdPan.y, panBefore.y + 25);
+    stage.onwheel({ deltaX: 0, deltaY: -80, clientX: 120, clientY: 90, ctrlKey: true, metaKey: false, preventDefault() {} });
+    assert.ok(erdTab.dbQuery.erdZoom > 1);
+    assert.ok(vp.style.transform.includes('translate3d('));
+  });
+});
+
+test('UI: Sidebar pin + column peek, Data Grid FK jump, and Row Inspector with JSON formatting', async () => {
+  await withDom(async (doc) => {
+    const sideEl = doc.getElementById('side');
+    const viewerEl = doc.getElementById('viewer');
+    const conn = { id: 'c1', label: 'acme', driver: 'postgres', source: 'saved', host: 'localhost', port: 5432, database: 'acme' };
+    const openedTabs = new Map();
+    const calls = [];
+    const { ctrl, views } = makeCtrl(
+      async (_n, args) => {
+        calls.push(args);
+        if (args.action === 'list_connections') return { connections: [conn] };
+        if (args.action === 'list_tables') {
+          return {
+            tables: [
+              { schema: 'public', name: 'audit_logs', type: 'table', approxRows: 100 },
+              { schema: 'public', name: 'orders', type: 'table', approxRows: 50 },
+              { schema: 'public', name: 'customers', type: 'table', approxRows: 10 },
+            ],
+          };
+        }
+        if (args.action === 'table_schema') {
+          return {
+            columns: [
+              { name: 'id', type: 'bigint', isPk: true, nullable: false },
+              { name: 'customer_id', type: 'bigint', isPk: false, nullable: false },
+            ],
+          };
+        }
+        if (args.action === 'preview_table') {
+          if (args.table === 'customers') {
+            return {
+              driver: 'postgres',
+              columns: ['id', 'email'],
+              schemaColumns: [
+                { name: 'id', type: 'bigint', isPk: true, nullable: false },
+                { name: 'email', type: 'text', nullable: false },
+              ],
+              foreignKeys: [],
+              rows: [[1041, 'maya@example.com']],
+              rowCount: 1,
+              totalCount: 1,
+            };
+          }
+          return {
+            driver: 'postgres',
+            columns: ['id', 'customer_id', 'paid', 'meta'],
+            schemaColumns: [
+              { name: 'id', type: 'bigint', isPk: true, nullable: false },
+              { name: 'customer_id', type: 'bigint', nullable: false },
+              { name: 'paid', type: 'boolean', nullable: true },
+              { name: 'meta', type: 'jsonb', nullable: true },
+            ],
+            foreignKeys: [{ columns: ['customer_id'], refSchema: 'public', refTable: 'customers', refColumns: ['id'] }],
+            rows: [[98241, 1041, true, '{"channel":"web"}'], [98242, 1042, null, null]],
+            rowCount: 2,
+            totalCount: 2,
+          };
+        }
+        return {};
+      },
+      {
+        openTable: (c, t) => {
+          const k = `db-table:${c.id}:${t.schema}:${t.name}`;
+          const existing = openedTabs.get(k) || {
+            key: k,
+            db: { connId: c.id, driver: c.driver, schema: t.schema, table: t.name, limit: 100, offset: 0, viewMode: 'data', data: null },
+          };
+          openedTabs.set(k, existing);
+          views.viewer = () => ctrl.renderDbTableTabBody(existing, viewerEl);
+          return existing;
+        },
+      },
+    );
+    views.side = sideEl;
+    await ctrl.refresh({ silent: true });
+    ctrl.renderDbSidebarBody(sideEl);
+    sideEl.querySelector('[data-db-toggle="c1"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Pin 'orders' -> moves first in list
+    sideEl.querySelector('[data-db-pin][data-db-pin*="orders"]').click();
+    const tableOrder = [...sideEl.querySelectorAll('[data-db-open-table]')].map((b) => b.dataset.dbTable);
+    assert.equal(tableOrder[0], 'orders');
+
+    // Column peek loads schema inline in sidebar
+    sideEl.querySelector('[data-db-peek][data-db-table="orders"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(sideEl.querySelector('.db-col-peek').textContent.includes('customer_id'));
+
+    // Open orders table -> type chips, FK jump, and Row Inspector
+    sideEl.querySelector('[data-db-open-table][data-db-table="orders"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(viewerEl.querySelector('.db-bool-chip.is-true'));
+    assert.ok(viewerEl.querySelector('.db-null-chip'));
+
+    // Inspect row via cell click + Inspect Row button
+    viewerEl.querySelector('td[data-cell-r="0"][data-cell-c="3"]').click();
+    assert.ok(viewerEl.querySelector('#btnDbCtxInspect'));
+    viewerEl.querySelector('#btnDbInspectRow').click();
+    assert.ok(viewerEl.querySelector('.db-row-form'));
+
+    // FK jump opens customers filtered by id=1041
+    viewerEl.querySelector('[data-db-fk-jump]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    const jumpPv = calls.filter((c) => c.action === 'preview_table' && c.table === 'customers').pop();
+    assert.deepEqual(jumpPv.filters, [{ column: 'id', op: '=', value: '1041' }]);
+  });
+});
+
+test('UI & Backend: Connection form supports Test Connection on unsaved draft and puts checkboxes cleanly in check row', async () => {
+  await withDom(async (doc) => {
+    const sideEl = doc.getElementById('side');
+    const calls = [];
+    const { ctrl, views } = makeCtrl(async (_n, args) => {
+      calls.push(args);
+      if (args.action === 'list_connections') return { connections: [] };
+      if (args.action === 'test_connection') {
+        if (args.host === 'bad-host') throw new Error('ECONNREFUSED');
+        return { ok: true, driver: args.driver, database: args.database || 'postgres', serverVersion: 'PostgreSQL 16.4', durationMs: 12 };
+      }
+      return {};
+    });
+    views.side = sideEl;
+    await ctrl.refresh({ silent: true });
+    ctrl.renderDbSidebarBody(sideEl);
+    sideEl.querySelector('#btnDbEmptyAdd').click();
+
+    const form = sideEl.querySelector('#dbConnForm');
+    assert.ok(form.classList.contains('db-conn-form'));
+    assert.ok(form.querySelector('.db-check-row #dbFieldReadOnly'), 'Read-only checkbox moved into .db-check-row');
+
+    const pwInput = form.querySelector('#dbFieldPassword');
+    const pwToggle = form.querySelector('#btnDbTogglePassword');
+    assert.equal(pwInput.type, 'password');
+    assert.equal(pwToggle.getAttribute('aria-pressed'), 'false');
+    pwToggle.click();
+    assert.equal(pwInput.type, 'text');
+    assert.equal(pwToggle.getAttribute('aria-pressed'), 'true');
+    pwToggle.click();
+    assert.equal(pwInput.type, 'password');
+    assert.equal(pwToggle.getAttribute('aria-pressed'), 'false');
+
+    const hostInp = form.querySelector('#dbFieldHost');
+    hostInp.value = '127.0.0.1';
+    hostInp.oninput();
+    form.querySelector('#btnDbTestForm').click();
+    await new Promise((r) => setTimeout(r, 15));
+    const tc = calls.find((c) => c.action === 'test_connection');
+    assert.equal(tc.host, '127.0.0.1');
+    assert.ok(sideEl.querySelector('.db-form-test-status.is-ok').textContent.includes('PostgreSQL 16.4'));
+
+    const hostInp2 = sideEl.querySelector('#dbFieldHost');
+    hostInp2.value = 'bad-host';
+    hostInp2.oninput();
+    sideEl.querySelector('#btnDbTestForm').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(sideEl.querySelector('.db-form-test-status.is-error').textContent.includes('ECONNREFUSED'));
+  });
+});

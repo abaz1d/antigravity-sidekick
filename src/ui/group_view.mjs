@@ -92,8 +92,9 @@ export function createGroupView({
     bar.innerHTML = tabs
       .map((t) => {
         const dirty = codeEditorCtrl.isTabDirty(t);
+        const isActive = t.key === state.groups.otherKey;
         return `
-        <div class="tab-item ${t.key === state.groups.otherKey ? 'active' : ''} ${dirty ? 'is-dirty' : ''} ${t.preview ? 'is-preview' : ''} ${t.pinned ? 'is-pinned' : ''}" data-tab-key="${esc(t.key)}" role="tab" draggable="true" title="${esc(t.relPath || t.name)}">
+        <div class="tab-item ${isActive ? 'active' : ''} ${dirty ? 'is-dirty' : ''} ${t.preview ? 'is-preview' : ''} ${t.pinned ? 'is-pinned' : ''}" data-tab-key="${esc(t.key)}" role="tab" aria-selected="${isActive}" tabindex="${isActive ? '0' : '-1'}" draggable="true" title="${esc(t.relPath || t.name)}">
           <span class="tree-icon">${tabIcon(t)}</span>
           <span class="tab-label">${esc(t.name)}</span>
           ${tabBadge ? tabBadge(t) : ''}

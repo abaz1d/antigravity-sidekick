@@ -793,3 +793,96 @@ test('VPN sidebar list toggles tunnel on double-click without opening detail tab
     if (prevDoc) Object.defineProperty(g, 'document', prevDoc);
   }
 });
+
+test('VPN 2-Tier Workbench supports inline peek, segmented modes, peer inspector, and guard rail toggle', async () => {
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM(
+    '<!doctype html><html><body><div id="sidebar"></div><div id="viewer"></div></body></html>',
+    { pretendToBeVisual: true, url: 'http://localhost/' },
+  );
+  const g = globalThis;
+  const prevWin = Object.getOwnPropertyDescriptor(g, 'window');
+  const prevDoc = Object.getOwnPropertyDescriptor(g, 'document');
+  Object.defineProperty(g, 'window', { value: dom.window, configurable: true, writable: true });
+  Object.defineProperty(g, 'document', { value: dom.window.document, configurable: true, writable: true });
+  try {
+    const doc = dom.window.document;
+    const sidebarEl = doc.getElementById('sidebar');
+    const viewerEl = doc.getElementById('viewer');
+    const openedTabs = [];
+    const activeTab = { vpnId: 'wg_1' };
+    const tunnels = [
+      {
+        id: 'wg_1',
+        name: 'office-wg',
+        protocol: 'wireguard',
+        protocolLabel: 'WireGuard',
+        engine: 'wg-quick',
+        hasConf: true,
+        state: 'connected',
+        status: 'Active',
+        interface: { publicKey: 'pub_iface', addresses: ['10.8.0.2/24'], dns: ['10.8.0.1'], listenPort: 51820, mtu: 1420 },
+        peers: [
+          { publicKey: 'pub_peer_1', hasPresharedKey: true, allowedIPs: ['10.8.0.0/24'], endpoint: 'vpn1.example:51820', persistentKeepalive: 25 },
+          { publicKey: 'pub_peer_2', hasPresharedKey: false, allowedIPs: ['0.0.0.0/0'], endpoint: 'vpn2.example:51820' },
+        ],
+      },
+      {
+        id: 'ovpn_1',
+        name: 'prod-ovpn',
+        protocol: 'openvpn',
+        protocolLabel: 'OpenVPN',
+        engine: 'openvpn',
+        hasConf: true,
+        state: 'disconnected',
+        status: 'Inactive',
+        openvpn: { remotes: ['198.51.100.10:1194'], proto: 'udp', dev: 'tun' },
+        peers: [],
+      },
+    ];
+
+    const ctrl = createVpnController({
+      callTool: async (_name, args) => {
+        if (args.action === 'get_conf') {
+          return { id: 'wg_1', name: 'office-wg', protocol: 'wireguard', hasConf: true, confText: '[Interface]\nAddress = 10.8.0.2/24\n' };
+        }
+        return { supported: true, tunnels, primary: tunnels[0], menuBar: { supported: true, visible: true } };
+      },
+      ICONS: { plus: '+', refresh: 'r', clear: 'x' },
+      showToast: () => {},
+      openVpnTabInWorkbench: (t) => openedTabs.push(t.id),
+      closeVpnTabById: () => {},
+      rerenderSidebar: () => ctrl.renderVpnSidebarBody(sidebarEl),
+      rerenderViewer: () => ctrl.renderVpnTabBody(activeTab, viewerEl),
+      rerenderChrome: () => {},
+    });
+
+    await ctrl.refresh({ silent: false });
+    ctrl.renderVpnSidebarBody(sidebarEl);
+    ctrl.renderVpnTabBody(activeTab, viewerEl);
+
+    // Sidebar groups Active vs Profiles & toggles inline peek without opening tab
+    assert.ok(sidebarEl.innerHTML.includes('Active &amp; Alerts (1)'));
+    assert.ok(sidebarEl.innerHTML.includes('Profiles (1)'));
+    sidebarEl.querySelector('[data-vpn-peek-row="wg_1"]').click();
+    assert.equal(openedTabs.length, 0);
+    assert.ok(sidebarEl.querySelector('.vpn-peek-drawer').textContent.includes('vpn1.example:51820'));
+
+    // Workbench switches peers in Guard Rail, switches to Routing & DNS and Config modes, and toggles Guard Rail
+    viewerEl.querySelector('[data-vpn-peer-idx="1"]').click();
+    assert.ok(viewerEl.querySelector('.vpn-guard-rail').textContent.includes('pub_peer_2'));
+
+    viewerEl.querySelector('[data-vpn-tab-mode="routes"]').click();
+    assert.ok(viewerEl.querySelector('.vpn-route-table').textContent.includes('0.0.0.0/0'));
+
+    viewerEl.querySelector('[data-vpn-tab-mode="config"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(viewerEl.querySelector('.vpn-conf-preview').textContent.includes('Address = 10.8.0.2/24'));
+
+    doc.getElementById('wgBtnInspector').click();
+    assert.equal(viewerEl.querySelector('.vpn-guard-rail'), null);
+  } finally {
+    if (prevWin) Object.defineProperty(g, 'window', prevWin);
+    if (prevDoc) Object.defineProperty(g, 'document', prevDoc);
+  }
+});
