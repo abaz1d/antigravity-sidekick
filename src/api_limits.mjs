@@ -2,6 +2,8 @@
 // One source of truth shared by the Settings schema (UI), the server and the request executor, so a bound
 // is never written twice and the UI check can never disagree with the server check.
 
+import { clampToSpec } from './limit_spec.mjs';
+
 const KB = 1024;
 const MB = 1024 * 1024;
 
@@ -17,13 +19,7 @@ export const API_LIMIT_SPECS = Object.freeze({
 });
 
 export const API_FOLLOW_REDIRECTS_DEFAULT = true;
-
-function clampToSpec(value, spec) {
-  if (value === null || value === undefined || value === '') return spec.def;
-  const n = Math.round(Number(value));
-  if (!Number.isFinite(n)) return spec.def;
-  return Math.min(spec.max, Math.max(spec.min, n));
-}
+export const API_VERIFY_TLS_DEFAULT = true;
 
 /** Clamp one numeric API setting to its range; invalid input falls back to the default. */
 export function clampApiLimit(key, value) {
@@ -42,6 +38,7 @@ export function resolveApiLimits(settings) {
     responsePreviewBytes: clampApiLimit('apiResponsePreviewKb', s.apiResponsePreviewKb) * KB,
     followRedirects:
       typeof s.apiFollowRedirects === 'boolean' ? s.apiFollowRedirects : API_FOLLOW_REDIRECTS_DEFAULT,
+    verifyTls: typeof s.apiVerifyTls === 'boolean' ? s.apiVerifyTls : API_VERIFY_TLS_DEFAULT,
   };
 }
 
