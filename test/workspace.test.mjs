@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -578,6 +578,20 @@ test('MCP stdio server exercises all 19 tools, search/replace, git commit & gene
       arguments: { workspace: projA, kind: 'branches' },
     });
     assert.ok(brRes.result.structuredContent.local.some((b) => b.name === 'main'));
+
+    // 14b. Failing git hook preserves full stdout + stderr in structuredContent.detail
+    const hookPath = join(projA, '.git', 'hooks', 'pre-commit');
+    writeFileSync(hookPath, '#!/bin/sh\necho "src/index.js:12:5 error missing semi"\necho "husky - pre-commit failed" >&2\nexit 1\n');
+    chmodSync(hookPath, 0o755);
+    writeFileSync(join(projA, 'README.md'), '# Hook test\n');
+    const hookErr = await rpc('tools/call', {
+      name: 'sidekick_git_action',
+      arguments: { workspace: projA, action: 'commit', stageAll: true, message: 'test: hook' },
+    });
+    assert.equal(hookErr.result.isError, true);
+    assert.match(hookErr.result.structuredContent.detail || '', /src\/index\.js:12:5 error missing semi/);
+    assert.match(hookErr.result.structuredContent.detail || '', /husky - pre-commit failed/);
+    rmSync(hookPath, { force: true });
 
     // 15. sidekick_git_clone rejects unsafe URLs cleanly
     const badClone = await rpc('tools/call', {

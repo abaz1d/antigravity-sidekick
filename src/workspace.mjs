@@ -21,7 +21,7 @@ import { promisify } from 'node:util';
 import { applyPreserveCase } from './highlight.mjs';
 import { collectFileHunks, commitGroupsViaTempIndex } from './split_commit.mjs';
 import { groupByRelations } from './split_relations.mjs';
-import { isBinaryBuffer, realPath as realpathSync } from './shared.mjs';
+import { buildGitError, isBinaryBuffer, realPath as realpathSync } from './shared.mjs';
 import {
   appendTrailer,
   buildCommitSuggestions,
@@ -856,20 +856,17 @@ function unquoteGitPath(rawPath) {
 
 const UNMERGED_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 
-function formatGitError(err, fallback = 'Git command failed') {
+function formatGitError(err, fallback = 'Git command failed', args = []) {
   if (err?.code === 'ENOENT') {
     return new Error('git is not installed or not on PATH. Install Git for Source Control.');
   }
-  const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
-  const stdout = typeof err?.stdout === 'string' ? err.stdout.trim() : '';
-  const raw = stderr || stdout || (err instanceof Error ? err.message : String(err));
-  const firstLines = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(0, 4)
-    .join(' ');
-  return new Error(firstLines || fallback);
+  return buildGitError({
+    stdout: err?.stdout,
+    stderr: err?.stderr,
+    args,
+    message: err instanceof Error ? err.message : String(err),
+    fallback,
+  });
 }
 
 async function runGit(root, args, { timeout = 12000, maxBuffer = 4 * 1024 * 1024, literalPathspecs = false } = {}) {
@@ -883,7 +880,7 @@ async function runGit(root, args, { timeout = 12000, maxBuffer = 4 * 1024 * 1024
       windowsHide: true,
     });
   } catch (err) {
-    throw formatGitError(err);
+    throw formatGitError(err, 'Git command failed', args);
   }
 }
 
