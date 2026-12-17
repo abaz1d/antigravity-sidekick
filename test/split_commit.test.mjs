@@ -115,9 +115,14 @@ test('pre-commit hooks still run for every split commit', async () => {
     });
     assert.equal(readFileSync(join(dir, '.git', 'hook-log'), 'utf-8').trim().split('\n').length, 2);
 
-    writeFileSync(hook, '#!/bin/sh\necho "lint failed" >&2\nexit 1\n');
+    writeFileSync(hook, '#!/bin/sh\necho "src/app.mjs:3:1 error unused var"\necho "husky - pre-commit script failed (code 1)" >&2\nexit 1\n');
     writeFileSync(join(dir, 'README.md'), '# c\n');
-    await assert.rejects(gitCommitGroups(dir, { groups: [{ message: 'c', relPaths: ['README.md'] }] }), /lint failed/);
+    await assert.rejects(gitCommitGroups(dir, { groups: [{ message: 'c', relPaths: ['README.md'] }] }), (err) => {
+      assert.match(err.message, /pre-commit script failed/);
+      assert.match(err.detail || '', /src\/app\.mjs:3:1 error unused var/);
+      assert.match(err.detail || '', /husky - pre-commit script failed/);
+      return true;
+    });
     const st = await getGitStatus(dir);
     assert.deepEqual(st.unstaged.map((f) => f.relPath), ['README.md'], 'a failed hook leaves changes untouched');
   } finally {

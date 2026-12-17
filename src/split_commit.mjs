@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buildGitError } from './shared.mjs';
 
 const MAX_HUNKS_PER_FILE = 60;
 
@@ -29,8 +30,7 @@ export function gitRun(root, args, { env = null, input = null, allowFail = false
     child.on('close', (code) => {
       clearTimeout(timer);
       if (code !== 0 && !allowFail) {
-        const msg = (stderr || stdout).trim().split('\n').slice(-3).join(' ') || `git ${args[0]} failed`;
-        const err = new Error(msg);
+        const err = buildGitError({ stdout, stderr, args, fallback: `git ${args[0]} failed`, takeLast: true });
         err.code = code;
         reject(err);
       } else resolvePromise({ stdout, stderr, code });
@@ -185,7 +185,9 @@ export async function commitGroupsViaTempIndex(root, status, normalizedGroups, h
         });
       } catch (err) {
         const doneNote = committed.length > 0 ? ` (${committed.length}/${normalizedGroups.length} committed before this error)` : '';
-        throw new Error(`Commit ${committed.length + 1} "${g.message.split('\n')[0]}": ${err.message}${doneNote}`);
+        const wrapped = new Error(`Commit ${committed.length + 1} "${g.message.split('\n')[0]}": ${err.message}${doneNote}`);
+        if (err.detail) wrapped.detail = `Commit ${committed.length + 1} "${g.message.split('\n')[0]}"${doneNote}\n\n${err.detail}`;
+        throw wrapped;
       }
     }
   } finally {
