@@ -5,6 +5,8 @@ import { esc } from '../highlight.mjs';
 import { ci } from './codicons.mjs';
 import { getPreviewKind, renderRichPreviewBody, shouldDefaultToPreview } from './rich_preview.mjs';
 import { focusGroup, groupOf, moveTab, relayoutWithTab, splitWithTab, tabsInGroup } from './editor_groups.mjs';
+import { wireSashDrag } from './sash_drag.mjs';
+import { wireTabBarKeys } from './focus_trap.mjs';
 
 const DRAG_TYPE = 'application/x-sidekick-tab';
 const CROSS_EDGE = 0.2; // same for a tab dragged across an existing split
@@ -172,13 +174,18 @@ export function createGroupView({
       activate(null, item.dataset.tabKey);
       closeTab(item.dataset.tabKey);
     };
+    wireTabBarKeys(bar, {
+      onActivate: (key) => activate(null, key),
+      onClose: (key) => {
+        activate(null, key);
+        closeTab(key);
+      },
+    });
   }
 
   function bindSash() {
-    sash.onpointerdown = (e) => {
-      e.preventDefault();
-      sash.setPointerCapture?.(e.pointerId);
-      const move = (ev) => {
+    wireSashDrag(sash, {
+      move: (ev) => {
         const r = wrap.getBoundingClientRect();
         const column = state.groups.dir === 'column';
         const size = column ? r.height : r.width;
@@ -186,17 +193,9 @@ export function createGroupView({
         const at = (column ? ev.clientY - r.top : ev.clientX - r.left) / size;
         state.groups.ratio = Math.max(0.2, Math.min(0.8, at));
         applyLayout();
-      };
-      const up = () => {
-        sash.removeEventListener('pointermove', move);
-        sash.removeEventListener('pointerup', up);
-        sash.removeEventListener('pointercancel', up);
-        onLayoutChange();
-      };
-      sash.addEventListener('pointermove', move);
-      sash.addEventListener('pointerup', up);
-      sash.addEventListener('pointercancel', up);
-    };
+      },
+      end: () => onLayoutChange(),
+    });
     sash.ondblclick = () => {
       state.groups.ratio = 0.5;
       applyLayout();
