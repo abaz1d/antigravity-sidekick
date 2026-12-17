@@ -795,6 +795,7 @@ export class TerminalManager {
       try {
         const msg = JSON.parse(raw.toString('utf-8'));
         if (msg.type === 'input' && typeof msg.data === 'string' && session.alive) {
+          session.lastActivityAt = Date.now();
           noteInput(session, msg.data);
           session.pty.write(msg.data);
           this._scheduleTitleCheck(session);
@@ -816,6 +817,7 @@ export class TerminalManager {
   }
 
   _appendOutput(session, data) {
+    session.lastActivityAt = Date.now();
     if (session.kind === 'local') {
       const nextCwd = extractOsc7Cwd(data);
       if (nextCwd) session.cwd = nextCwd;
@@ -995,12 +997,12 @@ export class TerminalManager {
     const slottedLive = slotted && slotted.kind === 'local' && slotted.alive ? slotted : null;
     // Asking for a live session by id is an attach, never a spawn, even with forceNew: a view that shows another
     // view's split pane sends both, and spawning there made every view add a PTY for the other's split.
-    const idTarget = kind === 'local' && sessionId ? this.sessions.get(sessionId) : null;
-    const idAttachable = Boolean(idTarget && idTarget.kind === 'local');
+    const idTarget = sessionId ? this.sessions.get(sessionId) : null;
+    const idAttachable = Boolean(idTarget && idTarget.kind === kind);
     if (attachOnly && sessionId && !idAttachable) {
       throw new Error(this.closedIds.has(sessionId) ? 'Terminal session was closed.' : 'Terminal session not found.');
     }
-    if (kind === 'local' && (slottedLive || idAttachable || !forceNew)) {
+    if ((kind === 'local' && (slottedLive || idAttachable || !forceNew)) || idAttachable) {
       let lookupRoot = projectRoot || '';
       if (!lookupRoot && cwd && existsSync(cwd)) {
         try {
@@ -1011,12 +1013,14 @@ export class TerminalManager {
       }
       if (!lookupRoot && !projectRoots?.length) lookupRoot = homedir();
       const byId = sessionId ? this.sessions.get(sessionId) : null;
-      const matchedById = Boolean(byId && byId.kind === 'local');
+      const matchedById = Boolean(byId && byId.kind === kind);
       const existing = slottedLive
         ? slottedLive
         : matchedById
           ? byId
-          : this.findLiveLocalSession(lookupRoot, projectRoots);
+          : kind === 'local'
+            ? this.findLiveLocalSession(lookupRoot, projectRoots)
+            : null;
       if (existing) {
         if (!matchedById && !slottedLive) {
           // Merge any new workspace roots from this conversation into the shared project session
@@ -1051,6 +1055,9 @@ export class TerminalManager {
           exitCode: existing.exitCode,
           reused: true,
           cursor: existing.nextSeq,
+          hostId: existing.hostId || null,
+          sshTarget: existing.sshTarget || '',
+          protocol: existing.protocol || 'ssh',
           sshState: existing.sshState,
           connLogs: existing.connLogs,
           sshError: existing.sshError,
@@ -1086,6 +1093,7 @@ export class TerminalManager {
     const connLogs = [];
     let sshTargetHost = '';
     let sshTargetPort = 22;
+    let sshTargetDisplay = '';
     let protocol = 'ssh';
     let hostSessionOpts = null;
     let integrated = false;
@@ -1132,6 +1140,7 @@ export class TerminalManager {
       if (host.source === 'ssh_config' && host.sshAlias && !host.sshAlias.startsWith('-')) {
         args = ['-o', 'ConnectTimeout=15', host.sshAlias];
         sessionTitle = sessionTitle || host.label || host.sshAlias;
+        sshTargetDisplay = host.hostname ? `${host.hostname}:${sshTargetPort}` : host.sshAlias;
       } else {
         const clean = validateHostFields(host);
         sshTargetHost = clean.hostname;
@@ -1165,6 +1174,7 @@ export class TerminalManager {
           if (clean.proxyJump) baseEnv.SIDEKICK_ASKPASS_REQUIRE_HOST_MATCH = '1';
         }
         const target = clean.username ? `${clean.username}@${clean.hostname}` : clean.hostname;
+        sshTargetDisplay = protocol === 'serial' ? clean.hostname : `${target}:${clean.port}`;
         args.push(target);
         sessionTitle = sessionTitle || clean.label;
 
@@ -1267,7 +1277,9 @@ export class TerminalManager {
       nextSeq: 0,
       clients: new Set(),
       createdAt: Date.now(),
+      lastActivityAt: Date.now(),
       hostId: host?.id || null,
+      sshTarget: sshTargetDisplay,
       sshState: kind === 'ssh' && protocol !== 'serial' ? 'connecting' : 'connected',
       sshError: null,
       connLogs,
@@ -1388,6 +1400,7 @@ export class TerminalManager {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error(this.closedIds.has(sessionId) ? 'Terminal session was closed.' : 'Terminal session not found.');
     if (!session.alive) throw new Error('Terminal session has exited.');
+    session.lastActivityAt = Date.now();
     noteInput(session, String(data));
     session.pty.write(String(data));
     this._scheduleTitleCheck(session);
@@ -1542,7 +1555,16 @@ export class TerminalManager {
       cursor: s.nextSeq,
       pid: s.pty?.pid || null,
       createdAt: s.createdAt || null,
-      ...(s.kind === 'ssh' ? { sshState: s.sshState, agentAccess: Boolean(s.agentAccess) } : {}),
+      lastActivityAt: s.lastActivityAt || s.createdAt || null,
+      attachedClients: s.clients.size,
+      ...(s.kind === 'ssh'
+        ? {
+            sshState: s.sshState,
+            agentAccess: Boolean(s.agentAccess),
+            hostId: s.hostId || null,
+            sshTarget: s.sshTarget || '',
+          }
+        : {}),
     }));
   }
 

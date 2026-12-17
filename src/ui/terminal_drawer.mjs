@@ -14,6 +14,7 @@ import { ci } from './codicons.mjs';
 import { VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import { attachShellIntegration } from './terminal_shell_integration.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
+import { createPanelVisibilitySync } from './motion.mjs';
 import {
   SIDEBAR_DEFAULT_WIDTH,
   clampSidebarWidth,
@@ -438,6 +439,8 @@ export function createTerminalController({
     el.appendChild(sash);
   }
 
+  const drawerVisibility = createPanelVisibilitySync({ hideMode: 'hidden', timeoutMs: 150 });
+
   function renderDrawerChrome() {
     const drawer = $('terminalDrawer');
     const sash = $('termSash');
@@ -448,7 +451,7 @@ export function createTerminalController({
     if (!drawer || !viewport) return;
 
     const rightDock = isRightDocked();
-    drawer.hidden = !termState.open;
+    drawerVisibility.sync(drawer, !termState.open);
     if (sash) {
       sash.hidden = !termState.open || termState.maximized;
       sash.setAttribute('aria-orientation', rightDock ? 'vertical' : 'horizontal');
@@ -530,7 +533,7 @@ export function createTerminalController({
     }
 
     // Render VS Code / Antigravity right-side terminal tree (groups + split connectors)
-    if (sidebarEl) {
+    if (sidebarEl && (termState.open || !sidebarEl.hasChildNodes())) {
       const rows = [];
       for (const g of termState.groups) {
         const splitLen = g.panes.length;
@@ -572,7 +575,7 @@ export function createTerminalController({
     }
 
     // Narrow viewports / collapsed sidebar: one dropdown button for the active terminal
-    if (compactEl) {
+    if (compactEl && (termState.open || !compactEl.hasChildNodes())) {
       const activeSession = findSessionAndGroup(termState.activeSessionId)?.session || null;
       const total = allSessions().length;
       const label = activeSession ? terminalLabel(activeSession) : 'Terminal';
@@ -1292,7 +1295,7 @@ export function createTerminalController({
   function closeSession(sessionId) {
     if (!findSessionAndGroup(sessionId)) return;
     detachClientPane(sessionId);
-    callTool('sidekick_term_io', { action: 'close', sessionId }).catch(() => {});
+    return callTool('sidekick_term_io', { action: 'close', sessionId }).catch(() => {});
   }
 
   async function recoverMissingSession(session, { pendingInput = '' } = {}) {
@@ -2472,6 +2475,7 @@ export function createTerminalController({
   }
 
   function disposeAll() {
+    drawerVisibility.cancel($('terminalDrawer'));
     closeListMenu();
     if (fitFrame) {
       cancelAnimationFrame(fitFrame);
