@@ -254,23 +254,28 @@ Users can switch between all **12 workbench presets** via **Settings -> Appearan
 
 ## Layout
 
-Sidekick operates inside a full-bleed `100% × 100%` viewport shell (`overflow: hidden`) supporting three selectable layout presets (`workbenchLayout`: `classic`, `compact`, `focus`) alongside configurable dock edges (`sidebarSide`: `right` / `left`; `terminalPosition`: `bottom` / `right`):
+Sidekick operates inside a full-bleed `100% × 100%` viewport shell (`overflow: hidden`) supporting three selectable layout presets (`workbenchLayout`: `classic`, `compact`, `focus`), three **Sidebar Behavior** modes (`sidebarMode`: `auto`, `docked`, `overlay`), and configurable dock edges (`sidebarSide`: `right` / `left`; `terminalPosition`: `bottom` / `right`):
 
 1. **Classic IDE (`classic`, Default):** Traditional `46px` vertical Activity Rail docked alongside `.sidebar` and `.editor-pane`.
 2. **Compact Top-Rail (`compact`):** Moves navigation from the vertical `46px` right rail into a horizontal `34px` Top Strip directly above `.workbench-content`, reclaiming `46px` of horizontal space and exposing a recessed Quick Open trigger (`⌘P`), Layout switcher (`codicon-split-horizontal`), Folder switcher, and Settings.
 3. **Focus Drawer (`focus`):** Keeps the `34px` Top Strip and expands `.editor-pane` to `100%` width while floating `.sidebar` as a `280px` (`z-index: 25`) slide-over drawer over a dismissible translucent backdrop (`Escape` or click outside closes).
 
+**Sidebar Behavior (`sidebarMode`):**
+- **`auto` (`Auto — Overlay When Narrow`, Default):** Renders docked side-by-side on wide panels (`>= 560px`, unless `focus` layout is active) and automatically promotes `.sidebar` to a floating slide-over overlay drawer (`data-sidebar-overlay="1"`) when the viewport narrows below `560px`.
+- **`docked` (`Docked — Non-Overlay`):** Keeps `.sidebar` non-overlay at all widths (side-by-side on wide, view-swapping narrow split below `560px` with `←` back navigation).
+- **`overlay` (`Overlay — Slide-Over Drawer`):** Always floats `.sidebar` over a `100%`-width editor canvas regardless of viewport width.
+
 Within `.workbench-content`, the structural bands are:
 1. **Main Editor / Preview Pane** (`flex: 1`, `min-width: 0`): Stacked `.editor-title` (`36px` height), `.breadcrumb-bar` (`26px` height), flexible `.viewer-body` (or centered `.empty-state` liner-note studio card max-width `420px`), resize sash (`.sash-h`), and `.terminal-drawer` (bottom dock `260px` default or right dock `340px` beside the editor with `36px`-aligned header on `>= 640px`).
-2. **Vertical Resize Sash** (`4px` hit target, `1px` hairline center rule expanding to `2px` cobalt on hover/drag; suppressed in `focus` overlay mode).
-3. **Primary Sidebar** (`280px` default, `200px` min, `min(560px, calc(100% - 240px))` max; dockable `right` or `left`): `36px` uppercase `.sidebar-header` above scrollable tree/list views with `26px` default (or `22px` compact) row height.
+2. **Vertical Resize Sash** (`4px` hit target normally, `6px` along the drawer edge when `data-sidebar-overlay="1"`, `1px` hairline center rule expanding to `2px` cobalt on hover/drag; remains active for both docked and open overlay drawers, hiding only in `docked` narrow `< 560px`).
+3. **Primary Sidebar** (`280px` default, `200px` min, `min(560px, calc(100% - 240px))` max; dockable `right` or `left`, or floating `min(280px, calc(100% - 28px))` overlay below `560px`): `36px` uppercase `.sidebar-header` above scrollable tree/list views with `26px` default (or `22px` compact) row height.
 4. **Navigation Bar** (`34px` Top Strip in `compact`/`focus`; `46px` side rail in `classic`) and **Bottom Status Bar** (`26px` high).
 
 Responsive adaptation handles narrow right-side panel widths:
 - Below `720px`: Dual-pane SFTP splits stack vertically.
 - Below `640px` (or `@container (max-width: 480px)`): Terminal list sidebar hides in favor of compact inline header tabs.
 - Below `600px`: WireGuard key-value detail rows collapse from 3 columns to single-column stacked pairs.
-- Below `560px` (Narrow Aux Pane mode): Vertical resize sash hides and the shell toggles cleanly between Sidebar view and Main Viewer while keeping the bottom Terminal Drawer accessible.
+- Below `560px` (`is-narrow`): Vertical resize sash hides; in `auto` (and `overlay`) `.sidebar` floats as a slide-over overlay over `.editor-pane` (auto-collapsing when opening files), while in `docked` the shell toggles cleanly between non-overlay Sidebar view and Main Viewer.
 - Below `480px`: Toast notifications stretch full width (`12px` inset) and secondary status bar labels hide to keep branch, refresh, and VPN telemetry unclipped.
 
 ### Named Rules
