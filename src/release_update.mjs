@@ -28,9 +28,34 @@ export function expectedChecksum(sums, asset) {
 async function download(fetchFn, url) {
   const res = await fetchFn(url, { redirect: 'follow', signal: AbortSignal.timeout(90_000) });
   if (!res.ok) throw new Error(`Download failed (HTTP ${res.status}): ${url}`);
-  const data = Buffer.from(await res.arrayBuffer());
-  if (data.length > MAX_BYTES) throw new Error('Release download is unexpectedly large.');
-  return data;
+  const cl = Number(res.headers?.get?.('content-length'));
+  if (Number.isFinite(cl) && cl > MAX_BYTES) {
+    res.body?.cancel?.().catch(() => {});
+    throw new Error('Release download is unexpectedly large.');
+  }
+  if (!res.body?.getReader) {
+    const data = Buffer.from(await res.arrayBuffer());
+    if (data.length > MAX_BYTES) throw new Error('Release download is unexpectedly large.');
+    return data;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Release download is unexpectedly large.');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+  return Buffer.concat(chunks, total);
 }
 
 /** Replaces each top-level entry, putting every old one back if any step fails. */
