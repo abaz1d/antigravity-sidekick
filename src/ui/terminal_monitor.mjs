@@ -493,11 +493,11 @@ export function createTerminalMonitorController({
               : ''
           }
           <div class="tm-toolbar">
-            <div class="tm-filter-group" role="tablist" aria-label="Filter terminal sessions">
+            <div class="api-seg-group" role="group" aria-label="Filter terminal sessions">
               ${filters
                 .map(
                   ([key, label]) =>
-                    `<button type="button" class="btn-sm ${monState.filter === key ? 'primary' : 'secondary'}" data-tm-filter="${key}" role="tab" aria-selected="${monState.filter === key ? 'true' : 'false'}">${esc(label)}</button>`,
+                    `<button type="button" class="api-seg-btn ${monState.filter === key ? 'active' : ''}" data-tm-filter="${key}" aria-pressed=""${monState.filter === key ? 'true' : 'false'}">${esc(label)}</button>`,
                 )
                 .join('')}
             </div>

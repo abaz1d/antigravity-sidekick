@@ -249,9 +249,9 @@ export function createMongoView(deps) {
         const inline = renderInlineHtml(c, d.name, null);
         let children = '';
         if (open) {
-          if (d.loading) children = '<div class="db-tree-msg db-tree-indent">Loading collections…</div>';
-          else if (d.error) children = `<div class="db-tree-msg db-tree-indent db-err-text">${esc(d.error)}</div>`;
-          else if (!colls.length) children = `<div class="db-tree-msg db-tree-indent">${filter ? 'No match.' : 'No collections.'} <button type="button" class="db-link-btn" data-mongo-add-coll="${esc(c.id)}" data-mongo-dbname="${esc(d.name)}">Create one</button></div>`;
+          if (d.loading) children = '<div class="db-tree-msg" style="--depth:2">Loading collections…</div>';
+          else if (d.error) children = `<div class="db-tree-msg db-err-text" style="--depth:2">${esc(d.error)}</div>`;
+          else if (!colls.length) children = `<div class="db-tree-msg" style="--depth:2">${filter ? 'No match.' : 'No collections.'} <button type="button" class="db-link-btn" data-mongo-add-coll="${esc(c.id)}" data-mongo-dbname="${esc(d.name)}">Create one</button></div>`;
           else {
             children = colls
               .map((t) => {
@@ -259,7 +259,7 @@ export function createMongoView(deps) {
                 const sel = dbState.selectedTableKey === key ? 'selected' : '';
                 const icon = t.type === 'view' ? DB_ICONS.view : DB_ICONS.table;
                 return `
-                  <button type="button" class="tree-row db-table-row db-tree-indent ${sel}" data-db-open-table="${esc(c.id)}" data-db-schema="${esc(t.schema)}" data-db-table="${esc(t.name)}" data-db-kind="${esc(t.type)}" title="${esc(t.schema)}.${esc(t.name)}${t.type !== 'collection' ? ` (${esc(t.type)})` : ''}">
+                  <button type="button" class="tree-row sk-row is-leaf db-table-row ${sel}" style="--depth:2" data-db-open-table="${esc(c.id)}" data-db-schema="${esc(t.schema)}" data-db-table="${esc(t.name)}" data-db-kind="${esc(t.type)}" title="${esc(t.schema)}.${esc(t.name)}${t.type !== 'collection' ? ` (${esc(t.type)})` : ''}">
                     <span class="tree-icon">${icon}</span>
                     <span class="tree-name">${esc(t.name)}</span>
                     ${t.type === 'view' ? '<span class="host-meta-tag">VIEW</span>' : t.type === 'timeseries' ? '<span class="host-meta-tag">TS</span>' : t.approxRows != null ? `<span class="db-row-hint">${esc(formatApproxRows(t.approxRows))}</span>` : ''}
@@ -271,7 +271,7 @@ export function createMongoView(deps) {
         }
         return `
           <div class="db-mongo-db">
-            <div class="tree-row db-mongo-db-row" data-mongo-db="${esc(d.name)}" data-mongo-conn="${esc(c.id)}" title="${esc(d.name)}${d.sizeOnDisk ? ` · ${esc(formatBytes(d.sizeOnDisk))}` : ''}">
+            <div class="tree-row sk-row db-mongo-db-row" style="--depth:1" data-mongo-db="${esc(d.name)}" data-mongo-conn="${esc(c.id)}" title="${esc(d.name)}${d.sizeOnDisk ? ` · ${esc(formatBytes(d.sizeOnDisk))}` : ''}">
               <button type="button" class="db-mongo-db-main" data-mongo-db-toggle="${esc(c.id)}" data-mongo-dbname="${esc(d.name)}" aria-expanded="${open}">
                 <span class="tree-chevron">${open ? ICONS.chevronDown : ICONS.chevronRight}</span>
                 <span class="tree-icon">${DB_ICONS.database}</span>

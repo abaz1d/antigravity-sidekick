@@ -2860,10 +2860,10 @@ export function createApiController({
             : 'Disconnected';
       responseHtml = `
         <div class="api-res-head">
-          <div class="api-subtabs" role="tablist">
-            <button type="button" class="api-subtab ${wsState.filterDir === 'all' ? 'active' : ''}" data-ws-dir="all" role="tab" aria-selected="${wsState.filterDir === 'all'}">All</button>
-            <button type="button" class="api-subtab ${wsState.filterDir === 'in' ? 'active' : ''}" data-ws-dir="in" role="tab" aria-selected="${wsState.filterDir === 'in'}">Received</button>
-            <button type="button" class="api-subtab ${wsState.filterDir === 'out' ? 'active' : ''}" data-ws-dir="out" role="tab" aria-selected="${wsState.filterDir === 'out'}">Sent</button>
+          <div class="api-seg-group" role="group" aria-label="Filter messages">
+            <button type="button" class="api-seg-btn ${wsState.filterDir === 'all' ? 'active' : ''}" data-ws-dir="all" aria-pressed="${wsState.filterDir === 'all'}">All</button>
+            <button type="button" class="api-seg-btn ${wsState.filterDir === 'in' ? 'active' : ''}" data-ws-dir="in" aria-pressed="${wsState.filterDir === 'in'}">Received</button>
+            <button type="button" class="api-seg-btn ${wsState.filterDir === 'out' ? 'active' : ''}" data-ws-dir="out" aria-pressed="${wsState.filterDir === 'out'}">Sent</button>
           </div>
           <div class="api-res-meta">
             <span id="apiWsStatusPill" class="api-status-pill ${stCls}">${stLabel}</span>

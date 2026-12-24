@@ -6873,10 +6873,6 @@ textarea {
   font-size: 11px;
 }
 
-.db-col-peek.is-indent {
-  padding-left: 50px;
-}
-
 .db-col-peek.is-err {
   color: var(--sk-error-fg);
 }
@@ -8194,21 +8190,6 @@ select.db-field-input {
   color: var(--sk-folder);
 }
 
-.db-redis-ns-count {
-  margin-left: auto;
-  padding: 0 5px;
-  min-width: 18px;
-  height: 15px;
-  line-height: 15px;
-  border-radius: 6px;
-  background: var(--sk-button-secondary-bg);
-  color: var(--sk-text-muted);
-  font-family: var(--sk-font-mono);
-  font-size: 11px;
-  text-align: center;
-  flex-shrink: 0;
-}
-
 .db-redis-key-row {
   gap: 6px;
 }
@@ -9028,11 +9009,6 @@ select.db-field-input {
   white-space: nowrap;
 }
 
-.svc-group-count {
-  font-weight: 400;
-  color: var(--sk-text-muted);
-}
-
 .svc-group-running {
   font-weight: 400;
   color: var(--sk-git-added);
@@ -9334,6 +9310,13 @@ select.db-field-input {
   padding: 0;
 }
 
+.svc-subtabs {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+
 .svc-scope-row {
   display: flex;
   align-items: center;
@@ -9341,48 +9324,10 @@ select.db-field-input {
   gap: 6px;
 }
 
-.svc-scope-pills {
-  flex: 1;
-  min-width: 0;
-  display: inline-flex;
-  background: var(--sk-editor-bg);
-  border: 1px solid var(--sk-border);
-  border-radius: 4px;
-  padding: 2px;
-  gap: 2px;
-}
-
-.svc-scope-btn {
-  flex: 1 0 auto;
-  min-width: 0;
-  height: 22px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--sk-text-muted);
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  cursor: pointer;
-}
-
-.svc-scope-btn:hover {
-  color: var(--sk-text-bright);
-  background: var(--sk-hover);
-}
-
-.svc-scope-btn.active {
-  background: var(--sk-badge-bg);
-  color: var(--sk-badge-fg);
-}
-
 .svc-wb-launch {
   flex-shrink: 0;
-  height: 26px;
+  height: 24px;
+  margin-bottom: 4px;
   padding: 0 8px;
   font-size: 11px;
   display: inline-flex;
@@ -9393,15 +9338,6 @@ select.db-field-input {
 .svc-row {
   cursor: pointer;
   padding-left: 14px;
-}
-
-.svc-row.svc-nested {
-  padding-left: 26px;
-  background: color-mix(in srgb, var(--sk-editor-bg) 35%, transparent);
-}
-
-.svc-row.svc-nested .svc-strip {
-  left: 14px;
 }
 
 .svc-strip {
@@ -12797,9 +12733,6 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .db-table-confirm {
   margin: 4px 8px;
 }
-.db-tree-indent {
-  padding-left: 48px !important;
-}
 .db-redis-db-btn {
   display: inline-flex;
   align-items: center;
@@ -14739,13 +14672,6 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   gap: 8px;
 }
 
-.tm-filter-group {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
 .tm-search {
   height: 26px;
   min-width: 190px;
@@ -14978,7 +14904,9 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   background: var(--sk-editor-bg);
 }
 
-.api-seg-group {
+/* The one segmented control: filters and display modes. View switches use underlined tabs (DESIGN.md). */
+.api-seg-group,
+.db-redis-seg {
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--sk-border-strong);
@@ -14988,7 +14916,8 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   flex-shrink: 0;
 }
 
-.api-seg-btn {
+.api-seg-btn,
+.db-redis-seg-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -15001,16 +14930,19 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   cursor: pointer;
 }
 
-.api-seg-btn:last-child {
+.api-seg-btn:last-child,
+.db-redis-seg-btn:last-child {
   border-right: 0;
 }
 
-.api-seg-btn:hover {
+.api-seg-btn:hover,
+.db-redis-seg-btn:hover:not(:disabled) {
   color: var(--sk-text-bright);
   background: var(--sk-hover);
 }
 
-.api-seg-btn.active {
+.api-seg-btn.active,
+.db-redis-seg-btn.is-active {
   background: var(--sk-selected);
   color: var(--sk-text-bright);
 }

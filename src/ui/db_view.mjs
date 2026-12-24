@@ -2982,9 +2982,8 @@ export function createDbController({
       const sel = dbState.selectedTableKey === key ? 'selected' : '';
       const meta = redisTypeMeta(item.type);
       const ttlShort = formatRedisTtlShort(item.ttl);
-      const padLeft = 22 + depth * 12;
       return `
-        <button type="button" class="tree-row db-table-row db-redis-key-row ${sel}" style="padding-left:${padLeft}px" data-db-open-table="${esc(c.id)}" data-db-schema="${esc(item.schema || `db${dbIdx}`)}" data-db-table="${esc(item.name)}" title="${esc(item.name)} (${meta.label}${item.ttl != null ? ` · TTL ${formatRedisTtl(item.ttl)}` : ''})">
+        <button type="button" class="tree-row sk-row is-leaf db-table-row db-redis-key-row ${sel}" style="--depth:${depth + 1}" data-db-open-table="${esc(c.id)}" data-db-schema="${esc(item.schema || `db${dbIdx}`)}" data-db-table="${esc(item.name)}" title="${esc(item.name)} (${meta.label}${item.ttl != null ? ` · TTL ${formatRedisTtl(item.ttl)}` : ''})">
           <span class="db-redis-type is-${meta.cls}">${meta.short}</span>
           <span class="tree-name">${esc(labelText)}</span>
           ${ttlShort ? `<span class="db-row-hint">${esc(ttlShort)}</span>` : ''}
@@ -3002,13 +3001,12 @@ export function createDbController({
         for (const folder of folders) {
           const nsKey = `${c.id}:${folder.path}`;
           const expanded = Boolean(filterVal) || dbState.expandedRedisNamespaces.has(nsKey);
-          const padLeft = 20 + depth * 12;
           html += `
-            <button type="button" class="tree-row db-redis-ns-row" style="padding-left:${padLeft}px" data-db-redis-ns="${esc(nsKey)}" aria-expanded="${expanded}" title="${esc(folder.path)}:* (${folder.count})">
+            <button type="button" class="tree-row sk-row db-redis-ns-row" style="--depth:${depth + 1}" data-db-redis-ns="${esc(nsKey)}" aria-expanded="${expanded}" title="${esc(folder.path)}:* (${folder.count})">
               <span class="tree-chevron">${expanded ? ICONS.chevronDown : ICONS.chevronRight}</span>
               <span class="tree-icon db-redis-ns-icon">${folderIconFor(folder.segment)}</span>
               <span class="tree-name">${esc(folder.segment)}</span>
-              <span class="db-redis-ns-count">${folder.count}</span>
+              <span class="sk-row-count">${folder.count}</span>
             </button>`;
           if (expanded) {
             html += renderNode(folder, depth + 1);
@@ -4105,6 +4103,7 @@ export function createDbController({
   }
 
   function renderPgTableRowHtml(c, t, { database = '', indent = false } = {}) {
+    const depth = indent ? 2 : 1; // under a database row, or straight under the connection
     const key = tableSelectionKey(c.id, t.schema, t.name, database);
     const sel = dbState.selectedTableKey === key ? 'selected' : '';
     const isPinned = dbState.pinnedTables.has(key);
@@ -4123,14 +4122,14 @@ export function createDbController({
     let peekHtml = '';
     if (canPeek && isPeeked) {
       if (dbState.peekLoading.has(key)) {
-        peekHtml = `<div class="db-col-peek ${indent ? 'is-indent' : ''}">Loading columns…</div>`;
+        peekHtml = `<div class="db-col-peek" style="--depth:${depth}">Loading columns…</div>`;
       } else {
         const pd = dbState.peekData.get(key);
         if (pd?.error) {
-          peekHtml = `<div class="db-col-peek is-err ${indent ? 'is-indent' : ''}">${esc(pd.error)}</div>`;
+          peekHtml = `<div class="db-col-peek is-err" style="--depth:${depth}">${esc(pd.error)}</div>`;
         } else {
           const cols = pd?.columns || [];
-          peekHtml = `<div class="db-col-peek ${indent ? 'is-indent' : ''}">${
+          peekHtml = `<div class="db-col-peek" style="--depth:${depth}">${
             cols.length
               ? cols
                   .slice(0, 18)
@@ -4208,15 +4207,15 @@ export function createDbController({
         const count = d.loaded === false ? (d.canConnect === false ? 'locked' : '') : `${dbTables.length}`;
         let children = '';
         if (open) {
-          if (d.loading) children = '<div class="db-tree-msg db-tree-indent">Loading tables…</div>';
+          if (d.loading) children = '<div class="db-tree-msg" style="--depth:2">Loading tables…</div>';
           else if (d.error) {
             children = `
-              <div class="db-tree-msg db-tree-indent db-err-text">
+              <div class="db-tree-msg db-err-text" style="--depth:2">
                 <span>${esc(d.error)}</span>
                 <button type="button" class="db-link-btn" data-pg-db-retry="${esc(c.id)}" data-pg-dbname="${esc(d.name)}">Retry</button>
               </div>`;
           } else if (!filtered.length) {
-            children = `<div class="db-tree-msg db-tree-indent">${filterVal ? 'No matching tables.' : 'No tables found.'}</div>`;
+            children = `<div class="db-tree-msg" style="--depth:2">${filterVal ? 'No matching tables.' : 'No tables found.'}</div>`;
           } else {
             children = sortTablesWithPins(c.id, filtered, d.name)
               .map((t) => renderPgTableRowHtml(c, t, { database: d.name, indent: true }))
