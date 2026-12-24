@@ -7,7 +7,7 @@ import { isIP } from 'node:net';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findOnPath, isKeychainAvailable, realPath as realpathSync } from './shared.mjs';
+import { findOnPath, isKeychainAvailable, realPath as realpathSync, shQuote as shellQuote } from './shared.mjs';
 import { expandTilde, filterSshOptions, hostOptionArgs, KEYCHAIN_SERVICE, validateHostFields } from './ssh_hosts.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -132,11 +132,6 @@ function sessionMatchesRoots(session, targetRoots, targetContainer) {
     }
   }
   return Boolean(targetContainer && session.containerKey && session.containerKey === targetContainer);
-}
-
-/** Single-quotes a value for the shell-like word splitting mosh applies to --ssh. */
-function shellQuote(value) {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
 function safeLogName(label) {

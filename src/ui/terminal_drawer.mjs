@@ -575,9 +575,9 @@ export function createTerminalController({
     }
 
     // Narrow viewports / collapsed sidebar: one dropdown button for the active terminal
+    const total = allSessions().length;
     if (compactEl && (termState.open || !compactEl.hasChildNodes())) {
       const activeSession = findSessionAndGroup(termState.activeSessionId)?.session || null;
-      const total = allSessions().length;
       const label = activeSession ? terminalLabel(activeSession) : 'Terminal';
       compactEl.innerHTML = total
         ? `
@@ -594,6 +594,8 @@ export function createTerminalController({
         if (toggleBtn) openListMenu(toggleBtn);
         else closeListMenu();
       }
+    } else if (listMenuOpen && (!termState.open || total === 0)) {
+      closeListMenu();
     }
 
     // Manage honest empty state when drawer has no sessions

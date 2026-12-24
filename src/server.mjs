@@ -5289,7 +5289,7 @@ export function createSidekickServer(
             protocolLabel: t.protocolLabel || 'WireGuard',
             state: t.state,
             status: t.status,
-            endpoint: t.endpoint || t.openvpn?.remotes?.[0] || '',
+            endpoint: t.endpoint || t.peers?.[0]?.endpoint || t.openvpn?.remotes?.[0] || '',
           })),
           staleDns: snap.staleDns || [],
           dns,
@@ -5330,9 +5330,10 @@ export function createSidekickServer(
             index,
             type: r.type,
             bindAddress: r.bindAddress || '127.0.0.1',
-            localPort: r.localPort,
-            remoteHost: r.remoteHost || '',
-            remotePort: r.remotePort || null,
+            bindPort: r.bindPort,
+            destHost: r.destHost || '',
+            destPort: r.destPort || null,
+            label: r.label || '',
           })),
         }));
         return modelResult(
