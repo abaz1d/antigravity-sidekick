@@ -25,7 +25,7 @@ export function isReadOnlyCommand(command) {
   const [name, ...args] = cmd.trim().split(/ +/);
   if (name === 'echo') return /^(?:[^'"]|'[^']*'|"[^"]*")*$/.test(cmd);
   if (/['"]/.test(cmd)) return false; // quotes would hide a flag from the checks below
-  if (name === 'ls') return true;
+  if (name === 'ls') return true; // ls cannot execute anything, so globs like `ls src/*.js` are safe
   if (/[*?[\]]/.test(cmd)) return false; // a glob can expand into an option
   if (name === 'pwd' || name === 'whoami') return args.length === 0;
   if (name === 'which') return args.length > 0 && args.every((a) => /^[\w.+-]+$/.test(a));

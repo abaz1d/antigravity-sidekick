@@ -1813,7 +1813,6 @@ export class TunnelStore {
           rmSync(tmpDir, { recursive: true, force: true });
         }, 2500);
         healthTimer.unref?.();
-        checkDaemonHealth();
       }
       const afterStart = await this.getSnapshot();
       return {

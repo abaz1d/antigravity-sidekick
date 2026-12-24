@@ -184,8 +184,15 @@ test('a .xlsx with officeRawUrl is rendered offline in-process, switches sheets,
       },
     };
 
+    const waitForText = async (pattern, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline && !pattern.test(body.textContent)) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+
     renderRichPreviewBody(tab, body, { openWithSystemApp: (p) => opened.push(p) });
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForText(/Sheet 1\/2/);
 
     assert.deepEqual(fetched, ['http://127.0.0.1:1/office-raw?x=1']);
     assert.match(body.textContent, /Excel workbook/);
@@ -199,7 +206,7 @@ test('a .xlsx with officeRawUrl is rendered offline in-process, switches sheets,
     const sheetBtns = body.querySelectorAll('.rich-xlsx-sheets button');
     assert.equal(sheetBtns.length, 2);
     sheetBtns[1].click();
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForText(/Sheet 2\/2/);
     assert.match(body.textContent, /Sheet 2\/2/);
     assert.match(body.textContent, /Total Bugs/);
 

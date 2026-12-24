@@ -1,6 +1,7 @@
 // MongoDB support for the Database Monitor: a small mongosh-style parser (no eval), URI helpers and a command
 // executor. The `mongodb` driver is only imported when a MongoDB connection is actually used.
 
+import { randomBytes } from 'node:crypto';
 import { dbLimits } from './db_limits.mjs';
 
 const MAX_DOC_BYTES = 200 * 1024;
@@ -312,7 +313,11 @@ function toEjson(node) {
       return { $regularExpression: { pattern: node.v.pattern, options: node.v.flags.split('').sort().join('') } };
     case 'object': {
       const o = {};
-      for (const [k, v] of node.props) o[k] = toEjson(v);
+      for (const [k, v] of node.props) {
+        const val = toEjson(v);
+        if (k === '__proto__') Object.defineProperty(o, k, { value: val, enumerable: true, configurable: true, writable: true });
+        else o[k] = val;
+      }
       return o;
     }
     case 'array':
@@ -384,10 +389,10 @@ function toEjson(node) {
   }
 }
 
-let oidCounter = Math.floor(Math.random() * 0xffffff);
+let oidCounter = randomBytes(3).readUIntBE(0, 3);
 function newObjectIdHex() {
   const ts = Math.floor(Date.now() / 1000).toString(16).padStart(8, '0');
-  const rnd = Array.from({ length: 5 }, () => Math.floor(Math.random() * 256).toString(16).padStart(2, '0')).join('');
+  const rnd = randomBytes(5).toString('hex');
   oidCounter = (oidCounter + 1) % 0xffffff;
   return `${ts}${rnd}${oidCounter.toString(16).padStart(6, '0')}`;
 }
