@@ -6032,6 +6032,10 @@ textarea {
   flex-shrink: 0;
 }
 
+.api-res-head > .api-seg-group {
+  margin: 4px 0 4px 8px;
+}
+
 .api-res-head .api-subtabs {
   border-bottom: 0;
 }

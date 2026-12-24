@@ -4,6 +4,7 @@ import { ci } from './codicons.mjs';
 import { folderIconFor } from './file_icons.mjs';
 import { resolveApiLimits } from '../api_limits.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
+import { copyTextReliable } from './terminal_copy.mjs';
 
 const API_ICONS = {
   importIcon: ci('sign-in'),
@@ -387,6 +388,10 @@ export function createApiController({
   revealSidebar,
   getSettings,
 }) {
+  const copyAndToast = async (text, okMessage) => {
+    if (await copyTextReliable(text)) showToast(okMessage);
+    else showToast('Copy failed', 'error');
+  };
   const readPref = (k, fallback) => {
     try {
       const v = localStorage.getItem(k);
@@ -1095,16 +1100,8 @@ export function createApiController({
 
       let renderedReqs = 0;
       const MAX_FILTER_ROWS = 200;
-      // Indent guides like the SSH host tree: one line per ancestor level, under that folder's chevron
-      // (folder rows indent 12px per level and start 8px in; the chevron is ~16px wide)
-      const apiGuidesHtml = (count) => {
-        let html = '';
-        for (let i = 0; i < count; i++) {
-          html += `<span class="tree-guide" style="left:${16 + i * 12}px" aria-hidden="true"></span>`;
-        }
-        return html;
-      };
-      const renderReqRow = (item, padPx, guideDepth, { showPinSection = false } = {}) => {
+      // Indentation and guides come from --depth (src/ui/tree.css)
+      const renderReqRow = (item, depth, { showPinSection = false } = {}) => {
         const isPinned = apiState.pinnedPaths.has(item.relPath);
         const lastSt = lastStatusForRequest(item);
         const stDotCls =
@@ -1118,8 +1115,7 @@ export function createApiController({
                   ? 'warn'
                   : '';
         return `
-          <div class="api-req-row${isPinned && !showPinSection ? ' is-pinned' : ''}" role="button" tabindex="0" data-api-open="${esc(item.relPath)}" style="padding-left:${padPx}px" title="${esc(item.method)} ${esc(item.url)} (${esc(item.relPath)})">
-            ${guideDepth > 0 ? apiGuidesHtml(guideDepth) : ''}
+          <div class="api-req-row sk-row is-leaf${isPinned && !showPinSection ? ' is-pinned' : ''}" role="button" tabindex="0" data-api-open="${esc(item.relPath)}" style="--depth:${depth}" title="${esc(item.method)} ${esc(item.url)} (${esc(item.relPath)})">
             <span class="api-method-tag ${methodClass(item.method)}">${esc(shortMethod(item.method))}</span>
             <span class="tree-name">${esc(item.name)}</span>
             ${stDotCls ? `<span class="api-req-dot ${stDotCls}" title="Last status: ${esc(String(lastSt))}"></span>` : ''}
@@ -1144,7 +1140,7 @@ export function createApiController({
         `);
         if (pOpen) {
           for (const item of pinnedItems) {
-            parts.push(renderReqRow(item, 12, 0, { showPinSection: true }));
+            parts.push(renderReqRow(item, 0, { showPinSection: true }));
           }
         }
       }
@@ -1152,15 +1148,13 @@ export function createApiController({
       const renderTreeNode = (node, depth) => {
         for (const child of node.children.values()) {
           const isOpen = q ? true : apiState.expandedPaths.has(child.path);
-          const pad = 8 + depth * 12;
           const linkedId = depth === 0 ? linkedByRootName.get(child.name) || '' : '';
           parts.push(`
-            <div class="api-folder-row${depth === 0 ? ' is-root' : ''}" role="button" tabindex="0" data-api-group="${esc(child.path)}" style="padding-left:${pad}px" title="${esc(child.path)}">
-              ${apiGuidesHtml(depth)}
+            <div class="api-folder-row sk-row${depth === 0 ? ' is-root' : ''}" role="button" tabindex="0" data-api-group="${esc(child.path)}" style="--depth:${depth}" title="${esc(child.path)}">
               <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
               <span class="tree-icon api-folder-icon">${folderIconFor(child.name)}</span>
               <span class="tree-name">${esc(child.name)}</span>
-              <span class="sk-count-badge">${child.count}</span>
+              <span class="sk-row-count">${child.count}</span>
               ${(() => {
                 const btns =
                   (child.count > 0
@@ -1178,7 +1172,7 @@ export function createApiController({
             for (const item of child.items) {
               if (q && renderedReqs >= MAX_FILTER_ROWS) break;
               renderedReqs++;
-              parts.push(renderReqRow(item, pad + 14, depth + 1));
+              parts.push(renderReqRow(item, depth + 1));
             }
           }
           if (q && renderedReqs >= MAX_FILTER_ROWS) break;
@@ -1215,7 +1209,7 @@ export function createApiController({
                   ? 'err'
                   : 'warn';
           parts.push(`
-            <button type="button" class="api-req-row" data-api-hist="${i}" title="${esc(h.method)} ${esc(h.url)}">
+            <button type="button" class="api-req-row sk-row is-leaf" data-api-hist="${i}" title="${esc(h.method)} ${esc(h.url)}">
               <span class="api-method-tag ${methodClass(h.method)}">${esc(shortMethod(h.method))}</span>
               <span class="tree-name">${esc(h.name || h.url)}</span>
               <span class="api-hist-status ${stCls}">${h.status || 'ERR'}</span>
@@ -1990,8 +1984,7 @@ export function createApiController({
         const uid = Number(copyBtn.dataset.wsCopy);
         const ev = wsState.events.find((x) => x._uid === uid);
         if (ev) {
-          await navigator.clipboard.writeText(String(ev.data ?? '')).catch(() => {});
-          showToast('Copied message');
+          await copyAndToast(String(ev.data ?? ''), 'Copied message');
         }
         return;
       }
@@ -3288,8 +3281,7 @@ export function createApiController({
     if (copySnip) {
       copySnip.onclick = async () => {
         const txt = generateCodeSnippet(apiState.codeLang, req, varsMap);
-        await navigator.clipboard.writeText(txt).catch(() => {});
-        showToast(`Copied ${apiState.codeLang} snippet`);
+        await copyAndToast(txt, `Copied ${apiState.codeLang} snippet`);
       };
     }
     body.querySelectorAll('[data-insp-var]').forEach((btn) => {
@@ -3401,8 +3393,7 @@ export function createApiController({
         try {
           const res = await callTool('sidekick_api', { action: 'to_curl', request: req });
           if (res?.curl) {
-            await navigator.clipboard.writeText(res.curl).catch(() => {});
-            showToast('Copied cURL command');
+            await copyAndToast(res.curl, 'Copied cURL command');
           }
         } catch (err) {
           showToast(err.message, 'error');
@@ -3768,8 +3759,7 @@ export function createApiController({
         }
         const cp = e.target.closest('[data-json-copy]');
         if (cp) {
-          await navigator.clipboard.writeText(cp.dataset.jsonCopy).catch(() => {});
-          showToast(`Copied ${cp.dataset.jsonCopy}`);
+          await copyAndToast(cp.dataset.jsonCopy, `Copied ${cp.dataset.jsonCopy}`);
         }
       };
     };
@@ -3824,8 +3814,7 @@ export function createApiController({
     if (copyResBtn && a.response) {
       copyResBtn.onclick = async () => {
         const txt = formatResponseBody(a.response, a.resPretty);
-        await navigator.clipboard.writeText(txt).catch(() => {});
-        showToast('Copied response body');
+        await copyAndToast(txt, 'Copied response body');
       };
     }
   }
