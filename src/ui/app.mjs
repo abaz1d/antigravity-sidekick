@@ -69,7 +69,7 @@ import { buildIssueUrl } from './error_report.mjs';
 import { createErrorCenter, createServerWatch, describeCalls, describeError, isConnectionError } from './error_center.mjs';
 import { createRefreshGuard } from './refresh_guard.mjs';
 import { installScrollMemory } from './scroll_memory.mjs';
-import { createPanelVisibilitySync } from './motion.mjs';
+import { createPanelVisibilitySync, createSidebarRowEnterObserver } from './motion.mjs';
 
 const $ = (id) => document.getElementById(id);
 const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || '');
@@ -5034,7 +5034,11 @@ function totalGitChangesAcrossRoots() {
 }
 
 const sidebarVisibility = createPanelVisibilitySync({ hiddenClass: 'collapsed', hideMode: 'class', timeoutMs: 150 });
-windowAbort.signal.addEventListener('abort', () => sidebarVisibility.cancel($('sidebar')));
+const sidebarRowEnter = createSidebarRowEnterObserver($('sidebarBody'));
+windowAbort.signal.addEventListener('abort', () => {
+  sidebarVisibility.cancel($('sidebar'));
+  sidebarRowEnter.destroy();
+});
 
 function renderActivityBar() {
   const overlay = isSidebarOverlay();
@@ -5096,6 +5100,7 @@ function renderSidebar() {
   bodyEl.onclick = null;
   bodyEl.dataset.scrollScope = `side:${state.activeView}`;
   if (switchedView) {
+    sidebarRowEnter.disarm();
     triggerEnter(titleEl);
     triggerEnter(actionsEl);
     triggerEnter(bodyEl);
@@ -5439,7 +5444,7 @@ function renderGitBody(container) {
 
     if (multiRepo) {
       parts.push(`
-        <div class="section-header scm-repo-header" role="button" tabindex="0" data-git-sec="${esc(repoSecKey)}" data-repo-open="${repoOpen ? '1' : '0'}" title="${esc(ws)}">
+        <div class="section-header scm-repo-header" role="button" tabindex="0" data-git-sec="${esc(repoSecKey)}" data-repo-open="${repoOpen ? '1' : '0'}" aria-expanded="${repoOpen}" title="${esc(ws)}">
           <span class="tree-chevron">${repoOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
           <span class="tree-name scm-repo-name">${esc(r.name)}</span>
           <span class="row-actions">
@@ -5551,7 +5556,7 @@ function renderGitBody(container) {
       const mgKey = `merged::${ws}`;
       const mgOpen = !state.collapsedGitSections.has(mgKey);
       parts.push(`
-        <div class="section-header" role="button" tabindex="0" data-git-sec="${esc(mgKey)}">
+        <div class="section-header" role="button" tabindex="0" data-git-sec="${esc(mgKey)}" aria-expanded="${mgOpen}">
           <span class="tree-chevron">${mgOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
           <span>Merge Changes</span>
           <span class="section-count">${g.merged.length}</span>
@@ -5566,7 +5571,7 @@ function renderGitBody(container) {
       const stKey = `staged::${ws}`;
       const stOpen = !state.collapsedGitSections.has(stKey);
       parts.push(`
-        <div class="section-header" role="button" tabindex="0" data-git-sec="${esc(stKey)}">
+        <div class="section-header" role="button" tabindex="0" data-git-sec="${esc(stKey)}" aria-expanded="${stOpen}">
           <span class="tree-chevron">${stOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
           <span>Staged Changes</span>
           <span class="section-count">${g.staged.length}</span>
@@ -5584,7 +5589,7 @@ function renderGitBody(container) {
       const unKey = `unstaged::${ws}`;
       const unOpen = !state.collapsedGitSections.has(unKey);
       parts.push(`
-        <div class="section-header" role="button" tabindex="0" data-git-sec="${esc(unKey)}">
+        <div class="section-header" role="button" tabindex="0" data-git-sec="${esc(unKey)}" aria-expanded="${unOpen}">
           <span class="tree-chevron">${unOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
           <span>Changes</span>
           <span class="section-count">${g.unstaged.length}</span>
@@ -5627,7 +5632,7 @@ function renderGitBody(container) {
       <div class="tree-list scroller scm-repos-pane ${multiRepo ? 'is-multi-repo' : ''}">${parts.join('')}</div>
       ${state.gitGraphOpen ? '<div id="gitGraphSash" class="sash-h" role="separator" aria-orientation="horizontal" aria-label="Resize graph panel"></div>' : ''}
       <section class="scm-graph-pane ${state.gitGraphOpen ? 'open' : ''}"${state.gitGraphOpen ? ` style="height:${state.gitGraphHeight}px"` : ''} aria-label="Source Control Graph">
-        <div class="section-header scm-graph-header" role="button" tabindex="0" data-scm-graph-toggle="1">
+        <div class="section-header scm-graph-header" role="button" tabindex="0" data-scm-graph-toggle="1" aria-expanded="${state.gitGraphOpen}">
           <span class="tree-chevron">${state.gitGraphOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
           <span class="scm-graph-title">Graph</span>
           ${repoSelectHtml}

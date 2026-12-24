@@ -1132,7 +1132,7 @@ export function createApiController({
         const pKey = '__pinned__';
         const pOpen = q ? true : apiState.expandedPaths.has(pKey) || !apiState.expandedPaths.has('__pinned_collapsed__');
         parts.push(`
-          <div class="section-header" role="button" tabindex="0" data-api-group="${pKey}">
+          <div class="section-header" role="button" tabindex="0" data-api-group="${pKey}" aria-expanded="${pOpen}">
             <span class="tree-chevron">${pOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
             <span>Pinned</span>
             <span class="section-count">${pinnedItems.length}</span>
@@ -1150,7 +1150,7 @@ export function createApiController({
           const isOpen = q ? true : apiState.expandedPaths.has(child.path);
           const linkedId = depth === 0 ? linkedByRootName.get(child.name) || '' : '';
           parts.push(`
-            <div class="api-folder-row sk-row${depth === 0 ? ' is-root' : ''}" role="button" tabindex="0" data-api-group="${esc(child.path)}" style="--depth:${depth}" title="${esc(child.path)}">
+            <div class="api-folder-row sk-row${depth === 0 ? ' is-root' : ''}" role="button" tabindex="0" data-api-group="${esc(child.path)}" aria-expanded="${isOpen}" style="--depth:${depth}" title="${esc(child.path)}">
               <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
               <span class="tree-icon api-folder-icon">${folderIconFor(child.name)}</span>
               <span class="tree-name">${esc(child.name)}</span>
@@ -1190,7 +1190,7 @@ export function createApiController({
       const hKey = '__history__';
       const hOpen = apiState.expandedPaths.has(hKey);
       parts.push(`
-        <div class="section-header" role="button" tabindex="0" data-api-group="${hKey}">
+        <div class="section-header" role="button" tabindex="0" data-api-group="${hKey}" aria-expanded="${hOpen}">
           <span class="tree-chevron">${hOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
           <span>History</span>
           <span class="section-count">${apiState.history.length}</span>

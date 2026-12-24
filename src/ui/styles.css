@@ -12061,7 +12061,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   .sidebar-actions.is-entering,
   .panel-view.is-entering,
   .term-viewport.is-entering,
-  .tree-row.is-row-entering,
+  .is-row-entering,
   .tab-item.is-tab-entering,
   .tab-item.active.is-tab-activating::after,
   .activity-btn.active::after {
@@ -14487,7 +14487,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
     animation: sk-title-enter 170ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
-  .tree-row.is-row-entering {
+  .is-row-entering {
     animation: sk-row-enter 155ms cubic-bezier(0.16, 1, 0.3, 1) both;
     animation-delay: var(--sk-stagger, 0ms);
   }
