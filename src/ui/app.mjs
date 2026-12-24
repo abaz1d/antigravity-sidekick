@@ -88,7 +88,7 @@ if (typeof document !== 'undefined' && document.documentElement) installScrollMe
 const ICONS = {
   chevronRight: ci('chevron-right'),
   chevronDown: ci('chevron-down'),
-  folderClosed: ci('folder'),
+  folderClosed: folderIconFor(''),
   folderOpen: ci('folder-opened'),
   refresh: ci('refresh'),
   collapseAll: ci('collapse-all'),
@@ -335,6 +335,7 @@ function callTool(name, args = {}, opts = {}) {
 function tabCallTool(name, args = {}, opts = {}) {
   return callTool(name, args, { priority: true, timeoutMs: 25000, ...opts });
 }
+setRuntimeFetcher((args) => tabCallTool('sidekick_ui_runtime', args));
 
 /** Fail every pending tool call (and queued one) — used when the MCP server process is replaced. */
 function abortPendingToolCalls(reason = 'Sidekick server restarted') {
@@ -3330,7 +3331,7 @@ async function loadCompareSpec(spec) {
     return tabCallTool('sidekick_explorer', {
       action: 'compare',
       left: { workspace: spec.workspace, relPath: spec.relPath },
-      right: { content: spec.rightContent, label: spec.label || `${spec.relPath} (unsaved)` },
+      right: { content: spec.rightContent, relPath: spec.relPath, label: spec.label || `${spec.relPath} (unsaved)` },
     });
   }
   if (spec.kind === 'timeline') {
@@ -3347,7 +3348,7 @@ async function loadCompareSpec(spec) {
       workspace: spec.workspace,
       relPath: spec.relPath,
       query: spec.query,
-      replace: spec.replace,
+      replaceText: spec.replace,
       caseSensitive: Boolean(spec.caseSensitive),
       wholeWord: Boolean(spec.wholeWord),
       isRegex: Boolean(spec.isRegex),
