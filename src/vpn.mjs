@@ -22,6 +22,7 @@ import {
   deleteKeychainSecret,
   getKeychainSecret,
   setKeychainSecret,
+  shQuote,
   writeJsonAtomic,
 } from './shared.mjs';
 import {

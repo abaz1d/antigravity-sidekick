@@ -69,6 +69,12 @@ export function ensureStandardPath(env = process.env, { platform = process.platf
 
 ensureStandardPath();
 
+export function shQuote(val) {
+  const s = String(val ?? '');
+  if (s.includes('\0')) throw new Error('Invalid null byte in shell argument.');
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
 export function isBinaryBuffer(buf, length = buf.length) {
   const len = Math.min(length, buf.length, 8192);
   for (let i = 0; i < len; i++) {
@@ -223,7 +229,7 @@ export function getKeychainSecret(service, account) {
     }
     const strMatch = res.stderr.match(/^password:\s+"(.*)"/m);
     if (strMatch) {
-      return strMatch[1];
+      return strMatch[1].replace(/\\([\\"])/g, '$1');
     }
     return null;
   }
