@@ -200,7 +200,17 @@ export function createSshTabController({
         action: 'write',
         sessionId: pane.sessionId,
         data,
-      }).catch(() => {});
+      }).then(
+        () => {
+          pane.inputFailed = false;
+        },
+        () => {
+          // Say it once per outage, not once per keystroke.
+          if (pane.inputFailed || pane.disposed) return;
+          pane.inputFailed = true;
+          pane.term.write('\r\n\x1b[2m--- input not sent ---\x1b[0m\r\n');
+        },
+      );
     }
   }
 

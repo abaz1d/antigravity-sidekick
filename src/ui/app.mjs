@@ -601,7 +601,10 @@ function togglePrivacyMode() {
 const settingsCtrl = createSettingsController({
   state,
   onSettingsChange: (s) => applySettingsToUi(s),
-  persistSettings: (s) => callTool('sidekick_settings', { action: 'save', settings: s }).catch(() => {}),
+  persistSettings: (s) =>
+    callTool('sidekick_settings', { action: 'save', settings: s }).catch((e) =>
+      showToast(`Settings not saved: ${e?.message || e}`, 'error'),
+    ),
   onReloadPlugin: () => reloadPlugin({ rebuild: true, restartServer: true }),
   isReloading: () => reloadingPlugin,
   getUpdateState: () => updateState,
@@ -2261,7 +2264,19 @@ async function reconcileConflictingSave({ ws, payload, baselineJson, remoteRes }
       uiSessionRev = res2.rev;
       uiSessionRevWs = ws;
     }
-  } catch {}
+    uiSessionSaveFailures = 0;
+  } catch (err) {
+    noteUiSessionSaveFailure(err);
+  }
+}
+
+// One failed save is retried by the next change; only a run of them is worth interrupting for.
+let uiSessionSaveFailures = 0;
+function noteUiSessionSaveFailure(err) {
+  const message = `Could not save the open tabs: ${err?.message || err}`;
+  outputLog.add({ type: 'warning', text: message });
+  uiSessionSaveFailures += 1;
+  if (uiSessionSaveFailures === 3) showToast(message, 'error');
 }
 
 function flushUiSessionSave() {
@@ -2292,13 +2307,14 @@ function flushUiSessionSave() {
         await reconcileConflictingSave({ ws, payload, baselineJson, remoteRes: res });
         return;
       }
+      uiSessionSaveFailures = 0;
       lastSavedUiSessionJson = json;
       if (typeof res.rev === 'number') {
         uiSessionRev = res.rev;
         uiSessionRevWs = ws;
       }
     })
-    .catch(() => {});
+    .catch(noteUiSessionSaveFailure);
   const inflight = run.finally(() => {
     if (uiSaveInFlight === inflight) uiSaveInFlight = null;
   });
@@ -2674,7 +2690,9 @@ async function syncActiveConversation({ force = false, allowFallback = false } =
         try {
           const res = await callTool('sidekick_list_dir', { workspace: ws, relPath: dirRel });
           state.treeChildren.set(dirKey, res.entries || []);
-        } catch {}
+        } catch (err) {
+          outputLog.add({ type: 'warning', text: `Could not refresh folder ${dirRel || ws}: ${err?.message || err}` });
+        }
       }
       renderAll();
       return true;
@@ -5385,7 +5403,7 @@ function renderGitBody(container) {
               `;
 
         return `
-        <div class="tree-row git-${esc(item.code)}${state.scmSelection?.size > 1 && state.scmSelection.has(`${ws}\u0000${mode}\u0000${item.relPath}`) ? ' scm-selected' : ''}" role="button" tabindex="0" data-git-ws="${esc(ws)}" data-git-rel="${esc(item.relPath)}" data-staged="${stagedFlag}" data-group="${mode}" style="padding-left:14px" title="${esc(item.relPath)}">
+        <div class="tree-row sk-row is-leaf git-${esc(item.code)}${state.scmSelection?.size > 1 && state.scmSelection.has(`${ws}\u0000${mode}\u0000${item.relPath}`) ? ' scm-selected' : ''}" role="button" tabindex="0" data-git-ws="${esc(ws)}" data-git-rel="${esc(item.relPath)}" data-staged="${stagedFlag}" data-group="${mode}" style="--depth:${repoRoots.length > 1 ? 1 : 0}" title="${esc(item.relPath)}">
           <span class="tree-icon">${fileIconSvg(item.name, ext)}</span>
           <span class="tree-name">${esc(item.name)}</span>
           ${item.dir ? `<span class="tree-dir-hint">${esc(item.dir)}</span>` : ''}
