@@ -1,15 +1,14 @@
 import { esc, highlightLine } from '../highlight.mjs';
 import { isSensitiveHeaderKey } from './settings_view.mjs';
 import { ci } from './codicons.mjs';
+import { folderIconFor } from './file_icons.mjs';
 import { resolveApiLimits } from '../api_limits.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
 
 const API_ICONS = {
-  importIcon: ci('cloud-download'),
+  importIcon: ci('sign-in'),
   wsIcon: ci('plug'),
   trash: ci('trash'),
-  folder: ci('folder'),
-  folderOpen: ci('folder-opened'),
   unlink: ci('close'),
   run: ci('play'),
   runAll: ci('run-all'),
@@ -1159,7 +1158,7 @@ export function createApiController({
             <div class="api-folder-row${depth === 0 ? ' is-root' : ''}" role="button" tabindex="0" data-api-group="${esc(child.path)}" style="padding-left:${pad}px" title="${esc(child.path)}">
               ${apiGuidesHtml(depth)}
               <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
-              <span class="api-folder-icon">${isOpen ? API_ICONS.folderOpen : API_ICONS.folder}</span>
+              <span class="tree-icon api-folder-icon">${folderIconFor(child.name)}</span>
               <span class="tree-name">${esc(child.name)}</span>
               <span class="sk-count-badge">${child.count}</span>
               ${(() => {
