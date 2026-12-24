@@ -151,7 +151,7 @@
   border-radius: 999px;
   background: var(--sk-count-badge-bg);
   color: var(--sk-count-badge-fg);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
@@ -159,8 +159,9 @@
 
 .pane-empty {
   padding: 6px 20px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-desc-fg);
+  line-height: 1.5;
 }
 
 .pane-folders > .tree-list {
@@ -201,7 +202,7 @@ body[data-explorer-density='compact'] .explorer-panes .tree-row {
   transform: translateY(-50%);
   width: 3px;
   height: 12px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: var(--sk-border-strong);
 }
 
@@ -400,7 +401,7 @@ body[data-indent-guides="always"] .tree-guide.active {
   outline: none;
   background: var(--sk-input-bg);
   color: var(--sk-text-bright);
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 .tree-find input:focus {
@@ -470,7 +471,7 @@ body[data-indent-guides="always"] .tree-guide.active {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-icon);
 }
 
@@ -554,7 +555,7 @@ body[data-indent-guides="always"] .tree-guide.active {
   width: min(440px, calc(100vw - 32px));
   padding: 18px 18px 14px;
   border: 1px solid var(--sk-widget-border);
-  border-radius: 8px;
+  border-radius: 6px;
   background: var(--sk-widget-bg);
   color: var(--sk-text);
   box-shadow: 0 0 20px 4px var(--sk-widget-shadow);
@@ -605,12 +606,12 @@ body[data-indent-guides="always"] .tree-guide.active {
   padding-left: 18px;
   max-height: 160px;
   overflow: auto;
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 .sk-dialog-detail {
   margin-top: 8px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-desc-fg);
 }
 
@@ -619,7 +620,7 @@ body[data-indent-guides="always"] .tree-guide.active {
   align-items: center;
   gap: 6px;
   margin-top: 10px;
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 .sk-dialog-actions {
@@ -687,7 +688,7 @@ body[data-indent-guides="always"] .tree-guide.active {
   border-radius: 4px;
   background: var(--sk-input-bg);
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;

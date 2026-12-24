@@ -326,8 +326,13 @@ test('compare: two files, or a file against unsaved content', { skip: !hasGit },
     assert.match(r.diff, /-two\n\+three/);
     const same = await compareSides({ workspace: ws, relPath: 'a.txt' }, { content: 'one\ntwo\n', label: 'a.txt (unsaved)' });
     assert.equal(same.identical, true);
-    const dirty = await compareSides({ workspace: ws, relPath: 'a.txt' }, { content: 'one\nTWO\n', label: 'a.txt (unsaved)' });
+    const dirty = await compareSides({ workspace: ws, relPath: 'a.txt' }, { content: 'one\nTWO\n', relPath: 'a.txt', label: 'a.txt (unsaved)' });
     assert.match(dirty.diff, /\+\+\+ b\/a\.txt \(unsaved\)/);
+    assert.equal(r.sides.mode, 'compare');
+    assert.equal(r.sides.left.text, 'one\ntwo\n');
+    assert.equal(r.sides.right.text, 'one\nthree\n');
+    assert.equal(dirty.sides.relPath, 'a.txt');
+    assert.equal(dirty.sides.right.text, 'one\nTWO\n');
   } finally {
     cleanup();
   }
