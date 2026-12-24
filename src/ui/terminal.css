@@ -75,7 +75,7 @@
 }
 
 .term-pane .terminal-command-decoration:not(.default):hover::before {
-  border-radius: 5px;
+  border-radius: 4px;
   background-color: var(--sk-toolbar-hover, rgba(90, 93, 94, 0.31));
 }
 
@@ -129,7 +129,7 @@
   color: var(--sk-text);
   background: var(--sk-hover-widget-bg, #202020);
   border: 1px solid var(--sk-hover-widget-border, #454545);
-  border-radius: 3px;
+  border-radius: 4px;
   box-shadow: 0 2px 8px var(--sk-widget-shadow);
   pointer-events: none;
 }
@@ -269,7 +269,7 @@
 
 .sk-approval-danger {
   margin-top: 8px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-error-fg, #f85149);
 }
 
@@ -282,9 +282,9 @@
   margin-left: 6px;
   padding: 0 4px;
   border: 1px solid var(--sk-warning-fg);
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-warning-fg);
-  font-size: 9px;
+  font-size: 10px;
   line-height: 13px;
 }
 
@@ -424,7 +424,7 @@
   min-width: 16px;
   height: 16px;
   padding: 0 5px;
-  border-radius: 8px;
+  border-radius: 6px;
   font-size: 11px;
   font-weight: 400;
   line-height: 16px;
@@ -495,7 +495,7 @@
   height: 20px;
   padding: 0 8px;
   border: 0;
-  border-radius: 3px;
+  border-radius: 4px;
   font-size: 12px;
   color: var(--sk-text-muted);
   background: none;
@@ -529,9 +529,10 @@
 }
 
 .panel-empty {
-  padding: 12px;
+  padding: 12px 16px;
   font-size: 12px;
   color: var(--sk-text-muted);
+  line-height: 1.5;
 }
 
 .panel-row {
