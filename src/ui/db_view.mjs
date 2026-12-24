@@ -24,7 +24,7 @@ import { wireSashDrag } from './sash_drag.mjs';
 
 const DB_ICONS = {
   add: ci('add'),
-  importIcon: ci('cloud-download'),
+  importIcon: ci('sign-in'),
   table: ci('table'),
   view: ci('eye'),
   eyeClosed: ci('eye-closed'),
@@ -36,8 +36,6 @@ const DB_ICONS = {
   copy: ci('copy'),
   filter: ci('filter'),
   key: ci('key'),
-  folder: ci('folder'),
-  folderOpened: ci('folder-opened'),
   listTree: ci('list-tree'),
   listFlat: ci('list-flat'),
   broadcast: ci('broadcast'),
@@ -1543,7 +1541,7 @@ export function createDbController({
         <span class="db-confirm-text">Delete ${n} row${n === 1 ? '' : 's'} from <code>${esc(tableName)}</code>?
           <span class="db-confirm-sub">${esc(preview)}${n > 3 ? ` and ${n - 3} more` : ''}. This action cannot be undone.</span></span>
         <span class="db-confirm-actions">
-          <button type="button" class="btn-sm primary" id="btnDbConfirmDelete" ${confirmDelete.busy ? 'disabled' : ''}>${confirmDelete.busy ? 'Deleting…' : 'Delete'}</button>
+          <button type="button" class="btn-sm danger" id="btnDbConfirmDelete" ${confirmDelete.busy ? 'disabled' : ''}>${confirmDelete.busy ? 'Deleting…' : 'Delete'}</button>
           <button type="button" class="btn-sm secondary" id="btnDbCancelDelete" ${confirmDelete.busy ? 'disabled' : ''}>Cancel</button>
         </span>
       </div>`;
@@ -1809,7 +1807,7 @@ export function createDbController({
     ta.onscroll = () => {
       q.__taScroll = ta.scrollTop;
     };
-    if (!editorRuntimeFailed && document.getElementById('skMonacoPayload')) {
+    if (!editorRuntimeFailed && hasRuntimePayload('skMonacoPayload')) {
       loadEditorRuntime()
         .then(() => {
           if (slot.isConnected) rerenderViewer();
@@ -3008,7 +3006,7 @@ export function createDbController({
           html += `
             <button type="button" class="tree-row db-redis-ns-row" style="padding-left:${padLeft}px" data-db-redis-ns="${esc(nsKey)}" aria-expanded="${expanded}" title="${esc(folder.path)}:* (${folder.count})">
               <span class="tree-chevron">${expanded ? ICONS.chevronDown : ICONS.chevronRight}</span>
-              <span class="tree-icon db-redis-ns-icon">${expanded ? DB_ICONS.folderOpened : DB_ICONS.folder}</span>
+              <span class="tree-icon db-redis-ns-icon">${folderIconFor(folder.segment)}</span>
               <span class="tree-name">${esc(folder.segment)}</span>
               <span class="db-redis-ns-count">${folder.count}</span>
             </button>`;
@@ -3544,7 +3542,7 @@ export function createDbController({
           ${
             selEnt
               ? `<button type="button" class="btn-sm secondary" id="btnDbErdToggleInsp">${q.erdInspectorOpen === false ? 'Show Inspector' : 'Hide Inspector'}</button>
-                 <button type="button" class="btn-sm primary" id="btnDbErdOpenSelected">Open ${esc(selEnt.name)} Data ↗</button>
+                 <button type="button" class="btn-sm primary" id="btnDbErdOpenSelected">Open ${esc(selEnt.name)} Data ${codicon('link-external')}</button>
                  <button type="button" class="btn-sm secondary" id="btnDbErdClearSel">Clear</button>`
               : ''
           }
@@ -5363,7 +5361,7 @@ export function createDbController({
           <span class="db-confirm-text">Delete Redis key <code>${esc(db.table)}</code>?
             <span class="db-confirm-sub">This permanently removes the key from ${esc(db.schema || 'db0')}.</span></span>
           <span class="db-confirm-actions">
-            <button type="button" class="btn-sm primary" id="btnRedisConfirmDelKey" ${dk.busy ? 'disabled' : ''}>${dk.busy ? 'Deleting…' : 'Delete Key'}</button>
+            <button type="button" class="btn-sm danger" id="btnRedisConfirmDelKey" ${dk.busy ? 'disabled' : ''}>${dk.busy ? 'Deleting…' : 'Delete Key'}</button>
             <button type="button" class="btn-sm secondary" id="btnRedisCancelDelKey" ${dk.busy ? 'disabled' : ''}>Cancel</button>
           </span>
         </div>`;
@@ -5375,7 +5373,7 @@ export function createDbController({
           <span class="db-confirm-icon">${codicon('warning')}</span>
           <span class="db-confirm-text">Remove ${n} selected entr${n === 1 ? 'y' : 'ies'} from <code>${esc(db.table)}</code>?</span>
           <span class="db-confirm-actions">
-            <button type="button" class="btn-sm primary" id="btnDbConfirmDelete" ${c.busy ? 'disabled' : ''}>${c.busy ? 'Removing…' : 'Remove'}</button>
+            <button type="button" class="btn-sm danger" id="btnDbConfirmDelete" ${c.busy ? 'disabled' : ''}>${c.busy ? 'Removing…' : 'Remove'}</button>
             <button type="button" class="btn-sm secondary" id="btnDbCancelDelete" ${c.busy ? 'disabled' : ''}>Cancel</button>
           </span>
         </div>`;
