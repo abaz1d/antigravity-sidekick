@@ -8358,36 +8358,6 @@ select.db-field-input {
   width: min(240px, 100%);
 }
 
-.db-redis-seg {
-  display: inline-flex;
-  border: 1px solid var(--sk-border-strong);
-  border-radius: 4px;
-  overflow: hidden;
-  background: var(--sk-sidebar-bg);
-}
-
-.db-redis-seg-btn {
-  height: 22px;
-  padding: 0 8px;
-  font-size: 11px;
-  color: var(--sk-text-muted);
-  border-right: 1px solid var(--sk-border);
-}
-
-.db-redis-seg-btn:last-child {
-  border-right: none;
-}
-
-.db-redis-seg-btn:hover:not(:disabled) {
-  color: var(--sk-text-bright);
-  background: var(--sk-hover);
-}
-
-.db-redis-seg-btn.is-active {
-  background: var(--sk-badge-bg);
-  color: var(--sk-badge-fg);
-}
-
 .db-redis-seg-btn:disabled {
   opacity: 0.4;
   cursor: default;
@@ -9025,24 +8995,10 @@ select.db-field-input {
   padding-bottom: 2px;
 }
 
-.svc-task-group.has-label .svc-row.svc-compact {
-  margin-left: 17px;
-  padding-left: 22px;
-  border-left: 1px solid var(--sk-border);
-}
-
 .svc-compact .svc-row-main {
   flex: 0 0 var(--svc-name-w, 14ch);
   max-width: 50%;
   font-size: 13px; /* the column width is in ch of this size */
-}
-
-/* Status dot sits clear of the 3px signal strip so running task names stay aligned */
-.svc-compact .svc-state-dot {
-  position: absolute;
-  left: 10px;
-  top: 50%;
-  transform: translateY(-50%);
 }
 
 .svc-compact .svc-row-sub {
@@ -9298,7 +9254,7 @@ select.db-field-input {
 
 /* Services Stack Launcher Enhancements */
 .svc-top-bar {
-  padding: 6px 10px 7px;
+  padding: 6px 8px 0;
   border-bottom: 1px solid var(--sk-border);
   background: var(--sk-sidebar-bg);
   display: flex;
@@ -10026,7 +9982,7 @@ select.db-field-input {
 
 @container (max-width: 540px) {
   .svc-wb-bar {
-    padding: 5px 10px;
+    padding: 0 10px 5px;
     gap: 5px;
   }
   .svc-wb-search {
@@ -13072,12 +13028,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .db-mongo-db-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 26px;
-  padding: 0 10px 0 0 !important;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--sk-text-bright);
+  color: var(--sk-text);
 }
 .db-mongo-db-main {
   flex: 1;
@@ -13991,39 +13942,6 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 
 .db-table-row {
   flex-shrink: 0;
-}
-
-/* Tables sit under their parent, with a guide line down from its chevron */
-.db-table-list .db-table-row:not(.db-redis-key-row) {
-  padding-left: 35px;
-}
-
-.db-table-list .db-table-row:not(.db-redis-key-row)::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 15px;
-  width: 1px;
-  background: var(--sk-border);
-}
-
-/* Icons already carry their own margin: without this the database row spaces twice as wide as tables */
-.db-mongo-db-main {
-  gap: 0;
-}
-
-.db-mongo-db-main .db-row-hint {
-  padding-left: 6px;
-}
-
-/* One small step (8px) in from the database icon */
-.db-mongo-db .db-table-row.db-tree-indent {
-  padding-left: 48px !important;
-}
-
-.db-mongo-db .db-table-row.db-tree-indent::before {
-  left: 26px !important;
 }
 
 /* ER Diagram tab viewport, interactive cards & column-anchored SVG */

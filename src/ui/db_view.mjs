@@ -4149,7 +4149,7 @@ export function createDbController({
     return `
       <div class="db-table-item ${isPinned ? 'is-pinned' : ''} ${isPeeked ? 'is-peeked' : ''}">
         <div class="db-table-row-wrap">
-          <button type="button" class="tree-row db-table-row ${indent ? 'db-tree-indent ' : ''}${sel}" data-db-open-table="${esc(c.id)}" ${database ? `data-db-database="${esc(database)}"` : ''} data-db-schema="${esc(t.schema || 'public')}" data-db-table="${esc(t.name)}" data-db-kind="${esc(t.type || 'table')}" title="${esc(database ? `${database}.${display}` : display)}">
+          <button type="button" class="tree-row sk-row is-leaf db-table-row ${sel}" style="--depth:${depth}" data-db-open-table="${esc(c.id)}" ${database ? `data-db-database="${esc(database)}"` : ''} data-db-schema="${esc(t.schema || 'public')}" data-db-table="${esc(t.name)}" data-db-kind="${esc(t.type || 'table')}" title="${esc(database ? `${database}.${display}` : display)}">
             <span class="tree-icon">${t.type === 'view' ? DB_ICONS.view : DB_ICONS.table}</span>
             <span class="tree-name">${isPinned ? `<span class="db-pin-dot" title="Pinned">${codicon('pinned')}</span>` : ''}${esc(display)}</span>
             ${hint}
@@ -4224,7 +4224,7 @@ export function createDbController({
         }
         return `
           <div class="db-mongo-db">
-            <div class="tree-row db-mongo-db-row" data-pg-db="${esc(d.name)}" data-pg-conn="${esc(c.id)}" title="${esc(d.name)}${d.canConnect === false ? ' (no CONNECT privilege)' : ''}">
+            <div class="tree-row sk-row db-mongo-db-row" style="--depth:1" data-pg-db="${esc(d.name)}" data-pg-conn="${esc(c.id)}" title="${esc(d.name)}${d.canConnect === false ? ' (no CONNECT privilege)' : ''}">
               <button type="button" class="db-mongo-db-main" data-pg-db-toggle="${esc(c.id)}" data-pg-dbname="${esc(d.name)}" aria-expanded="${open}">
                 <span class="tree-chevron">${open ? ICONS.chevronDown : ICONS.chevronRight}</span>
                 <span class="tree-icon">${DB_ICONS.database}</span>
@@ -4331,7 +4331,8 @@ export function createDbController({
           const tState = dbState.tablesByConn.get(c.id);
           const statusClass = tState?.error ? 'error' : c.connected ? 'connected' : 'idle';
           const driverTag = driverBadgeLabel(c.driver);
-          const sourceTag = c.source === 'env' ? '' : c.source === 'file' ? 'file' : 'saved';
+          // Saved is the normal case; only connections found in a file are marked
+          const sourceTag = c.source === 'file' ? 'file' : '';
           const shown = describeConnection(c, members);
 
           let childrenHtml = '';
