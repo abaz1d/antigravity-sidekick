@@ -37,6 +37,7 @@ import { bindPlan, buildCommitPayload, createPlanState, groupContents, groupPatc
 import { createDiffView } from './diff_view.mjs';
 import { createEditorGit } from './editor_git.mjs';
 import {
+  getTabSidekickId,
   mergeSessionTabsOnConflict,
   selectTabKeysToClose,
   syncSidebarForActiveTab,
@@ -3200,9 +3201,9 @@ async function writeClipboardText(text) {
 }
 
 
-async function copyTextToClipboard(text, label = 'Copied') {
-  if (await writeClipboardText(text)) showToast(label);
-  else showToast('Could not copy to clipboard');
+async function copyTextToClipboard(text, label = 'Copied', type = undefined) {
+  if (await writeClipboardText(text)) showToast(label, type);
+  else showToast('Could not copy to clipboard', 'error');
 }
 
 async function revealInFinder(absPath) {
@@ -3882,6 +3883,15 @@ function buildTabContextMenuItems(tab) {
           { label: 'Split Right', hint: IS_MAC ? '⌘\\' : 'Ctrl+\\', onClick: () => splitFromTab(tab.key, 'row') },
           { label: 'Split Down', hint: IS_MAC ? '⌥⌘\\' : 'Ctrl+Alt+\\', onClick: () => splitFromTab(tab.key, 'column') },
         ]),
+    { sep: true },
+    {
+      label: 'Copy Sidekick ID',
+      disabled: !getTabSidekickId(tab),
+      onClick: () => {
+        const id = getTabSidekickId(tab);
+        copyTextToClipboard(id, `Copied Sidekick ID: ${id}`, 'success');
+      },
+    },
   ];
 
   if (tab.kind === 'ssh') {

@@ -45,6 +45,29 @@ export function toggleTabPinned(tabs, targetKey) {
   return tab.pinned;
 }
 
+/** Returns the best remoteable Sidekick ID for a tab (live session/conn ID when available, else tab.key). */
+export function getTabSidekickId(tab) {
+  if (!tab || typeof tab !== 'object') return '';
+  if (tab.kind === 'ssh') {
+    const panes = Array.isArray(tab.ssh?.panes) ? tab.ssh.panes : [];
+    const active = panes.find((p) => p.id === tab.ssh?.activePaneId && p.sessionId);
+    const any = panes.find((p) => p.sessionId);
+    return String(active?.sessionId || any?.sessionId || tab.key || '');
+  }
+  if (tab.kind === 'sftp') {
+    const panes = tab.sftp?.panes;
+    const active = panes?.[tab.sftp?.activeSlot];
+    const connId =
+      (active?.mode === 'remote' && active.connId) ||
+      (panes?.right?.mode === 'remote' && panes.right.connId) ||
+      (panes?.left?.mode === 'remote' && panes.left.connId) ||
+      tab.sftp?.connId ||
+      '';
+    return String(connId || tab.key || '');
+  }
+  return String(tab.key || '');
+}
+
 /** Deterministic tab key matching buildRestoredTab() for serialized UI session entries. */
 export function sessionTabKey(entry) {
   if (!entry || typeof entry !== 'object') return '';

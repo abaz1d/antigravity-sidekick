@@ -264,6 +264,23 @@ function resolveAppHtmlPath() {
   return resolve(__dirname, '..', 'dist', 'app.html');
 }
 
+const UI_RUNTIME_NAMES = ['monaco', 'pdf', 'docx', 'xlsx'];
+/** One tool result carries at most this much of a viewer payload (about 1 MB once base64 encoded). */
+const UI_RUNTIME_CHUNK_BYTES = 768 * 1024;
+
+/** A slice of dist/runtime/<name>.gz (the viewers scripts/build.mjs keeps out of app.html). */
+export function readUiRuntimeChunk(name, offset = 0, runtimeDir = join(dirname(resolveAppHtmlPath()), 'runtime')) {
+  if (!UI_RUNTIME_NAMES.includes(name)) throw new Error('Unknown UI runtime payload');
+  const file = readFileSync(join(runtimeDir, `${name}.gz`));
+  const start = Math.max(0, Math.min(file.length, offset));
+  return {
+    name,
+    offset: start,
+    total: file.length,
+    data: file.subarray(start, start + UI_RUNTIME_CHUNK_BYTES).toString('base64'),
+  };
+}
+
 function loadAppHtml() {
   const htmlPath = resolveAppHtmlPath();
   if (!existsSync(htmlPath)) {
@@ -1511,6 +1528,27 @@ export function createSidekickServer(
         const { gitMap } = await getWorkspaceGitMap(root, relPath);
         const data = await listDirectoryAnnotated(root, relPath, gitMap);
         return okResult(`Listed ${data.entries.length} items in ${data.relPath || '.'}`, data);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'sidekick_ui_runtime',
+    {
+      title: 'Load UI Viewer Runtime',
+      description: 'Return a chunk of the editor / PDF / Word / Excel viewer code for the Sidekick UI (UI internal helper).',
+      inputSchema: {
+        name: z.enum(UI_RUNTIME_NAMES),
+        offset: z.number().int().min(0).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ name, offset }) => {
+      try {
+        const chunk = readUiRuntimeChunk(name, offset);
+        return okResult(`Runtime ${name} ${chunk.offset}/${chunk.total}`, chunk);
       } catch (err) {
         return errorResult(err);
       }

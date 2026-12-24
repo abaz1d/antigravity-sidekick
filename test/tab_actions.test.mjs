@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  getTabSidekickId,
   mergeSessionTabsOnConflict,
   selectTabKeysToClose,
   sessionTabKey,
@@ -151,4 +152,77 @@ test('syncSidebarForActiveTab switches to hosts on ssh/sftp tabs and restores pr
   state.activeTabKey = null;
   assert.equal(syncSidebarForActiveTab(state, tracker), true);
   assert.equal(state.activeView, 'git');
+});
+
+test('getTabSidekickId returns live SSH/SFTP IDs when available and falls back to tab.key', () => {
+  assert.equal(getTabSidekickId(null), '');
+  assert.equal(getTabSidekickId({ key: 'file:/repo::src/a.js', kind: 'file' }), 'file:/repo::src/a.js');
+  assert.equal(getTabSidekickId({ key: 'db-table:c1:public:users', kind: 'db-table' }), 'db-table:c1:public:users');
+  assert.equal(getTabSidekickId({ key: 'settings', kind: 'settings' }), 'settings');
+
+  // SSH prefers active pane sessionId, then any pane sessionId, then tab.key
+  assert.equal(
+    getTabSidekickId({
+      key: 'ssh:2',
+      kind: 'ssh',
+      ssh: {
+        activePaneId: 'p2',
+        panes: [
+          { id: 'p1', sessionId: 'sess-1' },
+          { id: 'p2', sessionId: 'sess-2' },
+        ],
+      },
+    }),
+    'sess-2',
+  );
+  assert.equal(
+    getTabSidekickId({
+      key: 'ssh:2',
+      kind: 'ssh',
+      ssh: {
+        activePaneId: 'p2',
+        panes: [
+          { id: 'p1', sessionId: 'sess-1' },
+          { id: 'p2', sessionId: null },
+        ],
+      },
+    }),
+    'sess-1',
+  );
+  assert.equal(getTabSidekickId({ key: 'ssh:2', kind: 'ssh', ssh: { panes: [] } }), 'ssh:2');
+
+  // SFTP prefers active remote pane connId, then right/left remote pane, then sftp.connId, then tab.key
+  assert.equal(
+    getTabSidekickId({
+      key: 'sftp:host-1',
+      kind: 'sftp',
+      sftp: {
+        activeSlot: 'left',
+        panes: {
+          left: { mode: 'remote', connId: 'conn-left' },
+          right: { mode: 'remote', connId: 'conn-right' },
+        },
+      },
+    }),
+    'conn-left',
+  );
+  assert.equal(
+    getTabSidekickId({
+      key: 'sftp:host-1',
+      kind: 'sftp',
+      sftp: {
+        activeSlot: 'left',
+        panes: {
+          left: { mode: 'local', connId: null },
+          right: { mode: 'remote', connId: 'conn-right' },
+        },
+      },
+    }),
+    'conn-right',
+  );
+  assert.equal(
+    getTabSidekickId({ key: 'sftp:host-1', kind: 'sftp', sftp: { connId: 'conn-legacy', panes: {} } }),
+    'conn-legacy',
+  );
+  assert.equal(getTabSidekickId({ key: 'sftp:host-1', kind: 'sftp', sftp: { panes: {} } }), 'sftp:host-1');
 });

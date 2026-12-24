@@ -709,10 +709,10 @@ export function createTerminalController({
     renderDrawerChrome();
   }
 
-  async function copyPlainText(text) {
+  async function copyPlainText(text, label = 'Copied to clipboard') {
     try {
       await navigator.clipboard.writeText(String(text ?? ''));
-      showToast('Copied to clipboard', 'success');
+      showToast(label, 'success');
     } catch {
       showToast('Copy failed', 'error');
     }
@@ -1152,6 +1152,15 @@ export function createTerminalController({
               showToast,
             }),
             ...agentAccessMenuItems(session),
+            ...(session.id
+              ? [
+                  { sep: true },
+                  {
+                    label: 'Copy Sidekick ID',
+                    onClick: () => copyPlainText(session.id, `Copied Sidekick ID: ${session.id}`),
+                  },
+                ]
+              : []),
           ]);
         };
       }
@@ -2307,6 +2316,10 @@ export function createTerminalController({
         openContextMenu(e, [
           { label: 'Rename…', hint: 'F2', onClick: () => startRename(id) },
           { label: 'Split Terminal', onClick: () => splitSession(id) },
+          {
+            label: 'Copy Sidekick ID',
+            onClick: () => copyPlainText(id, `Copied Sidekick ID: ${id}`),
+          },
           { sep: true },
           { label: 'Kill Terminal', danger: true, onClick: () => closeSession(id) },
         ]);
