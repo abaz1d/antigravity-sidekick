@@ -640,17 +640,12 @@ test('Hosts & Snippets nested group tree, datalist paths, and collapsed persiste
     );
     assert.equal(sidebar.querySelectorAll('.hosts-root-header .hosts-group-icon').length, 0);
 
-    // Explorer-style .tree-guide indent lines rendered per depth level
+    // Indentation and guides come from --depth (src/ui/tree.css): an item sits one level below its folder
     const bkpmFolder = sidebar.querySelector('[data-host-group="__snippkg__:Termius/BKPM"]');
-    assert.deepEqual(
-      [...bkpmFolder.querySelectorAll(':scope > .tree-guide')].map((g) => g.style.left),
-      ['16px', '30px'],
-    );
+    assert.equal(bkpmFolder.style.getPropertyValue('--depth'), '1');
     const bkpmItem = sidebar.querySelector('[data-snip-id="s2"]');
-    assert.deepEqual(
-      [...bkpmItem.querySelectorAll(':scope > .tree-guide')].map((g) => g.style.left),
-      ['16px', '30px', '44px'],
-    );
+    assert.equal(bkpmItem.style.getPropertyValue('--depth'), '2');
+    assert.ok(bkpmItem.classList.contains('sk-row'));
 
     // Nested folder hierarchy with depth variables
     const subgroups = [...sidebar.querySelectorAll('.hosts-subgroup')].map((el) => ({
@@ -658,12 +653,12 @@ test('Hosts & Snippets nested group tree, datalist paths, and collapsed persiste
       depth: el.style.getPropertyValue('--depth'),
     }));
     assert.deepEqual(subgroups, [
-      { key: '__hostgrp__:TRASPAC', depth: '1' },
-      { key: '__hostgrp__:TRASPAC/Dev', depth: '2' },
-      { key: '__hostgrp__:TRASPAC/Prod', depth: '2' },
-      { key: '__snippkg__:General', depth: '1' },
-      { key: '__snippkg__:Termius', depth: '1' },
-      { key: '__snippkg__:Termius/BKPM', depth: '2' },
+      { key: '__hostgrp__:TRASPAC', depth: '0' },
+      { key: '__hostgrp__:TRASPAC/Dev', depth: '1' },
+      { key: '__hostgrp__:TRASPAC/Prod', depth: '1' },
+      { key: '__snippkg__:General', depth: '0' },
+      { key: '__snippkg__:Termius', depth: '0' },
+      { key: '__snippkg__:Termius/BKPM', depth: '1' },
     ]);
 
     // Collapsing a folder persists to localStorage and hides nested items
@@ -688,4 +683,30 @@ test('Hosts & Snippets nested group tree, datalist paths, and collapsed persiste
     g.localStorage = prev.localStorage;
     dom.window.close();
   }
+});
+
+test('remote save and recursive chmod fail loudly when stat fails', async () => {
+  const remote = createInMemoryRemote({ '/dir/a.txt': 'old' });
+  const manager = new SftpManager();
+  manager._getConn = () => ({ client: remote });
+  remote.put = async (data, p) => remote.files.set(p, data);
+  const stat = remote.stat;
+  remote.stat = async () => {
+    throw new Error('Permission denied');
+  };
+
+  const save = () =>
+    manager.writeRemoteFile({ connId: 'c', remotePath: '/dir/a.txt', content: 'new', expectedMtime: 2000 });
+  await assert.rejects(save(), /Could not check the remote file/);
+  assert.equal(String(remote.files.get('/dir/a.txt')), 'old');
+  await assert.rejects(
+    manager.chmod({ side: 'remote', connId: 'c', targetPath: '/dir', mode: '755', recursive: true }),
+    /Permission denied/,
+  );
+
+  // A file deleted on the server can still be saved again.
+  remote.files.delete('/dir/a.txt');
+  remote.stat = stat;
+  await save();
+  assert.equal(String(remote.files.get('/dir/a.txt')), 'new');
 });

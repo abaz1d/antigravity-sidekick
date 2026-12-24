@@ -988,7 +988,7 @@ export class SftpManager {
       if (++count > MAX_RECURSIVE_CHMOD_ITEMS) throw new Error(`Recursive chmod capped at ${MAX_RECURSIVE_CHMOD_ITEMS} items.`);
       await client.chmod(p, numeric);
       if (!recursive) return;
-      const isDir = knownDir ?? Boolean((await client.stat(p).catch(() => null))?.isDirectory);
+      const isDir = knownDir ?? Boolean((await client.stat(p)).isDirectory);
       if (!isDir) return;
       const items = await client.list(p);
       for (const item of items) {
@@ -1093,7 +1093,11 @@ export class SftpManager {
     const editLimit = fileLimits.get().sftpEditBytes;
     if (data.length > editLimit) throw new Error(`File is larger than ${formatMb(editLimit)} MB (limit: Settings → Files & Preview).`);
     if (expectedMtime && !force) {
-      const st = await client.stat(clean).catch(() => null);
+      const st = await client.stat(clean).catch((e) => {
+        // A deleted file may be recreated; any other failure means the conflict check did not run.
+        if (e?.code === 2 || e?.code === 'ENOENT' || /no such file/i.test(e?.message || '')) return null;
+        throw new Error(`Could not check the remote file before saving: ${e?.message || e}`);
+      });
       if (st && Number(st.modifyTime) && Number(st.modifyTime) !== Number(expectedMtime)) {
         const err = new Error('The file changed on the server since you opened it. Save again to overwrite it.');
         err.code = 'REMOTE_CHANGED';
@@ -1101,7 +1105,8 @@ export class SftpManager {
       }
     }
     await client.put(data, clean);
-    const after = await client.stat(clean).catch(() => null);
+    const statAfter = () => client.stat(clean).catch(() => null);
+    const after = (await statAfter()) || (await statAfter());
     return { ok: true, path: clean, size: data.length, mtime: Number(after?.modifyTime) || 0 };
   }
 
