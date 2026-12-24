@@ -476,6 +476,7 @@ export function createDiffView(deps) {
     const { monaco } = rt;
     const sides = tab.data.sides;
     const path = (sides.relPath || tab.relPath || 'file').replace(/^\/+/, '');
+    const leftPath = (sides.leftRelPath || path).replace(/^\/+/, '');
     const leftText = sides.left?.text ?? '';
     const rightText = sides.right?.text ?? '';
     let rec = recs.get(tab);
@@ -487,8 +488,8 @@ export function createDiffView(deps) {
     }
     if (!rec) {
       const seq = ++modelSeq;
-      const mk = (which, text) => monaco.editor.createModel(text, undefined, monaco.Uri.from({ scheme: 'sidekick-diff', authority: which, path: `/${seq}/${path}` }));
-      rec = { original: mk('original', leftText), modified: mk('modified', rightText), data: tab.data, path, viewState: null, changes: [], revealed: false };
+      const mk = (which, text, p) => monaco.editor.createModel(text, undefined, monaco.Uri.from({ scheme: 'sidekick-diff', authority: which, path: `/${seq}/${p}` }));
+      rec = { original: mk('original', leftText, leftPath), modified: mk('modified', rightText, path), data: tab.data, path, viewState: null, changes: [], revealed: false };
       recs.set(tab, rec);
     } else if (rec.data !== tab.data) {
       // The diff was reloaded (stage / revert / file changed on disk): keep scroll and folds
