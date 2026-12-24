@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <style>
+    .sk-flow{stroke-dasharray:1 3;animation:6s infinite both}
+    .sk-flow-a{animation-name:a}.sk-flow-c{animation-name:c}.sk-flow-b{animation-name:b}
+    @keyframes a{0%{stroke-dashoffset:1.02;animation-timing-function:ease-in}8%,80%{stroke-dashoffset:0;animation-timing-function:ease-in}88%,to{stroke-dashoffset:-1.02}}
+    @keyframes c{0%,6%{stroke-dashoffset:1.02}13%,86%{stroke-dashoffset:0}93%,to{stroke-dashoffset:-1.02}}
+    @keyframes b{0%,11%{stroke-dashoffset:1.02;animation-timing-function:ease-out}22%,91%{stroke-dashoffset:0;animation-timing-function:ease-out}99%,to{stroke-dashoffset:-1.02}}
+    @media (prefers-reduced-motion:reduce){.sk-flow{animation:none}}
+  </style>
+  <defs>
+    <linearGradient id="sk-a" x1="100" y1="20" x2="30" y2="66" gradientUnits="userSpaceOnUse"><stop stop-color="#8ff0ff"/><stop offset="1" stop-color="#1d6bff"/></linearGradient>
+    <linearGradient id="sk-b" x1="98" y1="62" x2="26" y2="108" gradientUnits="userSpaceOnUse"><stop stop-color="#2447f5"/><stop offset="1" stop-color="#a855f7"/></linearGradient>
+    <linearGradient id="sk-c" x1="36" y1="46" x2="92" y2="82" gradientUnits="userSpaceOnUse"><stop stop-color="#1746c9"/><stop offset="1" stop-color="#1b2fa8"/></linearGradient>
+    <mask id="sk-ma" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><path class="sk-flow sk-flow-a" d="M110 27H56C38 27 32 38 29 60" pathLength="1" stroke="#fff" stroke-width="38"/></mask>
+    <mask id="sk-mc" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><path class="sk-flow sk-flow-c" d="M20 36L112 84" pathLength="1" stroke="#fff" stroke-width="48"/></mask>
+    <mask id="sk-mb" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><path class="sk-flow sk-flow-b" d="M104 66C102 92 92 100 74 100H18" pathLength="1" stroke="#fff" stroke-width="38"/></mask>
+  </defs>
+  <path d="M34 34L44 33L93 60C101 64 104 70 104 78C104 83 103 87 98 90L34 58C29 55 27 50 27 43Z" fill="url(#sk-c)" mask="url(#sk-mc)"/>
+  <path d="M27 42C27 25 38 14 55 14H94C100 14 104 18 104 24C104 34 97 41 87 41H50C40 41 33 45 30 53C28 50 27 46 27 42Z" fill="url(#sk-a)" mask="url(#sk-ma)"/>
+  <path d="M104 86C104 103 93 114 76 114H34C28 114 24 110 24 104C24 94 31 87 41 87H81C91 87 98 83 101 75C103 78 104 82 104 86Z" fill="url(#sk-b)" mask="url(#sk-mb)"/>
+</svg>

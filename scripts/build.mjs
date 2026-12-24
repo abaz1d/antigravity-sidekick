@@ -111,7 +111,7 @@ async function buildEditorPayload() {
     .replace(/(16px\/1\s+)codicon\b/g, '$1"sk-monaco-codicon"');
   const code = `(()=>{const s=document.createElement('style');s.id='skMonacoCss';s.textContent=${JSON.stringify(editorCss)};document.head.appendChild(s)})();\n${js}`;
   const payload = `${code}\n/*__SK_ASSETS__*/\n${assets}`;
-  return { b64: gzipSync(payload, { level: 9 }).toString('base64'), rawKb: payload.length / 1024 };
+  return { gz: gzipSync(payload, { level: 9 }), rawKb: payload.length / 1024 };
 }
 
 // ---- PDF viewer payload (pdf.js parser + in-process worker), unpacked on first PDF open ----
@@ -135,7 +135,7 @@ async function buildPdfPayload() {
     legalComments: 'none',
   });
   const js = res.outputFiles[0].text;
-  return { b64: gzipSync(js, { level: 9 }).toString('base64'), rawKb: js.length / 1024 };
+  return { gz: gzipSync(js, { level: 9 }), rawKb: js.length / 1024 };
 }
 
 async function buildBrowserPayload(entry, sourcefile) {
@@ -151,7 +151,7 @@ async function buildBrowserPayload(entry, sourcefile) {
     legalComments: 'none',
   });
   const js = res.outputFiles[0].text;
-  return { b64: gzipSync(js, { level: 9 }).toString('base64'), rawKb: js.length / 1024 };
+  return { gz: gzipSync(js, { level: 9 }), rawKb: js.length / 1024 };
 }
 
 const editorPayload = await buildEditorPayload();
@@ -164,13 +164,15 @@ const xlsxPayload = await buildBrowserPayload(
   ["import JSZip from 'jszip';", 'globalThis.__skJszip = JSZip;'].join('\n'),
   'xlsx-entry.js',
 );
-const htmlWithEditor = html.replace(
-  '<!--__MONACO_PAYLOAD__-->',
-  () =>
-    `<script type="text/plain" id="skMonacoPayload">${editorPayload.b64}</script>\n<script type="text/plain" id="skPdfPayload">${pdfPayload.b64}</script>\n<script type="text/plain" id="skDocxPayload">${docxPayload.b64}</script>\n<script type="text/plain" id="skXlsxPayload">${xlsxPayload.b64}</script>`,
-);
+// The viewer payloads stay out of app.html: the server hands them to the UI when they are first needed.
+const runtimeDir = join(distDir, 'runtime');
+mkdirSync(runtimeDir, { recursive: true });
+const payloads = { monaco: editorPayload, pdf: pdfPayload, docx: docxPayload, xlsx: xlsxPayload };
+for (const [name, p] of Object.entries(payloads)) writeFileSync(join(runtimeDir, `${name}.gz`), p.gz);
+const outHtml = html.replace('<!--__MONACO_PAYLOAD__-->', '');
 
 const outFile = join(distDir, 'app.html');
-writeFileSync(outFile, htmlWithEditor, 'utf-8');
-const kb = (Buffer.byteLength(htmlWithEditor, 'utf-8') / 1024).toFixed(1);
-console.log(`Built ${outFile} (${kb} KB; editor payload ${(editorPayload.b64.length / 1024).toFixed(0)} KB packed, ${editorPayload.rawKb.toFixed(0)} KB unpacked on first file open; PDF payload ${(pdfPayload.b64.length / 1024).toFixed(0)} KB packed, ${pdfPayload.rawKb.toFixed(0)} KB unpacked on first PDF open; Word payload ${(docxPayload.b64.length / 1024).toFixed(0)} KB packed, ${docxPayload.rawKb.toFixed(0)} KB unpacked on first .docx open; Excel payload ${(xlsxPayload.b64.length / 1024).toFixed(0)} KB packed, ${xlsxPayload.rawKb.toFixed(0)} KB unpacked on first .xlsx open)`);
+writeFileSync(outFile, outHtml, 'utf-8');
+const kb = (Buffer.byteLength(outHtml, 'utf-8') / 1024).toFixed(1);
+const sizes = Object.entries(payloads).map(([name, p]) => `${name} ${(p.gz.length / 1024).toFixed(0)} KB`);
+console.log(`Built ${outFile} (${kb} KB; on demand from dist/runtime: ${sizes.join(', ')})`);

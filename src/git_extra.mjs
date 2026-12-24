@@ -121,13 +121,17 @@ async function showBlob(root, spec) {
 }
 
 function readWorking(root, rel) {
+  return readSideFile(join(root, rel), rel);
+}
+
+/** Reads a file on disk into the diff-side shape (text, image preview, binary, or >2 MB cap). */
+export function readSideFile(absPath, relForExt = '') {
   try {
-    const abs = join(root, rel);
-    const st = statSync(abs);
+    const st = statSync(absPath);
     if (!st.isFile()) return { exists: false, text: '' };
     if (st.size > MAX_SIDE_BYTES) return { exists: true, tooLarge: true, text: '' };
-    const buf = readFileSync(abs);
-    if (looksBinary(buf)) return { exists: true, binary: true, text: '', ...imageInfo(rel, buf) };
+    const buf = readFileSync(absPath);
+    if (looksBinary(buf)) return { exists: true, binary: true, text: '', ...imageInfo(relForExt || absPath, buf) };
     return { exists: true, text: buf.toString('utf8') };
   } catch {
     return { exists: false, text: '' };
