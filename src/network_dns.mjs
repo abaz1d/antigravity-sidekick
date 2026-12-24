@@ -9,6 +9,7 @@ import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { shQuote } from './shared.mjs';
 
 const execFileAsync = promisify(execFile);
 const NETWORKSETUP = '/usr/sbin/networksetup';
@@ -20,10 +21,6 @@ function normalizeServer(raw) {
     .trim()
     .toLowerCase();
   return isIP(v.split('%')[0]) ? v : '';
-}
-
-function shQuote(val) {
-  return `'${String(val).replace(/'/g, `'\\''`)}'`;
 }
 
 function ipv4ToInt(ip) {

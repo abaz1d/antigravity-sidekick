@@ -1031,10 +1031,6 @@ function sanitizeTunnelName(raw) {
   return clean;
 }
 
-function shQuote(val) {
-  return `'${String(val).replace(/'/g, "'\\''")}'`;
-}
-
 export function extractConfFilesFromZipBase64(zipBase64) {
   const buf = Buffer.from(String(zipBase64 || ''), 'base64');
   if (buf.length === 0 || buf.length > 2 * 1024 * 1024) {

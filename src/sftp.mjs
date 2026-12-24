@@ -21,7 +21,7 @@ import { expandTilde, getHostPassword, validateHostFields } from './ssh_hosts.mj
 import { createHostVerifier } from './known_hosts.mjs';
 import { IMAGE_MIME_BY_EXT, MEDIA_MIME_BY_EXT } from './file_editor.mjs';
 import { fileLimits, formatMb } from './file_limits.mjs';
-import { isBinaryBuffer } from './shared.mjs';
+import { isBinaryBuffer, shQuote } from './shared.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -86,12 +86,6 @@ export function parseModeString(mode) {
   const clean = String(mode ?? '').trim();
   if (!/^[0-7]{3,4}$/.test(clean)) throw new Error('Permissions must be an octal mode like 644 or 0755.');
   return parseInt(clean, 8);
-}
-
-function shQuote(val) {
-  const s = String(val ?? '');
-  if (s.includes('\0')) throw new Error('Invalid null byte in path.');
-  return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
 function splitNameExt(fileName) {
