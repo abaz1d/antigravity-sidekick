@@ -1997,7 +1997,10 @@ let insecureDispatcher = null;
  */
 function getInsecureDispatcher() {
   if (insecureDispatcher) return insecureDispatcher;
-  const globalAgent = globalThis[Symbol.for('undici.globalDispatcher.1')];
+  // Node 26 registers undici's constructable Agent under .2 and wraps .1 in Dispatcher1Wrapper
+  const globalAgent =
+    globalThis[Symbol.for('undici.globalDispatcher.2')] ||
+    globalThis[Symbol.for('undici.globalDispatcher.1')];
   const Agent = globalAgent?.constructor;
   if (typeof Agent !== 'function') {
     throw new Error('Turning off TLS verification is not supported by this Node version. Turn it back on in Settings → API Client.');
@@ -2071,6 +2074,7 @@ function requestTemplateText(req) {
     req.auth?.value,
     req.body?.raw,
     ...(req.body?.form || []).flatMap((f) => [f.key, f.value]),
+    ...(req.vars?.pre || []).filter((v) => v?.enabled !== false).map((v) => v.value),
   ]
     .filter((x) => typeof x === 'string')
     .join('\n');
@@ -2206,16 +2210,29 @@ function mergeInheritedHeaders(inherited, own) {
 /**
  * Precedence, low to high: global < collection vars < environment < folder vars < request vars < runtime vars.
  * Values defined in files may reference earlier layers ({{host}}/api).
+ * When `secretSet` is passed, any variable whose value interpolates a secret key is tainted as secret too.
  */
-function applyVarLayers(baseVars, envOnlyVars, inherited, requestPre, runtime) {
+function applyVarLayers(baseVars, envOnlyVars, inherited, requestPre, runtime, secretSet = null) {
   const out = { ...baseVars };
+  const assign = (k, rawVal) => {
+    const val = String(rawVal ?? '');
+    if (secretSet) {
+      for (const ref of referencedVarKeys(val)) {
+        if (secretSet.has(ref)) {
+          secretSet.add(k);
+          break;
+        }
+      }
+    }
+    out[k] = interpolateVars(val, out);
+  };
   for (const [k, v] of Object.entries(inherited.collectionVars)) {
-    if (!Object.prototype.hasOwnProperty.call(envOnlyVars, k)) out[k] = interpolateVars(v, out);
+    if (!Object.prototype.hasOwnProperty.call(envOnlyVars, k)) assign(k, v);
   }
-  for (const [k, v] of Object.entries(inherited.folderVars)) out[k] = interpolateVars(v, out);
+  for (const [k, v] of Object.entries(inherited.folderVars)) assign(k, v);
   for (const row of requestPre || []) {
     const k = row.key.trim();
-    if (row.enabled && isSafeVarKey(k)) out[k] = interpolateVars(row.value, out);
+    if (row.enabled && isSafeVarKey(k)) assign(k, row.value);
   }
   for (const [k, v] of runtime) if (isSafeVarKey(k)) out[k] = v;
   return out;
@@ -2347,15 +2364,20 @@ function resolveRequestConnection(
 
   // Collection / folder / request variables and values captured from earlier responses
   const runtime = getRuntimeVars(workspace);
-  vars = applyVarLayers(vars, projectVars, inherited, req.vars?.pre, runtime);
-  // Captured values often are tokens: agent requests treat them as secrets
-  secretKeys = [...new Set([...secretKeys, ...runtime.keys()])];
 
   // Global secrets span every project, so agent requests never get them: a repo's own files could
-  // otherwise name any host as trusted. Removing them also keeps them out of later WebSocket payloads.
+  // otherwise name any host as trusted. Check and strip them BEFORE applyVarLayers so vars.pre /
+  // folder vars cannot copy a global secret into a new variable name.
   if (restrictSecretsToKnownHosts) {
     const globalOnly = globalSecrets.filter((k) => !Object.prototype.hasOwnProperty.call(projectVars, k));
-    const used = referencedVarKeys(requestTemplateText(req));
+    const allRefText = [
+      requestTemplateText(req),
+      ...Object.values(inherited.collectionVars || {}),
+      ...Object.values(inherited.folderVars || {}),
+    ]
+      .filter((x) => typeof x === 'string')
+      .join('\n');
+    const used = referencedVarKeys(allRefText);
     const blocked = globalOnly.filter((k) => used.has(k));
     if (blocked.length > 0) {
       throw new Error(
@@ -2365,6 +2387,11 @@ function resolveRequestConnection(
     }
     for (const k of globalOnly) delete vars[k];
   }
+
+  // Captured values often are tokens: agent requests treat them as secrets. Taint derived vars too.
+  const secretSet = new Set([...secretKeys, ...runtime.keys()]);
+  vars = applyVarLayers(vars, projectVars, inherited, req.vars?.pre, runtime, secretSet);
+  secretKeys = [...secretSet];
 
   const usedSecrets = [...referencedVarKeys(requestTemplateText(req))].filter(
     (k) => secretKeys.includes(k) && Object.prototype.hasOwnProperty.call(vars, k),
