@@ -1,11 +1,11 @@
 // Usage: a compact readout in the status bar (CPU, RAM, remaining AI quota); clicking it opens a "Usage" tab with the details
 // (AI quota, AI token usage, Sidekick's own usage + child processes, and the whole device).
 // Light by design: one poll in flight at a time, adaptive interval (3 s with the tab on screen,
-// 5 s for the status bar only), nothing while the page is hidden. Updates patch the DOM in place,
+// 10 s for the status bar only), nothing while the page is hidden. Updates patch the DOM in place,
 // so the poller never re-renders the viewer.
 
 const DETAIL_MS = 3000;
-const PILL_MS = 5000;
+const PILL_MS = 10000;
 const WARN_PCT = 85;
 const DANGER_PCT = 95;
 

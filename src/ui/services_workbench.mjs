@@ -13,7 +13,7 @@ const WB_ICONS = {
   runAll: ci('run-all'),
   refresh: ci('refresh'),
   hotReload: ci('flame'),
-  hotRestart: ci('refresh'),
+  hotRestart: ci('debug-rerun'),
   close: ci('close'),
   copy: ci('copy'),
   info: ci('info'),

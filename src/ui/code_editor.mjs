@@ -367,8 +367,9 @@ export function createCodeEditorController({
   }
 
   function ensureTabEditorInitialized(tab) {
-    if (!tab || tab.kind !== 'file' || !tab.data || tab.data.binary) return;
-    const diskContent = String(tab.data.content ?? '');
+    if (!tab || !tab.data || tab.data.binary) return;
+    if (tab.kind !== 'file' && tab.kind !== 'commit') return;
+    const diskContent = String(tab.kind === 'commit' ? (tab.data.diff ?? '') : (tab.data.content ?? ''));
     if (tab.savedContent === undefined || (!tab.dirty && !tab.conflict)) {
       tab.savedContent = diskContent;
       tab.savedLines = diskContent.split(/\r?\n/);
@@ -827,7 +828,8 @@ export function createCodeEditorController({
     }
     if (!rec) {
       const uri = monaco.Uri.from({ scheme: 'sidekick', path: `/${++modelSeq}/${name.replace(/^\/+/, '')}` });
-      const model = monaco.editor.createModel(tab.editContent ?? '', tab.untitled || tab.virtual ? 'plaintext' : undefined, uri);
+      const langId = tab.kind === 'commit' ? 'diff' : tab.untitled || tab.virtual ? 'plaintext' : undefined;
+      const model = monaco.editor.createModel(tab.editContent ?? '', langId, uri);
       model.detectIndentation(true, getSettings?.().tabSize === 2 ? 2 : 4);
       rec = { model, viewState: null, synced: tab.editContent, name };
       models.set(tab, rec);
@@ -964,7 +966,7 @@ export function createCodeEditorController({
     rt.ensureLanguage(rec.model.getLanguageId());
     ed.updateOptions({
       ...editorFontOptions(),
-      readOnly: Boolean(tab.data?.truncated || tab.data?.readOnly),
+      readOnly: Boolean(tab.kind === 'commit' || tab.data?.truncated || tab.data?.readOnly),
       wordWrap: wordWrap ? 'on' : 'off',
       ariaLabel: `Code Editor for ${tab.name}`,
     });
@@ -1316,7 +1318,10 @@ export function createCodeEditorController({
 
     if (d.truncated) {
       notice.hidden = false;
-      notice.textContent = `Large file (${(d.size / 1024).toFixed(1)} KB) — opened read-only to prevent truncation on save.`;
+      notice.textContent =
+        activeTab.kind === 'commit'
+          ? 'Diff truncated to 256 KB for fast preview.'
+          : `Large file (${(d.size / 1024).toFixed(1)} KB) — opened read-only to prevent truncation on save.`;
     }
 
     body.classList.remove('scroller');

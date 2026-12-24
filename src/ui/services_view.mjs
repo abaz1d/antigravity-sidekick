@@ -15,7 +15,7 @@ const SVC_ICONS = {
   runAll: ci('run-all'),
   loading: ci('loading', 'codicon-modifier-spin'),
   hotReload: ci('flame'),
-  hotRestart: ci('refresh'),
+  hotRestart: ci('debug-rerun'),
   workbench: ci('symbol-structure'),
 };
 

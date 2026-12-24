@@ -14,12 +14,17 @@
     .sk-boot-spinner{width:18px;height:18px;border:1.5px solid rgba(255,255,255,0.12);border-top-color:#3b82f6;border-radius:50%;animation:sk-boot-spin 0.75s linear infinite;}
     .sk-boot-label{font-size:12px;letter-spacing:0.02em;font-weight:500;}
     @keyframes sk-boot-spin{to{transform:rotate(360deg);}}
+    .sk-flow{stroke-dasharray:1 3;animation:sk-flow-in 0.48s ease-in both;}
+    .sk-flow-c{animation:sk-flow-in 0.42s linear 0.36s both;}
+    .sk-flow-b{animation:sk-flow-in 0.66s ease-out 0.66s both;}
+    @keyframes sk-flow-in{from{stroke-dashoffset:1.02;}to{stroke-dashoffset:0;}}
     @media (prefers-color-scheme: light){
       html[data-theme="dark"]:not([data-theme-mode]),html[data-theme="dark"]:not([data-theme-mode]) body,html[data-theme="dark"]:not([data-theme-mode]) #skBootOverlay{background:#f4f5f7;color:#525866;color-scheme:light;}
       html[data-theme="dark"]:not([data-theme-mode]) .sk-boot-spinner{border-color:rgba(15,23,42,0.14);border-top-color:#2563eb;}
     }
     @media (prefers-reduced-motion: reduce){
       #app.app-shell.ready,#skBootOverlay{transition:none;}
+      .sk-flow{animation:none;}
       .sk-boot-spinner{animation:none;border-top-color:#60a5fa;opacity:0.85;}
     }
   </style>
@@ -28,10 +33,17 @@
 <body style="background:#111214;color:#d4d4d8">
   <div id="skBootOverlay" aria-live="polite" aria-label="Loading Sidekick">
     <svg width="32" height="32" viewBox="0 0 128 128" fill="none" aria-hidden="true">
-      <rect x="12" y="12" width="104" height="104" rx="24" fill="#181b20" stroke="#313640" stroke-width="4"/>
-      <line x1="45" y1="36" x2="29" y2="92" stroke="#60a5fa" stroke-width="10" stroke-linecap="round"/>
-      <path d="M53 44L71 64L53 84" stroke="#fafafa" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-      <rect x="85" y="32" width="14" height="64" rx="7" fill="#2563eb"/>
+      <defs>
+        <linearGradient id="sk-boot-a" x1="100" y1="20" x2="30" y2="66" gradientUnits="userSpaceOnUse"><stop stop-color="#8ff0ff"/><stop offset="1" stop-color="#1d6bff"/></linearGradient>
+        <linearGradient id="sk-boot-b" x1="98" y1="62" x2="26" y2="108" gradientUnits="userSpaceOnUse"><stop stop-color="#2447f5"/><stop offset="1" stop-color="#a855f7"/></linearGradient>
+        <linearGradient id="sk-boot-c" x1="36" y1="46" x2="92" y2="82" gradientUnits="userSpaceOnUse"><stop stop-color="#1746c9"/><stop offset="1" stop-color="#1b2fa8"/></linearGradient>
+        <mask id="sk-boot-ma" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><path class="sk-flow sk-flow-a" d="M110 27H56C38 27 32 38 29 60" pathLength="1" stroke="#fff" stroke-width="38"/></mask>
+        <mask id="sk-boot-mc" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><path class="sk-flow sk-flow-c" d="M20 36L112 84" pathLength="1" stroke="#fff" stroke-width="48"/></mask>
+        <mask id="sk-boot-mb" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><path class="sk-flow sk-flow-b" d="M104 66C102 92 92 100 74 100H18" pathLength="1" stroke="#fff" stroke-width="38"/></mask>
+      </defs>
+      <path d="M34 34L44 33L93 60C101 64 104 70 104 78C104 83 103 87 98 90L34 58C29 55 27 50 27 43Z" fill="url(#sk-boot-c)" mask="url(#sk-boot-mc)"/>
+      <path d="M27 42C27 25 38 14 55 14H94C100 14 104 18 104 24C104 34 97 41 87 41H50C40 41 33 45 30 53C28 50 27 46 27 42Z" fill="url(#sk-boot-a)" mask="url(#sk-boot-ma)"/>
+      <path d="M104 86C104 103 93 114 76 114H34C28 114 24 110 24 104C24 94 31 87 41 87H81C91 87 98 83 101 75C103 78 104 82 104 86Z" fill="url(#sk-boot-b)" mask="url(#sk-boot-mb)"/>
     </svg>
     <div class="sk-boot-spinner" aria-hidden="true"></div>
     <div class="sk-boot-label">Loading workspace…</div>
@@ -56,10 +68,17 @@
               <div class="empty-studio-head">
                 <div class="empty-logo-stage" aria-hidden="true">
                   <svg class="empty-logo" viewBox="0 0 128 128" fill="none">
-                    <rect x="12" y="12" width="104" height="104" rx="24" fill="var(--sk-sidebar-bg)" stroke="var(--sk-border-strong)" stroke-width="4"/>
-                    <line x1="45" y1="36" x2="29" y2="92" stroke="var(--sk-link-fg)" stroke-width="10" stroke-linecap="round"/>
-                    <path d="M53 44L71 64L53 84" stroke="var(--sk-text-bright)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-                    <rect x="85" y="32" width="14" height="64" rx="7" fill="var(--sk-badge-bg)"/>
+                    <defs>
+                      <linearGradient id="sk-home-a" x1="100" y1="20" x2="30" y2="66" gradientUnits="userSpaceOnUse"><stop stop-color="#8ff0ff"/><stop offset="1" stop-color="#1d6bff"/></linearGradient>
+                      <linearGradient id="sk-home-b" x1="98" y1="62" x2="26" y2="108" gradientUnits="userSpaceOnUse"><stop stop-color="#2447f5"/><stop offset="1" stop-color="#a855f7"/></linearGradient>
+                      <linearGradient id="sk-home-c" x1="36" y1="46" x2="92" y2="82" gradientUnits="userSpaceOnUse"><stop stop-color="#1746c9"/><stop offset="1" stop-color="#1b2fa8"/></linearGradient>
+                      <mask id="sk-home-ma" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><path class="sk-flow sk-flow-a" d="M110 27H56C38 27 32 38 29 60" pathLength="1" stroke="#fff" stroke-width="38"/></mask>
+                      <mask id="sk-home-mc" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><path class="sk-flow sk-flow-c" d="M20 36L112 84" pathLength="1" stroke="#fff" stroke-width="48"/></mask>
+                      <mask id="sk-home-mb" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><path class="sk-flow sk-flow-b" d="M104 66C102 92 92 100 74 100H18" pathLength="1" stroke="#fff" stroke-width="38"/></mask>
+                    </defs>
+                    <path d="M34 34L44 33L93 60C101 64 104 70 104 78C104 83 103 87 98 90L34 58C29 55 27 50 27 43Z" fill="url(#sk-home-c)" mask="url(#sk-home-mc)"/>
+                    <path d="M27 42C27 25 38 14 55 14H94C100 14 104 18 104 24C104 34 97 41 87 41H50C40 41 33 45 30 53C28 50 27 46 27 42Z" fill="url(#sk-home-a)" mask="url(#sk-home-ma)"/>
+                    <path d="M104 86C104 103 93 114 76 114H34C28 114 24 110 24 104C24 94 31 87 41 87H81C91 87 98 83 101 75C103 78 104 82 104 86Z" fill="url(#sk-home-b)" mask="url(#sk-home-mb)"/>
                   </svg>
                 </div>
                 <div class="empty-studio-meta">

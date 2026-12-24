@@ -2678,7 +2678,7 @@ export function createApiController({
                    ${API_ICONS.shield}
                    <div>
                      <div class="api-auth-inherit-title">${inheritedDesc || 'Inherits auth configuration from parent folder or collection.'}</div>
-                     <div class="status-muted" style="font-size:11.5px">Resolved automatically when executing this request.</div>
+                     <div class="status-muted" style="font-size:11px">Resolved automatically when executing this request.</div>
                    </div>
                  </div>`
               : req.auth.type === 'bearer'
@@ -3055,7 +3055,7 @@ export function createApiController({
           inspBody = `
             <div class="api-insp-sec">
               <div class="db-erd-insp-sec-title">${selEv.dir === 'in' ? 'Received' : selEv.dir === 'out' ? 'Sent' : 'System'} · ${esc(formatWsTime(selEv.ts))}</div>
-              ${selEv.bytes != null ? `<div class="status-muted" style="font-size:11.5px">${esc(formatBytes(selEv.bytes))}</div>` : ''}
+              ${selEv.bytes != null ? `<div class="status-muted" style="font-size:11px">${esc(formatBytes(selEv.bytes))}</div>` : ''}
             </div>
             <div class="api-insp-code-wrap scroller"><pre class="api-insp-code">${esc(formatted)}</pre></div>`;
         }
