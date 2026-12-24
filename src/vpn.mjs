@@ -1843,9 +1843,12 @@ export class TunnelStore {
     writeFileSync(confPath, confText, { mode: 0o600 });
     const wgVerb = verb === 'start' ? 'up' : 'down';
     recordVpnToggleError(target.id, null);
+    let warning;
     if (wgVerb === 'up') {
       await this.healStaleDnsBeforeUp().catch(() => {});
-      await this.rememberDnsBeforeUp(target).catch(() => {});
+      await this.rememberDnsBeforeUp(target).catch((err) => {
+        warning = `Could not record the current DNS, so it may not be restorable after disconnecting: ${err?.message || err}`;
+      });
     }
 
     if (hasPasswordlessWgRoot()) {
@@ -1896,6 +1899,7 @@ export class TunnelStore {
           targetId: target.id,
           targetName: target.name,
           targetState: nextState,
+          warning,
         };
       }
     } else {
@@ -1918,6 +1922,7 @@ export class TunnelStore {
       targetId: target.id,
       targetName: target.name,
       targetState: verb === 'start' ? 'connected' : 'disconnected',
+      warning,
     };
   }
 }

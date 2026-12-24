@@ -465,6 +465,7 @@ export function createVpnController({
           ? `Activating ${res.targetName}...`
           : `Deactivating ${res.targetName}...`,
       );
+      if (res.warning) showToast(res.warning, 'error');
       followupTimers.push(
         setTimeout(() => refresh({ silent: true }), 650),
         setTimeout(() => refresh({ silent: true }), 1600),
