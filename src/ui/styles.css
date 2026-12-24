@@ -9389,23 +9389,11 @@ select.db-field-input {
   gap: 8px;
   min-width: 0;
   width: 100%;
-  min-height: 40px;
-  padding: 6px 12px;
+  min-height: 37px;
+  padding: 0 12px; /* tabs reach the bottom hairline */
   background: var(--sk-tabbar-bg);
   border-bottom: 1px solid var(--sk-border);
   flex-shrink: 0;
-}
-
-.svc-wb-seg .api-seg-btn {
-  height: 24px;
-  padding: 0 11px;
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.svc-wb-seg .api-seg-btn.active {
-  background: var(--sk-badge-bg);
-  color: var(--sk-badge-fg);
 }
 
 .svc-wb-search {

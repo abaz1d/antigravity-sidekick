@@ -1034,10 +1034,10 @@ export function createServicesWorkbenchRenderer(ctx) {
     body.innerHTML = `
       <div class="svc-workbench ${wb.inspectorOpen ? 'has-inspector' : ''}">
         <div class="svc-wb-bar">
-          <div class="api-seg-group svc-wb-seg" role="tablist" aria-label="Services Workbench Mode">
-            <button type="button" class="api-seg-btn ${wb.mode === 'stack' ? 'active' : ''}" data-svc-wb-mode="stack">Stack</button>
-            <button type="button" class="api-seg-btn ${wb.mode === 'map' ? 'active' : ''}" data-svc-wb-mode="map">Map</button>
-            <button type="button" class="api-seg-btn ${wb.mode === 'ports' ? 'active' : ''}" data-svc-wb-mode="ports">Ports</button>
+          <div class="ssh-wb-seg" role="tablist" aria-label="Services Workbench Mode">
+            <button type="button" role="tab" aria-selected="${wb.mode === 'stack'}" class="${wb.mode === 'stack' ? 'is-active' : ''}" data-svc-wb-mode="stack">Stack</button>
+            <button type="button" role="tab" aria-selected="${wb.mode === 'map'}" class="${wb.mode === 'map' ? 'is-active' : ''}" data-svc-wb-mode="map">Map</button>
+            <button type="button" role="tab" aria-selected="${wb.mode === 'ports'}" class="${wb.mode === 'ports' ? 'is-active' : ''}" data-svc-wb-mode="ports">Ports</button>
           </div>
           ${
             wb.mode !== 'map'
