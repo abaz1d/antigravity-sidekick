@@ -1,9 +1,9 @@
 // In-process .docx viewer (docx-preview + jszip, ~170 KB packed once). Needs no LibreOffice, no network and no
 // Microsoft Office: the document is parsed in the UI and drawn as paged HTML. scripts/build.mjs packs the library into
-// dist/app.html as gzip+base64 inside an inert <script type="text/plain" id="skDocxPayload">; nothing touches it until
-// the first .docx is opened (same pattern as the PDF and Monaco payloads).
+// dist/runtime/docx.gz; nothing touches it until the first .docx is opened (see runtime_payload.mjs).
 
 import { fileLimits } from '../file_limits.mjs';
+import { loadRuntimeText } from './runtime_payload.mjs';
 
 export const DOCX_ZOOM_MIN = 0.5;
 export const DOCX_ZOOM_MAX = 3;
@@ -13,13 +13,6 @@ const liveViewers = new Set();
 
 function pruneDetachedViewers() {
   for (const v of [...liveViewers]) if (!v.host.isConnected) v.destroy();
-}
-
-function decodeBase64(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
 }
 
 export function clampDocxZoom(z) {
@@ -32,12 +25,7 @@ export function loadDocxRuntime() {
   if (globalThis.__skDocx?.renderAsync) return Promise.resolve(globalThis.__skDocx);
   if (runtimePromise) return runtimePromise;
   runtimePromise = (async () => {
-    const el = document.getElementById('skDocxPayload');
-    if (!el?.textContent) throw new Error('Word viewer payload missing from bundle');
-    if (typeof DecompressionStream === 'undefined') throw new Error('DecompressionStream unsupported');
-    const stream = new Blob([decodeBase64(el.textContent.trim())]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const code = await new Response(stream).text();
-    el.textContent = '';
+    const code = await loadRuntimeText('skDocxPayload', 'docx', 'Word viewer');
     const script = document.createElement('script');
     script.textContent = code;
     document.head.appendChild(script);

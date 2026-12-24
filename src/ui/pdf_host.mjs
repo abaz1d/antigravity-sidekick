@@ -1,10 +1,10 @@
 // Lightweight in-app PDF viewer. The host's sandboxed WebView can't be relied on to show the native PDF plugin
 // (<embed>/<iframe> are blocked by its CSP/sandbox), so pages are drawn to canvases with pdf.js instead.
-// scripts/build.mjs packs pdf.js (parser + in-process "fake worker", no Web Worker needed) into dist/app.html as
-// gzip+base64 inside an inert <script type="text/plain" id="skPdfPayload">. Nothing here touches it until the first PDF
-// is opened, so startup cost stays unchanged (same pattern as the Monaco payload).
+// scripts/build.mjs packs pdf.js (parser + in-process "fake worker", no Web Worker needed) into dist/runtime/pdf.gz.
+// Nothing here touches it until the first PDF is opened (same pattern as the Monaco payload, see runtime_payload.mjs).
 
 import { fileLimits } from '../file_limits.mjs';
+import { loadRuntimeText } from './runtime_payload.mjs';
 
 export const PDF_ZOOM_MIN = 0.5;
 export const PDF_ZOOM_MAX = 4;
@@ -17,23 +17,11 @@ function pruneDetachedViewers() {
   for (const v of [...liveViewers]) if (!v.host.isConnected) v.destroy();
 }
 
-function decodeBase64(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
 export function loadPdfRuntime() {
   if (runtimePromise) return runtimePromise;
   runtimePromise = (async () => {
     if (globalThis.__skPdfjs) return globalThis.__skPdfjs;
-    const el = document.getElementById('skPdfPayload');
-    if (!el?.textContent) throw new Error('PDF viewer payload missing from bundle');
-    if (typeof DecompressionStream === 'undefined') throw new Error('DecompressionStream unsupported');
-    const stream = new Blob([decodeBase64(el.textContent.trim())]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const code = await new Response(stream).text();
-    el.textContent = ''; // release the packed copy
+    const code = await loadRuntimeText('skPdfPayload', 'pdf', 'PDF viewer');
     const script = document.createElement('script');
     script.textContent = code;
     document.head.appendChild(script);

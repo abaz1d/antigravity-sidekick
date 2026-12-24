@@ -1,8 +1,8 @@
 // In-process .xlsx/.xlsm/.xltx viewer (jszip, ~28 KB packed once). Needs no LibreOffice, no network and no
 // Microsoft Excel: worksheets are parsed in the UI and rendered with the shared .db-grid table. scripts/build.mjs
-// packs jszip into dist/app.html as gzip+base64 inside <script type="text/plain" id="skXlsxPayload">; nothing
-// touches it until the first spreadsheet is opened.
+// packs jszip into dist/runtime/xlsx.gz; nothing touches it until the first spreadsheet is opened.
 import { fileLimits } from '../file_limits.mjs';
+import { loadRuntimeText } from './runtime_payload.mjs';
 import { esc } from '../highlight.mjs';
 
 export const XLSX_MAX_ROWS = 1000;
@@ -15,23 +15,11 @@ function pruneDetachedViewers() {
   for (const v of [...liveViewers]) if (!v.host.isConnected) v.destroy();
 }
 
-function decodeBase64(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
 export function loadXlsxRuntime() {
   if (globalThis.__skJszip?.loadAsync) return Promise.resolve(globalThis.__skJszip);
   if (runtimePromise) return runtimePromise;
   runtimePromise = (async () => {
-    const el = document.getElementById('skXlsxPayload');
-    if (!el?.textContent) throw new Error('Excel viewer payload missing from bundle');
-    if (typeof DecompressionStream === 'undefined') throw new Error('DecompressionStream unsupported');
-    const stream = new Blob([decodeBase64(el.textContent.trim())]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const code = await new Response(stream).text();
-    el.textContent = '';
+    const code = await loadRuntimeText('skXlsxPayload', 'xlsx', 'Excel viewer');
     const script = document.createElement('script');
     script.textContent = code;
     document.head.appendChild(script);

@@ -1,6 +1,8 @@
-// Loads the Monaco payload that scripts/build.mjs packs into dist/app.html (gzip + base64 in an inert
-// <script type="text/plain">) the first time a file is opened, then hands out one shared editor.
+// Loads the Monaco payload that scripts/build.mjs packs into dist/runtime/monaco.gz the first time a file is opened
+// (see runtime_payload.mjs), then hands out one shared editor.
 // Nothing here touches Monaco until loadEditorRuntime() is called, so startup stays as light as before.
+
+import { loadRuntimeText } from './runtime_payload.mjs';
 
 let runtimePromise = null;
 let runtime = null;
@@ -23,13 +25,6 @@ export function currentThemeKey() {
   return `${currentThemeKind()}:${el?.dataset?.theme || ''}:${el?.dataset?.themeMode || ''}`;
 }
 
-function decodeBase64(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
 export function getEditorRuntime() {
   return runtime;
 }
@@ -37,12 +32,7 @@ export function getEditorRuntime() {
 export function loadEditorRuntime() {
   if (runtimePromise) return runtimePromise;
   runtimePromise = (async () => {
-    const el = document.getElementById('skMonacoPayload');
-    if (!el?.textContent) throw new Error('Editor payload missing from bundle');
-    if (typeof DecompressionStream === 'undefined') throw new Error('DecompressionStream unsupported');
-    const stream = new Blob([decodeBase64(el.textContent.trim())]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const text = await new Response(stream).text();
-    el.textContent = ''; // release the packed copy
+    const text = await loadRuntimeText('skMonacoPayload', 'monaco', 'Editor');
     const marker = '\n/*__SK_ASSETS__*/\n';
     const cut = text.indexOf(marker);
     const code = cut >= 0 ? text.slice(0, cut) : text;
