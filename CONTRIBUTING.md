@@ -16,7 +16,7 @@ npm run build
 npm test
 ```
 
-- `npm run build` bundles the UI into `dist/app.html` (including Monaco and `vendor/vscode/assets.json.gz`).
+- `npm run build` bundles the UI into `dist/app.html`, and the heavy viewers (Monaco with `vendor/vscode/assets.json.gz`, PDF, Word, Excel) into `dist/runtime/`.
 - `npm test` runs the `node:test` suite with an in-memory secret store (`test/setup.mjs`) so it never touches your OS credential store. Set `SIDEKICK_TEST_REAL_KEYCHAIN=1` to run against the real OS credential store.
 - `npm run bench` runs micro-benchmarks for sync, launch, and menu bar helper overhead (see `benchmark/README.md`).
 

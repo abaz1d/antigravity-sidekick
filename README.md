@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/logo.svg" alt="Sidekick logo" width="84" height="84" />
+  <img src="assets/logo-animated.svg" alt="Sidekick logo" width="84" height="84" />
   <h1>Sidekick</h1>
   <p>Lightweight Antigravity IDE-style right-sidebar developer workbench running directly inside Antigravity Desktop's side panel as an MCP App.</p>
   <p>

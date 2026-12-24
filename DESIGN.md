@@ -50,7 +50,7 @@ typography:
     letterSpacing: "-0.01em"
   headline:
     fontFamily: "var(--font-sans, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif)"
-    fontSize: "0.84375rem"
+    fontSize: "0.8125rem"
     fontWeight: 600
     lineHeight: 1.4
     letterSpacing: "0em"
@@ -74,18 +74,18 @@ typography:
     letterSpacing: "0.05em"
   telemetry:
     fontFamily: "var(--font-sans, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif)"
-    fontSize: "0.71875rem"
+    fontSize: "0.6875rem"
     fontWeight: 500
     lineHeight: 1.739
     letterSpacing: "0em"
 rounded:
   none: "0px"
   xs: "2px"
-  sm: "3px"
+  sm: "4px"
   md: "4px"
-  lg: "5px"
+  lg: "4px"
   xl: "6px"
-  card: "8px"
+  card: "6px"
   pill: "999px"
 spacing:
   xxs: "2px"
@@ -241,13 +241,15 @@ Users can switch between all **12 workbench presets** via **Settings -> Appearan
 
 ### Hierarchy
 - **Title** (`600`, `16px`–`18px`, `1.2` line-height, `-0.01em` tracking): Welcome studio title, WireGuard tunnel heading, and Settings page title.
-- **Headline** (`600`, `13px`–`13.5px`, `1.4` line-height): Modal dialog titles and empty-state subheadings.
+- **Headline** (`600`, `13px`, `1.4` line-height): Modal dialog titles and empty-state subheadings.
 - **Body** (`400`, `13px`, `1.4` line-height): Default workbench density for tree rows, menus, inputs, buttons, and sidebar controls.
 - **Code** (`400`, `13.5px`, `1.6` / `21.6px` line-height): Monaco editor host, fallback code viewer, diff viewer, and search editor output.
 - **Label** (`600`, `11px`, `1.2` line-height, `0.04em`–`0.06em` tracking, uppercase): Sidebar view headers, collapsible section headers, terminal panel title, and palette/settings group labels.
-- **Telemetry** (`500`, `11.5px`, `20px` line-height, `tabular-nums`): Bottom status bar items, count badges (`10.5px`), and port badges.
+- **Telemetry** (`500`, `11px`, `20px` line-height, `tabular-nums`): Bottom status bar items, count badges (`11px`), and port badges.
 
 ### Named Rules
+**The Five-Size Rule.** CSS text uses `10px` (micro badges only), `11px`, `12px`, `13px`, and `14px`, plus `16px`/`18px`/`28px` for titles and the logo stage. No half-pixel sizes.
+
 **The Fixed-Scale Hierarchy Rule.** Rank UI regions through weight (`600`), uppercase micro-labels (`11px`, `0.05em` tracking), and ink polarity (`chalk-ink` vs `slate-muted`) rather than scaling headings above `18px`.
 
 **The Tabular Numerals Rule.** Apply `font-variant-numeric: tabular-nums` on every counter badge, status bar readout, port number, and telemetry table cell so numbers align cleanly during live updates.
@@ -300,9 +302,9 @@ Sidekick is **flat by default**. Structural hierarchy is conveyed through steppe
 
 Form language favors crisp, machined edges with restrained corner radii calibrated by element scale:
 - **Flush Chrome (`0px`):** Activity bar, sidebar, tab bar, tab items, status bar, terminal drawer, and inline tree rename boxes remain square so `1px` hairline seams meet cleanly without gaps.
-- **Micro Controls (`2px`–`3px`):** Select boxes (`2px`), inline code highlights (`2px`), search toggle pills (`3px`), keycaps (`4px`), inline confirm strips (`4px`), and tree/status badges.
-- **Standard Interactive (`5px`–`6px`):** Action buttons (`5px`), `.input-wrap` text fields (`5px`), icon buttons (`5px`), context menu items (`3px`) inside menus (`5px`), activity rail capsules (`6px`), empty shortcut tables (`6px`), and settings/WireGuard section cards (`6px`).
-- **Focused Containers (`8px`):** Welcome studio card, Command Palette box, and modal confirm dialogs.
+- **Micro Controls (`2px`):** Select boxes, inline code highlights.
+- **Standard Interactive (`4px`):** Action buttons, `.input-wrap` text fields, icon buttons, search toggle pills, keycaps, context menu items, confirm strips, tree/status badges.
+- **Focused Containers (`6px`):** Welcome studio card, Command Palette box, settings cards, activity rail buttons, and modal confirm dialogs.
 - **Capsules & Dots (`999px` / `50%`):** Count badges, activity badges, toggle switches (`9px` track), status dots (`7px`), and hover scrollbars (`7px`).
 
 **Signature Signal-Strip Device:** A `3px × 12px` vertical pill (`1.5px` radius) sits at the leading edge of editor tabs (subtle seam at rest, Amber when dirty, Cobalt when active), selected Explorer tree rows, active terminal split rows, selected VPN tunnels, and selected API requests, paired with a `2px` bottom bar on active editor tabs and terminal titles and a `2px` right-edge marker on active Activity Bar buttons.
@@ -311,32 +313,34 @@ Form language favors crisp, machined edges with restrained corner radii calibrat
 
 ### Buttons
 Compact, predictable controls sized for high-density toolbars and forms (`130ms` color/background transitions).
-- **Shape:** Gently rounded technical rectangles (`5px` radius).
+- **Shape:** Gently rounded technical rectangles (`4px` radius).
 - **Primary (`.btn-sm.primary`, `.empty-open-btn`, `.scm-primary-btn`):** Signal Cobalt fill (`cobalt-signal`) with Pure Sheet text (`#ffffff`), `26px` height (`28px`–`30px` for SCM/Welcome primary), `0 10px` padding, `500` weight; shifts to Cobalt Press (`cobalt-press`) on hover.
 - **Secondary (`.btn-sm.secondary`, `.empty-secondary-btn`, `.action-chip`):** Secondary Steel fill (`secondary-steel` dark / `#e5e7eb` light) with `1px` Strong Seam border and Zinc Ink text; lifts to `#2b303a` (dark) / `#d1d5db` (light) on hover.
 - **Danger (`.btn-sm.danger`):** Transparent background with `1px` 48%-opacity Coral Alert border and Coral Alert text; fills solid Coral Alert with `#ffffff` text on hover.
-- **Icon / Toggle Buttons (`.icon-btn`, `.toggle-pill`):** `22px`–`24px` (`5px` radius) transparent icon triggers shifting to subtle toolbar hover wash; checked state uses `22%` Cobalt wash with `1px` Cobalt Focus outline.
+- **Icon / Toggle Buttons (`.icon-btn`, `.toggle-pill`):** `22px`–`24px` (`4px` radius) transparent icon triggers shifting to subtle toolbar hover wash; checked state uses `22%` Cobalt wash with `1px` Cobalt Focus outline.
 
 ### Chips & Badges
 Compact indicators for counts, keyboard hints, and action filters.
-- **Count Badges (`.section-count`, `.pane-badge`, `.activity-badge`):** Full pill (`999px` radius), `10.5px` (`9.5px` on activity rail), `600` weight, `tabular-nums`, muted count fill (`#252a34` dark / `#e2e5eb` light) or Signal Cobalt when alerting.
+- **Count Badges (`.section-count`, `.pane-badge`, `.activity-badge`):** Full pill (`999px` radius), `11px` (`10px` on activity rail), `600` weight, `tabular-nums`, muted count fill (`#252a34` dark / `#e2e5eb` light) or Signal Cobalt when alerting.
 - **Keycaps (`.kbd`):** `4px` radius, `20px` height, `0 6px` padding, monospace `11px`, Sidebar ground with `1px` Strong Seam border.
 
 ### Cards / Containers
 Structured liner-note containers without heavy elevation.
-- **Studio Welcome Card (`.empty-studio-card`):** `8px` radius, Elevated Carbon / Pure Sheet fill, `1px` Hairline Seam border, `20px` padding, displaying the preserved `logo.svg` mark, monospace workspace path, and hairlined `.empty-shortcuts` table (`6px` radius).
+- **Studio Welcome Card (`.empty-studio-card`):** `6px` radius, Elevated Carbon / Pure Sheet fill, `1px` Hairline Seam border, `20px` padding, displaying the ribbon "S" `logo.svg` mark, which flows in once when shown, monospace workspace path, and hairlined `.empty-shortcuts` table (`6px` radius).
 - **Settings & WireGuard Cards (`.settings-rows`, `.wg-card`):** `6px` radius, Sidebar Slate / Pure Sheet surface, `1px` Hairline or Strong Seam border, internal rows separated by `1px` horizontal hairlines (`11px 14px` or `8px 12px` padding).
 
 ### Inputs / Fields
 Tight, inline-capable text controls with high focus legibility.
-- **Style (`.input-wrap`, `.settings-text`, `.hosts-input`):** `28px` height (`26px` in host forms, `32px` in settings search), `4px`–`5px` radius, Elevated Carbon / Pure Sheet fill, `1px` Control Stroke border, `0 4px 0 8px` padding with optional inline `.toggle-pill` options (`Aa`, `ab`, `.*`).
+- **Style (`.input-wrap`, `.settings-text`, `.hosts-input`):** `28px` height (`26px` in host forms, `32px` in settings search), `4px` radius, Elevated Carbon / Pure Sheet fill, `1px` Control Stroke border, `0 4px 0 8px` padding with optional inline `.toggle-pill` options (`Aa`, `ab`, `.*`).
 - **Focus:** `1px` border shift to Electric Cobalt Focus (`cobalt-focus`), suppressing inner input outline so the wrapper acts as a unified control.
 - **Validation:** Inline tree rename errors shift border to Crimson Error Stroke (`crimson-stroke`) with an attached `12px` validation message drawer directly underneath.
 
 ### Navigation
 Right-aligned rail and integrated tab strips built for muscle memory.
 - **Activity Bar (`.activity-bar`):** `46px` fixed right rail (`6px 0` padding, `3px` gap), `36px × 34px` buttons (`6px` radius). Active item receives Rail Capsule / Pure Sheet background, Chalk/Obsidian ink, and a `2px` vertical Electric Cobalt edge marker on the right rail border.
-- **Editor Tabs (`.tabs-bar`, `.tab-item`):** `36px` high, `84px` min-width (`240px` max), `1px` right hairline divider, `12.5px` label, `3px × 12px` leading signal tick (`::before`), `2px` bottom Cobalt active bar (`::after`), and hover-revealed `20px` close slot.
+- **Sub Tabs (view switches inside a tab or sidebar):** transparent, `12px` / `500`, `2px` Cobalt Focus underline on the active one (API, Database, SSH, VPN). Pills are for filters and display modes only.
+- **Counts:** `.sk-count` / `.section-count` pill, never "(N)" in a heading or tab label. Buttons may keep "(N)" (e.g. `Delete (3)`).
+- **Editor Tabs (`.tabs-bar`, `.tab-item`):** `36px` high, `84px` min-width (`240px` max), `1px` right hairline divider, `12px` label, `3px × 12px` leading signal tick (`::before`), `2px` bottom Cobalt active bar (`::after`), and hover-revealed `20px` close slot.
 - **Status Bar (`.statusbar`):** `26px` bottom telemetry bar with `20px`-tall interactive items (`4px` radius, `11.5px` tabular numerals) showing branch, refresh, change count, terminal toggle, VPN dot, privacy toggle, system rings, file metadata, and update pill.
 
 ### Signal-Strip Row (Signature Component)
@@ -359,6 +363,6 @@ All five operational sidebars (`vpn`, `hosts`, `api`, `db`, `services`) share on
 ### Don't:
 - **Don't** add drop shadows (`box-shadow`) to resting cards, sidebar sections, tabs, or inline buttons.
 - **Don't** introduce unprompted accent hues (gradients, neon glows, decorative pills) outside the Signal Cobalt / Emerald / Amber / Coral palette.
-- **Don't** replace or alter the Sidekick `/sk` Prompt logo mark (`assets/logo.svg`) or strip keyboard shortcut hints from toolbars and welcome rows.
+- **Don't** replace or alter the Sidekick ribbon "S" logo mark (`assets/logo.svg`); its gradient and one-time flow-in are exceptions for the logo only. Don't strip keyboard shortcut hints from toolbars and welcome rows.
 - **Don't** hardcode dark-only or light-only hex colors in component styles when a semantic `--sk-*` CSS custom property exists.
 - **Don't** use `window.confirm` or `window.alert` inside the sandboxed MCP App webview; use `.sk-dialog` or `.inline-confirm` patterns instead.
