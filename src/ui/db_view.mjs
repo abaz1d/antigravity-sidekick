@@ -2,6 +2,7 @@ import { esc } from '../highlight.mjs';
 import { ci } from './codicons.mjs';
 import { folderIconFor } from './file_icons.mjs';
 import { MONACO_SCROLLBAR } from './scrollbar_size.mjs';
+import { formatBytes as formatByteSize } from './system_monitor.mjs';
 import { hasRuntimePayload } from './runtime_payload.mjs';
 import { currentThemeKey, currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import {
@@ -136,14 +137,7 @@ function relativeTime(ts) {
   return `${Math.floor(d / 86_400_000)}d ago`;
 }
 
-function formatBytes(n) {
-  const v = Number(n);
-  if (!Number.isFinite(v) || v < 0) return '';
-  if (v < 1024) return `${v} B`;
-  if (v < 1024 ** 2) return `${(v / 1024).toFixed(1)} KB`;
-  if (v < 1024 ** 3) return `${(v / 1024 ** 2).toFixed(1)} MB`;
-  return `${(v / 1024 ** 3).toFixed(2)} GB`;
-}
+const formatBytes = (n) => formatByteSize(n, { startKb: false, mbDecimals: 1, empty: '' });
 
 let editorRuntimeFailed = false;
 let edThemeKind = null;

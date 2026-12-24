@@ -5,6 +5,7 @@ import { folderIconFor } from './file_icons.mjs';
 import { resolveApiLimits } from '../api_limits.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
 import { copyTextReliable } from './terminal_copy.mjs';
+import { formatBytes as formatByteSize } from './system_monitor.mjs';
 
 const API_ICONS = {
   importIcon: ci('sign-in'),
@@ -72,12 +73,7 @@ function formatResponseBody(r, pretty) {
   return r._prettyCache;
 }
 
-function formatBytes(n) {
-  const bytes = Number(n) || 0;
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+const formatBytes = (n) => formatByteSize(Number(n) || 0, { startKb: false, mbDecimals: 2, empty: '0 B' });
 
 function bytesToBase64(bytes) {
   let bin = '';

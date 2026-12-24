@@ -116,7 +116,7 @@ const SAFE_READ_ONLY_PRAGMAS = new Set([
   'quick_check',
 ]);
 
-function stripSqlCommentsAndSingleStrings(sql) {
+function stripSqlCommentsAndSingleStrings(sql, { hashComment = false } = {}) {
   let out = '';
   let inSingle = false;
   let inLineComment = false;
@@ -159,6 +159,10 @@ function stripSqlCommentsAndSingleStrings(sql) {
       }
       continue;
     }
+    if (hashComment && ch === '#') {
+      inLineComment = true;
+      continue;
+    }
     if (ch === '-' && next === '-') {
       inLineComment = true;
       i++;
@@ -186,13 +190,14 @@ function stripSqlCommentsAndSingleStrings(sql) {
   return out;
 }
 
-export function isReadOnlySql(sql) {
+export function isReadOnlySql(sql, { dialect = '' } = {}) {
   const raw = String(sql || '');
+  const hashComment = dialect === 'mysql';
   // Reject MySQL executable conditional comments (/*!50000 ... */) which hide statements from comment strippers
   if (/\/\*!/.test(raw)) return false;
   // Require a single statement under both standard-SQL and backslash-escape parsing so neither PG nor MySQL can split it
-  const stmtsStd = splitSqlStatements(raw, { backslashEscape: false });
-  const stmtsBs = splitSqlStatements(raw, { backslashEscape: true });
+  const stmtsStd = splitSqlStatements(raw, { backslashEscape: false, hashComment });
+  const stmtsBs = splitSqlStatements(raw, { backslashEscape: true, hashComment });
   if (stmtsStd.length !== 1 || stmtsBs.length !== 1) return false;
   const stmt = stmtsStd[0];
   const stripped = stmt
@@ -202,7 +207,7 @@ export function isReadOnlySql(sql) {
   if (!/^(?:SELECT|WITH|SHOW|DESCRIBE|DESC|EXPLAIN|PRAGMA)\b/i.test(stripped)) {
     return false;
   }
-  const noSingleStrings = stripSqlCommentsAndSingleStrings(stripped);
+  const noSingleStrings = stripSqlCommentsAndSingleStrings(stripped, { hashComment });
   // Strip double-quoted & backtick identifiers for mutating keyword check (so column names like "update" still work)
   const noStringsOrIdents = noSingleStrings
     .replace(/"(?:""|[^"])*"/g, '""')
@@ -430,7 +435,7 @@ function stableHash(input) {
 }
 
 // ---- SQL statement splitter (respects quotes, dollar-quoting & comments) ----
-export function splitSqlStatements(sql, { backslashEscape = false } = {}) {
+export function splitSqlStatements(sql, { backslashEscape = false, hashComment = false } = {}) {
   const s = String(sql || '');
   const stmts = [];
   let cur = '';
@@ -503,7 +508,10 @@ export function splitSqlStatements(sql, { backslashEscape = false } = {}) {
       continue;
     }
 
-    if (ch === '-' && next === '-') {
+    if (hashComment && ch === '#') {
+      cur += '#';
+      inLineComment = true;
+    } else if (ch === '-' && next === '-') {
       cur += '--';
       i++;
       inLineComment = true;
@@ -3812,7 +3820,7 @@ export class DbManager {
       }
     }
     if (conn.readOnly && !readOnly) {
-      const lockedOk = conn.driver === 'redis' ? isReadOnlyRedisCommand(tokenizeRedisCommand(trimmed)[0] || '') : isReadOnlySql(trimmed);
+      const lockedOk = conn.driver === 'redis' ? isReadOnlyRedisCommand(tokenizeRedisCommand(trimmed)[0] || '') : isReadOnlySql(trimmed, { dialect: conn.driver });
       if (!lockedOk) {
         throw new Error(`"${conn.label || conn.id}" is locked as read-only: only SELECT / SHOW / EXPLAIN (or read-only Redis commands) can run.`);
       }
@@ -3868,7 +3876,7 @@ export class DbManager {
       };
     }
 
-    if (readOnly && !isReadOnlySql(trimmed)) {
+    if (readOnly && !isReadOnlySql(trimmed, { dialect: conn.driver })) {
       throw new Error('Read-only mode only allows SELECT, WITH, SHOW, DESCRIBE, EXPLAIN, or read-only PRAGMA queries.');
     }
 

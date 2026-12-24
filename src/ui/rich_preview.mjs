@@ -3,6 +3,7 @@ import { clampDocxZoom, mountDocxViewer } from './docx_host.mjs';
 import { mountMicrosoftViewer } from './office_viewer.mjs';
 import { clampPdfZoom, mountNativePdf, mountPdfViewer, readPdfMode } from './pdf_host.mjs';
 import { mountXlsxViewer } from './xlsx_host.mjs';
+import { formatBytes as formatByteSize } from './system_monitor.mjs';
 
 const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.mdx']);
 const MERMAID_EXTS = new Set(['.mmd', '.mermaid']);
@@ -1212,12 +1213,7 @@ export function renderMarkdownHtml(mdText, { sourceLines = false } = {}) {
 
 // ---- Interactive Preview Surface Renderer ----
 
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes)) return '';
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
-}
+const formatBytes = (bytes) => formatByteSize(bytes, { startKb: false, mbDecimals: 1, empty: '' });
 
 function renderPdfPreview(activeTab, body, ps, { openExternalUrl, openWithSystemApp, openRelativeLink }, variant = null) {
     const mediaUrl = activeTab.data?.mediaUrl || '';

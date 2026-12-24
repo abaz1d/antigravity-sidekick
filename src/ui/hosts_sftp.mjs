@@ -4,6 +4,7 @@ import { fileLimits, formatMb } from '../file_limits.mjs';
 import { ci } from './codicons.mjs';
 import { createSshAdminPanels } from './ssh_admin.mjs';
 import { wireSashDrag } from './sash_drag.mjs';
+import { formatBytes as formatByteSize } from './system_monitor.mjs';
 
 function splitTags(text) {
   if (Array.isArray(text)) return text.map((t) => String(t || '').trim()).filter(Boolean);
@@ -158,13 +159,7 @@ export const SFTP_ARCHIVE_RE = /\.(tar\.(?:gz|bz2|xz)|tgz|tar|zip)$/i;
 const SFTP_STREAMABLE_RE = /\.(png|jpe?g|gif|webp|svg|ico|bmp|avif|mp4|webm|mov|m4v|mp3|wav|ogg|m4a|flac|aac)$/i;
 const sftpCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
-function formatBytes(bytes) {
-  const n = Number(bytes) || 0;
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
+const formatBytes = (bytes) => formatByteSize(Number(bytes) || 0, { startKb: false, mbDecimals: 1, empty: '0 B' });
 
 export function formatSpeed(bps) {
   const n = Number(bps) || 0;

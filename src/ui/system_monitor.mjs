@@ -9,12 +9,13 @@ const PILL_MS = 10000;
 const WARN_PCT = 85;
 const DANGER_PCT = 95;
 
-export function formatBytes(n) {
+export function formatBytes(n, { empty = '–', mbDecimals = null, startKb = true } = {}) {
   const v = Number(n);
-  if (!Number.isFinite(v) || v < 0) return '–';
-  if (v < 1024 ** 2) return `${Math.max(0, Math.round(v / 1024))} KB`;
-  if (v < 1024 ** 3) return `${Math.round(v / 1024 ** 2)} MB`;
-  if (v < 1024 ** 4) return `${(v / 1024 ** 3).toFixed(v < 10 * 1024 ** 3 ? 1 : 0)} GB`;
+  if (!Number.isFinite(v) || v < 0) return empty;
+  if (!startKb && v < 1024) return `${v} B`;
+  if (v < 1024 ** 2) return startKb ? `${Math.max(0, Math.round(v / 1024))} KB` : `${(v / 1024).toFixed(1)} KB`;
+  if (v < 1024 ** 3) return `${mbDecimals === null ? Math.round(v / 1024 ** 2) : (v / 1024 ** 2).toFixed(mbDecimals)} MB`;
+  if (v < 1024 ** 4) return `${(v / 1024 ** 3).toFixed(mbDecimals !== null ? 2 : v < 10 * 1024 ** 3 ? 1 : 0)} GB`;
   return `${(v / 1024 ** 4).toFixed(1)} TB`;
 }
 
