@@ -1342,10 +1342,6 @@ select {
   border-top: none;
 }
 
-.scm-repos-pane.is-multi-repo .tree-row {
-  padding-left: 30px !important;
-}
-
 .scm-repos-pane.is-multi-repo .scm-commit-box {
   padding-left: 28px;
 }

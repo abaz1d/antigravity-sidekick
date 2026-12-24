@@ -1,0 +1,338 @@
+/* =====================================================================================================
+   Sidebar trees (API Client, Database, SSH Hosts, Services, Source Control)
+
+   One grid for every tree, the same one the Explorer uses, so chevrons, icons and names line up across views:
+
+     8px + depth × 8px │ 16px slot │ 6px │ 16px icon │ 6px │ name ………… count / actions │ 12px
+
+   - `.sk-row`          one tree row; set its level with the inline custom property `--depth` (0 = top level)
+   - `.sk-row.is-leaf`  a row without a chevron: its content starts in the icon column, and a status dot
+                        (`.sk-slot`) may use the empty chevron slot
+   Indent guides are painted by ::after from --depth, so rows need no extra elements for them.
+   Loaded last (scripts/build.mjs).
+   ===================================================================================================== */
+.sidebar-body {
+  --sk-tree-indent: 8px;
+  --sk-tree-row: 26px;
+}
+
+.sidebar-body .sk-row {
+  --sk-tree-x: calc(8px + var(--depth, 0) * var(--sk-tree-indent));
+  gap: 0;
+  height: var(--sk-tree-row);
+  padding: 0 12px 0 var(--sk-tree-x);
+  border: 0;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.sidebar-body .sk-row.is-leaf {
+  padding-left: calc(var(--sk-tree-x) + 22px);
+}
+
+/* Two-line rows (hosts, snippets, ports, containers) */
+.sidebar-body .sk-row.is-tall {
+  height: auto;
+  min-height: 42px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.sidebar-body .sk-row::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 15px;
+  width: calc(var(--depth, 0) * var(--sk-tree-indent));
+  background: repeating-linear-gradient(to right, var(--sk-tree-guide) 0 1px, transparent 1px var(--sk-tree-indent));
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s linear;
+}
+
+.sidebar-body:hover .sk-row::after,
+body[data-indent-guides='always'] .sk-row::after {
+  opacity: 0.4;
+}
+
+body[data-indent-guides='none'] .sidebar-body .sk-row::after {
+  display: none;
+}
+
+/* A dot in the chevron slot, vertically centred on the row */
+.sidebar-body .sk-row > .sk-slot,
+.sidebar-body .sk-row .svc-state-dot {
+  position: absolute;
+  left: calc(var(--sk-tree-x) + 4.5px);
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.sidebar-body .sk-row .tree-chevron,
+.sidebar-body .sk-row .tree-icon {
+  width: 16px;
+  height: 16px;
+  margin: 0 6px 0 0;
+}
+
+/* Counts inside a tree are quiet numbers; the filled pill stays on section headers */
+.sidebar-body .sk-row .sk-row-count,
+.sidebar-body .sk-row .db-row-hint {
+  flex-shrink: 0;
+  min-width: 0;
+  height: auto;
+  margin-left: auto;
+  padding: 0 0 0 8px;
+  background: none;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--sk-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-body .sk-row .row-actions {
+  margin-left: 6px;
+}
+
+/* ---- Section headers share the grid: chevron in the slot, label in the icon column ---------------- */
+.sidebar-body .section-header:not(.sk-row, .explorer-panes *) {
+  gap: 6px;
+  padding: 0 12px 0 8px;
+}
+
+.sidebar-body .section-header:not(.sk-row, .explorer-panes *) .tree-chevron {
+  width: 16px;
+  height: 16px;
+}
+
+/* ---- API Client ------------------------------------------------------------------------------------ */
+/* Method column: wide enough for PATCH, so request names start at one x */
+.sidebar-body .api-req-row .api-method-tag {
+  width: 36px;
+  min-width: 36px;
+  margin-right: 6px;
+}
+
+.sidebar-body .api-folder-row.is-root {
+  font-weight: 500;
+  border-top: 0;
+  color: var(--sk-text-bright);
+}
+
+/* ---- Database -------------------------------------------------------------------------------------- */
+.sidebar-body .db-conn-row {
+  padding: 0 12px 0 8px;
+}
+
+.sidebar-body .db-conn-main {
+  gap: 0;
+  padding: 0;
+}
+
+.sidebar-body .db-conn-main > .tree-chevron {
+  margin-right: 6px;
+}
+
+.sidebar-body .db-conn-main > .db-dot {
+  margin: 0 9px 0 0;
+}
+
+/* The dot already says connected / failed, and the chevron says expanded */
+.sidebar-body .db-conn-row::before {
+  content: none;
+}
+
+.sidebar-body .db-mongo-db-main {
+  align-self: stretch;
+  height: auto;
+  gap: 0;
+  padding-left: 0;
+}
+
+.sidebar-body .db-mongo-db-actions {
+  margin-left: 6px;
+}
+
+.sidebar-body .db-table-list > .sk-row,
+.sidebar-body .db-mongo-db .sk-row {
+  flex-shrink: 0;
+}
+
+/* No guide for the connection itself: its header already frames the group, and a line that close to the
+   sidebar edge reads as a stray third border. Guides start at the database / namespace level. */
+.sidebar-body .db-conn-group .sk-row::after {
+  left: calc(15px + var(--sk-tree-indent));
+  width: calc((var(--depth, 1) - 1) * var(--sk-tree-indent));
+}
+
+/* Column list under a table: PK mark in the table's icon column, names under the table's name */
+.sidebar-body .db-col-peek {
+  padding: 2px 12px 6px calc(30px + var(--depth, 1) * var(--sk-tree-indent));
+  background: transparent;
+  border: 0;
+}
+
+.sidebar-body .db-col-peek-k {
+  width: 16px;
+}
+
+.sidebar-body .db-col-peek-more {
+  padding-left: 22px;
+}
+
+.sidebar-body .db-tree-msg,
+.sidebar-body .db-tree-error {
+  padding: 4px 12px 8px calc(30px + var(--depth, 1) * var(--sk-tree-indent)) !important;
+}
+
+/* Redis types read as a column of labels, like HTTP methods in the API Client */
+.sidebar-body .db-redis-key-row .db-redis-type {
+  justify-content: flex-start;
+  width: 36px;
+  min-width: 36px;
+  margin-right: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 11px;
+  letter-spacing: 0;
+}
+
+/* ---- SSH hosts & snippets --------------------------------------------------------------------------- */
+/* Folders are tree rows, not section titles: only HOSTS and SNIPPETS stay uppercase */
+.sidebar-body .hosts-subgroup.sk-row {
+  position: relative;
+  background: transparent;
+  letter-spacing: 0;
+  text-transform: none;
+  font-weight: 400;
+  color: var(--sk-text);
+}
+
+.sidebar-body .hosts-subgroup.sk-row:hover {
+  background: var(--sk-hover);
+}
+
+.sidebar-body .hosts-subgroup .hosts-group-icon {
+  margin-right: 6px;
+}
+
+.sidebar-body .hosts-subgroup .hosts-group-label {
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.sidebar-body .hosts-nested-card.sk-row::before {
+  content: none; /* the dot carries live / failed */
+}
+
+.sidebar-body .hosts-nested-card .host-card-title {
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.sidebar-body .hosts-nested-card .host-card-text,
+.sidebar-body .hosts-nested-card .snippet-card-main {
+  gap: 1px;
+}
+
+.sidebar-body .hosts-nested-card.has-tunnels .pf-tunnel-list {
+  padding: 0 0 4px; /* rules line up under the host name */
+}
+
+.sidebar-body .hosts-nested-card.has-tunnels > .sk-slot {
+  top: 21px;
+}
+
+/* ---- Services, ports & tasks ------------------------------------------------------------------------ */
+.sidebar-body .svc-group-label {
+  border: 0;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--sk-text);
+}
+
+.sidebar-body .svc-group-label .svc-group-running {
+  color: var(--sk-git-added);
+}
+
+.sidebar-body .svc-row.sk-row {
+  margin-left: 0;
+  gap: 0;
+}
+
+.sidebar-body .svc-row.sk-row.is-tall {
+  justify-content: center;
+}
+
+.sidebar-body .svc-row.svc-compact {
+  gap: 8px;
+}
+
+.sidebar-body .svc-row.svc-nested {
+  background: transparent;
+}
+
+.sidebar-body .svc-row:hover {
+  background: var(--sk-hover);
+}
+
+.sidebar-body .svc-row > .svc-strip,
+.sidebar-body .svc-row.is-running::before {
+  display: none; /* one status mark per row: the dot */
+}
+
+.sidebar-body .svc-row .svc-fold-btn {
+  position: absolute;
+  left: var(--sk-tree-x);
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.sidebar-body .svc-row .svc-port-badge {
+  min-width: 46px;
+}
+
+.sidebar-body .svc-subtoggle {
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px 0 8px;
+}
+
+.sidebar-body .svc-subtoggle .tree-chevron {
+  margin: 0;
+}
+
+/* Port, container and Compose actions wait for hover / focus like every other tree row, so names get the width */
+@media (hover: hover) {
+  .sidebar-body .svc-row.is-tall:not(.svc-hover-acts):not(:hover):not(:focus-within):not(.is-busy) {
+    padding-right: 12px !important;
+  }
+
+  .sidebar-body .svc-row.is-tall:not(.svc-hover-acts):not(:hover):not(:focus-within):not(.is-busy) .svc-row-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.sidebar-body .svc-row-sub.is-up {
+  color: var(--sk-git-added);
+}
+
+/* ---- Source Control ---------------------------------------------------------------------------------- */
+.sidebar-body .scm-repo-header {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 13px;
+  color: var(--sk-text-bright);
+}
+
+.sidebar-body .scm-repos-pane.is-multi-repo .section-header:not(.scm-repo-header) {
+  padding-left: 16px;
+}
+
+.sidebar-body .scm-repos-pane.is-multi-repo .scm-commit-box {
+  padding-left: 30px;
+}

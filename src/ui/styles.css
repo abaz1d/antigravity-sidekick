@@ -5604,7 +5604,7 @@ textarea {
 }
 
 .api-folder-row {
-  position: relative; /* anchors the .tree-guide indent lines */
+  position: relative; /* anchors the indent guides (tree.css) */
   display: flex;
   align-items: center;
   gap: 5px;
