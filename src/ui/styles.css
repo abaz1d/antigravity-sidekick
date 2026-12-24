@@ -12238,18 +12238,6 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   border-top: none;
 }
 
-.section-header.hosts-subgroup {
-  position: relative;
-  height: 26px;
-  padding-left: calc(6px + var(--depth, 1) * 14px);
-  background: transparent;
-  border-top: none;
-}
-
-.section-header.hosts-subgroup:hover {
-  background: var(--sk-hover);
-}
-
 .hosts-group-icon {
   font-style: normal;
   display: inline-flex;
@@ -12270,28 +12258,6 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   font-size: 12px;
   font-weight: 500;
   color: var(--sk-text);
-}
-
-.host-card.hosts-nested-card,
-.snippet-card.hosts-nested-card {
-  padding-left: calc(24px + var(--depth, 1) * 14px);
-  border-bottom: none;
-}
-
-.host-card.hosts-nested-card::after,
-.snippet-card.hosts-nested-card::after {
-  content: '';
-  position: absolute;
-  left: calc(24px + var(--depth, 1) * 14px);
-  right: 0;
-  bottom: 0;
-  height: 1px;
-  background: var(--sk-border);
-  pointer-events: none;
-}
-
-.hosts-list:hover .tree-guide {
-  opacity: 0.4;
 }
 
 .host-card.has-tunnels .host-card-actions {
@@ -12637,7 +12603,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   border-color: #dc2626;
 }
 .db-env-tag.is-staging {
-  color: #111214;
+  color: var(--sk-editor-bg);
   background: var(--sk-warning-fg);
   border-color: var(--sk-warning-fg);
 }

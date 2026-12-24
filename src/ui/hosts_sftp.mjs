@@ -923,33 +923,24 @@ export function createHostsAndSftpController({
       getLabel: (h) => h.label || h.hostname,
     });
 
-    const hostsGuidesHtml = (count) => {
-      let html = '';
-      for (let i = 0; i < count; i++) {
-        html += `<span class="tree-guide" style="left:${16 + i * 14}px" aria-hidden="true"></span>`;
-      }
-      return html;
-    };
-
     const renderGroupTree = (node, { depth, keyPrefix, forceOpen, renderItem, addAttr }) => {
       const out = [];
       for (const child of node.children) {
         const key = `${keyPrefix}:${child.path}`;
         const isOpen = forceOpen || !hostState.collapsedGroups.has(key);
         out.push(`
-          <div class="section-header hosts-subgroup" style="--depth:${depth}" role="button" tabindex="0" data-host-group="${esc(key)}" aria-expanded="${isOpen}">
-            ${hostsGuidesHtml(depth)}
+          <div class="section-header hosts-subgroup sk-row" style="--depth:${depth}" role="button" tabindex="0" data-host-group="${esc(key)}" aria-expanded="${isOpen}">
             <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
             <i class="hosts-group-icon" aria-hidden="true">${ICONS.folderClosed}</i>
             <div class="hosts-group-label">${esc(child.name)}</div>
-            <span class="section-count">${child.totalCount}</span>
+            <span class="section-count sk-row-count">${child.totalCount}</span>
             <span class="row-actions">
               <button type="button" class="row-action-btn" ${addAttr}="${esc(child.path)}" title="New in ${esc(child.path)}" aria-label="New in ${esc(child.path)}">${ICONS.plus}</button>
             </span>
           </div>`);
         if (isOpen) {
           out.push(...renderGroupTree(child, { depth: depth + 1, keyPrefix, forceOpen, renderItem, addAttr }));
-          for (const item of child.items) out.push(renderItem(item, depth));
+          for (const item of child.items) out.push(renderItem(item, depth + 1));
         }
       }
       return out;
@@ -992,7 +983,7 @@ export function createHostsAndSftpController({
         isLiveSess || activeCount > 0 ? 'is-live' : isErrSess ? 'is-error' : isConnSess ? 'is-connecting' : '';
       const rowCls = [
         'host-card',
-        'hosts-nested-card',
+        'hosts-nested-card sk-row is-leaf is-tall',
         tunnelsOpen ? 'has-tunnels' : '',
         activeCount > 0 ? 'has-live-tunnel' : '',
         isLiveSess ? 'is-live' : '',
@@ -1003,9 +994,8 @@ export function createHostsAndSftpController({
       const tagsTitle = (h.tags || []).length ? ` · tags: ${(h.tags || []).join(', ')}` : '';
       return `
               <div class="${rowCls}" style="--depth:${depth}" data-host-id="${esc(h.id)}">
-                ${hostsGuidesHtml(depth + 1)}
+                <span class="hosts-dot sk-slot ${dotCls}" aria-hidden="true"></span>
                 <button type="button" class="host-card-main" data-host-ssh="${esc(h.id)}" title="Open ${esc(PROTOCOL_LABELS[h.protocol || 'ssh'])} Terminal: ${esc(target)}${esc(tagsTitle)}">
-                  <span class="hosts-dot ${dotCls}" aria-hidden="true"></span>
                   <span class="host-card-text">
                     <span class="host-card-title">
                       <span class="host-card-name">${esc(h.label)}</span>
@@ -1098,12 +1088,11 @@ export function createHostsAndSftpController({
       if (recent.length && hostState.hosts.length > 3) {
         const recentOpen = !hostState.collapsedGroups.has('__recent__');
         listParts.push(`
-          <div class="section-header hosts-subgroup" style="--depth:1" role="button" tabindex="0" data-host-group="__recent__" aria-expanded="${recentOpen}">
-            ${hostsGuidesHtml(1)}
+          <div class="section-header hosts-subgroup sk-row" style="--depth:0" role="button" tabindex="0" data-host-group="__recent__" aria-expanded="${recentOpen}">
             <span class="tree-chevron">${recentOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
             <i class="hosts-group-icon" aria-hidden="true">${HOST_ICONS.queue}</i>
             <div class="hosts-group-label">Recent</div>
-            <span class="section-count">${recent.length}</span>
+            <span class="section-count sk-row-count">${recent.length}</span>
           </div>`);
         if (recentOpen) for (const h of recent) listParts.push(renderHostCard(h, { inRecent: true, depth: 1 }));
       }
@@ -1135,7 +1124,7 @@ export function createHostsAndSftpController({
       } else {
         listParts.push(
           ...renderGroupTree(hostTree, {
-            depth: 1,
+            depth: 0,
             keyPrefix: '__hostgrp__',
             forceOpen: Boolean(q),
             renderItem: (h, depth) => renderHostCard(h, { depth }),
@@ -1176,8 +1165,7 @@ export function createHostsAndSftpController({
     const renderSnippetCard = (sn, depth = 0) => {
       const preview = sn.command.split('\n')[0];
       return `
-            <div class="snippet-card hosts-nested-card" style="--depth:${depth}" data-snip-id="${esc(sn.id)}">
-              ${hostsGuidesHtml(depth + 1)}
+            <div class="snippet-card hosts-nested-card sk-row is-leaf is-tall" style="--depth:${depth}" data-snip-id="${esc(sn.id)}">
               <button type="button" class="snippet-card-main" data-snip-run="${esc(sn.id)}" title="Run snippet in active terminal">
                 <span class="host-card-title">
                   <span>${esc(sn.title)}</span>
@@ -1217,7 +1205,7 @@ export function createHostsAndSftpController({
         } else {
           listParts.push(
             ...renderGroupTree(snipTree, {
-              depth: 1,
+              depth: 0,
               keyPrefix: '__snippkg__',
               forceOpen: Boolean(q),
               renderItem: (sn, depth) => renderSnippetCard(sn, depth),
