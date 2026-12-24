@@ -76,6 +76,17 @@ export function createDiffView(deps) {
     return charW;
   }
 
+  function buildData(sides, extra = {}) {
+    const unsupported = Boolean(sides.left?.binary || sides.right?.binary || sides.left?.tooLarge || sides.right?.tooLarge);
+    return {
+      ...extra,
+      sides,
+      mode: sides.mode || extra.mode || 'compare',
+      unsupported,
+      model: unsupported ? null : prepareDiffModel(sides),
+    };
+  }
+
   async function load(tab) {
     const mode = diffModeForTab(tab);
     const sides = await callTool('sidekick_git_info', {
@@ -87,8 +98,7 @@ export function createDiffView(deps) {
       ...(tab.oldRelPath ? { oldRelPath: tab.oldRelPath } : {}),
       ...(tab.revisionRef ? { ref: tab.revisionRef } : {}),
     });
-    const unsupported = sides.left?.binary || sides.right?.binary || sides.left?.tooLarge || sides.right?.tooLarge;
-    tab.data = { sides, mode, unsupported: Boolean(unsupported), model: unsupported ? null : prepareDiffModel(sides) };
+    tab.data = buildData(sides, { mode });
     tab.diffFocusChange = tab.diffFocusChange ?? -1;
     tab._dvRows = null;
   }
@@ -775,5 +785,5 @@ export function createDiffView(deps) {
     }
   }
 
-  return { load, render, navigate, evictTab, getViewMode, setViewMode, saveViewState, relayout };
+  return { buildData, load, render, navigate, evictTab, getViewMode, setViewMode, saveViewState, relayout };
 }

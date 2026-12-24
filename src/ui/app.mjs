@@ -5,6 +5,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import { esc, highlightLine } from '../highlight.mjs';
+import { setRuntimeFetcher } from './runtime_payload.mjs';
 import { createTerminalController } from './terminal_drawer.mjs';
 import { createBottomPanel } from './bottom_panel.mjs';
 import { createOutputLog } from './output_log.mjs';
@@ -3420,7 +3421,8 @@ function reloadTabData(tab) {
         return;
       }
       if (tab.kind === 'compare') {
-        tab.data = typeof tab.load === 'function' ? await tab.load() : await loadCompareSpec(tab.compareSpec);
+        const raw = typeof tab.load === 'function' ? await tab.load() : await loadCompareSpec(tab.compareSpec);
+        tab.data = raw?.sides ? diffView.buildData(raw.sides, raw) : raw;
       } else if (tab.kind === 'commit') {
         tab.data = await tabCallTool('sidekick_git_info', {
           workspace: tab.workspace,
@@ -4366,6 +4368,28 @@ const codeEditorCtrl = createCodeEditorController({
   onEditorScroll: (tab) => syncSplitPreviewFromEditor(tab),
 });
 
+/** The icon for a tab, shared by both editor groups so one tab looks the same in either. */
+function tabIconHtml(t) {
+  const kinds = {
+    'search-editor': 'search',
+    compare: 'diff',
+    sftp: 'remote-explorer',
+    ssh: 'terminal',
+    terminals: 'terminal',
+    vpn: 'shield',
+    api: 'flame',
+    'db-table': 'database',
+    'db-query': 'database',
+    settings: 'settings-gear',
+    system: 'device-desktop',
+    services: 'server-process',
+  };
+  if (t.kind === 'commit') return ICONS.branch;
+  if (kinds[t.kind]) return ci(kinds[t.kind]);
+  const path = t.relPath || t.name;
+  return fileIconSvg(path, path?.includes('.') ? `.${path.split('.').pop().toLowerCase()}` : '');
+}
+
 const groupView = createGroupView({
   state,
   codeEditorCtrl,
@@ -4373,10 +4397,7 @@ const groupView = createGroupView({
   reloadTab: (tab) => reloadTabData(tab),
   closeTab: (key) => closeTab(key),
   previewOpts: (tab) => previewRenderOpts(tab),
-  tabIcon: (t) =>
-    t.kind === 'file' || t.kind === 'diff'
-      ? fileIconSvg(t.relPath || t.name, t.relPath?.includes('.') ? `.${t.relPath.split('.').pop().toLowerCase()}` : '')
-      : ci(t.kind === 'ssh' || t.kind === 'terminals' ? 'terminal' : t.kind?.startsWith('db') ? 'database' : t.kind === 'services' ? 'server-process' : 'file'),
+  tabIcon: (t) => tabIconHtml(t),
   tabBadge: (t) => (t.kind === 'ssh' ? sshTabBadgeHtml(t) : ''),
   openTabMenu: (e, key) => {
     const tab = state.tabs.find((t) => t.key === key);
@@ -5944,7 +5965,6 @@ function renderTabs() {
     backBtn +
     groupTabs
       .map((t) => {
-        const ext = t.relPath.includes('.') ? `.${t.relPath.split('.').pop().toLowerCase()}` : '';
         const apiMethod = t.kind === 'api' ? String(t.api?.request?.method || t.restoredMethod || 'GET').toUpperCase() : '';
         const apiShort = apiMethod === 'DELETE' ? 'DEL' : apiMethod === 'OPTIONS' ? 'OPT' : apiMethod;
         const apiMCls =
@@ -5959,32 +5979,7 @@ function renderTabs() {
                 : apiMethod === 'DELETE'
                   ? 'm-del'
                   : 'm-other';
-        const iconHtml =
-          t.kind === 'search-editor'
-            ? ci('search')
-            : t.kind === 'compare'
-            ? ci('diff')
-            : t.kind === 'commit'
-            ? ICONS.branch
-            : t.kind === 'sftp'
-              ? ci('remote-explorer')
-              : t.kind === 'ssh'
-                ? ci('terminal')
-                : t.kind === 'vpn'
-                  ? ci('shield')
-                  : t.kind === 'api'
-                    ? ci('flame')
-                    : t.kind === 'db-table' || t.kind === 'db-query'
-                      ? ci('database')
-                      : t.kind === 'settings'
-                        ? ci('settings-gear')
-                        : t.kind === 'system'
-                        ? ci('device-desktop')
-                        : t.kind === 'services'
-                        ? ci('server-process')
-                        : t.kind === 'terminals'
-                          ? ci('terminal')
-                          : fileIconSvg(t.relPath || t.name, ext);
+        const iconHtml = tabIconHtml(t);
         const badgeHtml =
           t.kind === 'search-editor'
             ? '<span class="tab-badge">SEARCH</span>'
@@ -6326,7 +6321,7 @@ function renderBreadcrumbs(activeTab) {
       `<button type="button" class="action-chip editor-action ${isSplitPreview ? 'is-checked' : ''}" id="btnSplitPreview" title="${isSplitPreview ? 'Close Split Preview' : 'Open Preview to the Side'}" aria-label="Open Preview to the Side" aria-pressed="${isSplitPreview}">${ci('split-horizontal')}</button>`,
     );
   }
-  if (activeTab.kind === 'file' && !activeTab.data?.binary && !activeTab.previewMode) {
+  if ((activeTab.kind === 'file' && !activeTab.data?.binary && !activeTab.previewMode) || (activeTab.kind === 'commit' && activeTab.data)) {
     actions.push(
       `<button type="button" class="action-chip editor-action ${codeEditorCtrl.isWordWrap() ? 'is-checked' : ''}" id="btnToggleWordWrap" title="Toggle Word Wrap (${IS_MAC ? '⌥Z' : 'Alt+Z'})" aria-label="Toggle Word Wrap" aria-pressed="${codeEditorCtrl.isWordWrap()}">${ci('word-wrap')}</button>`,
     );
@@ -6810,8 +6805,10 @@ function renderViewer() {
     searchCtrl.renderSearchEditorTab(activeTab, body);
     return;
   }
-  if (activeTab.kind === 'diff' && activeTab.data?.sides) {
+  if ((activeTab.kind === 'diff' || activeTab.kind === 'compare') && activeTab.data?.sides) {
     diffView.render(activeTab, body, notice);
+  } else if (activeTab.kind === 'commit' && activeTab.data) {
+    renderCodeBody(activeTab, body, notice);
   } else if (activeTab.kind === 'diff' || activeTab.kind === 'commit' || activeTab.kind === 'compare') {
     renderDiffBody(activeTab, body, notice);
   } else {
@@ -8258,7 +8255,7 @@ function wireEvents() {
     } else if (e.key === 'F5' && e.altKey && !mod) {
       // Go to next / previous change (VS Code ⌥F5 / ⇧⌥F5), in the diff editor or the code editor
       const t = state.tabs.find((x) => x.key === state.activeTabKey);
-      if (t?.kind === 'diff' && t.data?.model) {
+      if ((t?.kind === 'diff' || t?.kind === 'compare') && t.data?.model) {
         e.preventDefault();
         diffView.navigate(t, $('viewerBody'), e.shiftKey ? -1 : 1);
       } else if (editorGit.navigateChange(e.shiftKey ? -1 : 1)) e.preventDefault();

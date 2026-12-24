@@ -1776,10 +1776,20 @@ export function createSidekickServer(
           }
           case 'timeline_diff': {
             const repo = resolveWorkspaceRoot(args.repoRoot || ws);
-            return okResult('Commit diff', await commitFileDiff(repo, args.hash || '', args.relPath || ''));
+            const rel = args.relPath || '';
+            const hash = args.hash || '';
+            const [rawDiff, sides] = await Promise.all([
+              commitFileDiff(repo, hash, rel),
+              gitFileSides(repo, { relPath: rel, mode: 'commit', hash }).catch(() => null),
+            ]);
+            if (sides) sides.language = detectLanguage(basename(sides.relPath));
+            return okResult('Commit diff', { ...rawDiff, ...(sides ? { sides } : {}) });
           }
-          case 'compare':
-            return okResult('Compared', await compareSides(args.left || {}, args.right || {}));
+          case 'compare': {
+            const data = await compareSides(args.left || {}, args.right || {});
+            if (data.sides) data.sides.language = detectLanguage(basename(data.sides.relPath));
+            return okResult('Compared', data);
+          }
           case 'file_server': {
             const info = await termManager.ensureWsServer();
             return okResult('File server', {
@@ -1958,8 +1968,9 @@ export function createSidekickServer(
           if (!p) return okResult('No matches', { relPath: args.relPath, diff: 'No matches left in this file.' });
           const diff = await compareSides(
             { workspace: root, relPath: p.relPath },
-            { content: p.after, label: `${basename(p.relPath)} (Replace Preview)` },
+            { content: p.after, relPath: p.relPath, label: `${basename(p.relPath)} (Replace Preview)` },
           );
+          if (diff.sides) diff.sides.language = detectLanguage(basename(p.relPath));
           return okResult('Replace preview', { relPath: p.relPath, replacedCount: res.replacedCount, ...diff });
         }
         if (args.action === 'undo_replace') {

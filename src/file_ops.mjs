@@ -21,6 +21,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { realPath as realpathSync } from './shared.mjs';
+import { readSideFile } from './git_extra.mjs';
 import { resolveInsideWorkspace, resolveWorkspaceRoot } from './workspace.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -848,9 +849,21 @@ export async function commitFileDiff(repoRoot, hash, repoRelPath) {
   return { diff: stdout.length > max ? stdout.slice(0, max) : stdout || '(No changes to this file in this commit)', truncated: stdout.length > max };
 }
 
+const MAX_COMPARE_SIDE_BYTES = 2 * 1024 * 1024;
+
+function materializeSideData(side, materialized) {
+  if (side && typeof side.content === 'string') {
+    if (Buffer.byteLength(side.content, 'utf8') > MAX_COMPARE_SIDE_BYTES) {
+      return { exists: true, tooLarge: true, text: '' };
+    }
+    return { exists: true, text: side.content };
+  }
+  return readSideFile(materialized.path, materialized.label);
+}
+
 /**
- * Unified diff between two sides. Each side is { workspace, relPath } (file on disk) or
- * { content, label } (e.g. an unsaved editor buffer).
+ * Unified diff + Monaco side-by-side payload between two sides. Each side is
+ * { workspace, relPath } (file on disk) or { content, label } (e.g. an unsaved editor buffer).
  */
 export async function compareSides(left, right) {
   const tmp = mkdtempSync(join(tmpdir(), 'sidekick-cmp-'));
@@ -859,15 +872,18 @@ export async function compareSides(left, right) {
       if (side && typeof side.content === 'string') {
         const p = join(tmp, `${tag}-${basename(side.label || 'untitled')}`);
         writeFileSync(p, side.content);
-        return { path: p, label: side.label || 'untitled' };
+        return { path: p, label: side.label || 'untitled', rel: cleanRel(side.relPath || '') || side.label || 'untitled' };
       }
       const root = resolveWorkspaceRoot(side?.workspace || '');
-      const abs = resolveInsideWorkspace(root, cleanRel(side?.relPath));
+      const rel = cleanRel(side?.relPath);
+      const abs = resolveInsideWorkspace(root, rel);
       if (!statSync(abs).isFile()) throw new Error('Compare works on files only.');
-      return { path: abs, label: relOf(root, abs) };
+      return { path: abs, label: relOf(root, abs), rel };
     };
     const a = materialize(left, 'a');
     const b = materialize(right, 'b');
+    const leftSide = materializeSideData(left, a);
+    const rightSide = materializeSideData(right, b);
     const { stdout } = await git(tmp, ['diff', '--no-index', '--no-color', '--unified=3', '--', a.path, b.path], {
       okCodes: [1],
       maxBuffer: 8 * 1024 * 1024,
@@ -886,6 +902,15 @@ export async function compareSides(left, right) {
       rightLabel: b.label,
       identical: !stdout.trim(),
       diff: stdout.trim() ? rewritten : `Files are identical: ${a.label} ↔ ${b.label}`,
+      sides: {
+        relPath: b.rel || a.rel,
+        leftRelPath: a.rel,
+        mode: 'compare',
+        left: leftSide,
+        right: rightSide,
+        leftLabel: a.label,
+        rightLabel: b.label,
+      },
     };
   } finally {
     rmSync(tmp, { recursive: true, force: true });
