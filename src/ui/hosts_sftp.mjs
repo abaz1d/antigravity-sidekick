@@ -59,7 +59,7 @@ const HOST_ICONS = {
   retry: ci('debug-restart'),
   clearAll: ci('clear-all'),
   queue: ci('history'),
-  importIcon: ci('cloud-download'),
+  importIcon: ci('sign-in'),
   snippet: ci('symbol-snippet'),
   play: ci('play'),
   pasteCmd: ci('clippy'),
@@ -72,8 +72,6 @@ const HOST_ICONS = {
   permissions: ci('lock'),
   editFile: ci('go-to-file'),
   stop: ci('debug-stop'),
-  folder: ci('folder'),
-  folderOpen: ci('folder-opened'),
 };
 
 const HOSTS_COLLAPSED_KEY = 'sidekick_hosts_collapsed_v1';
@@ -942,7 +940,7 @@ export function createHostsAndSftpController({
           <div class="section-header hosts-subgroup" style="--depth:${depth}" role="button" tabindex="0" data-host-group="${esc(key)}" aria-expanded="${isOpen}">
             ${hostsGuidesHtml(depth)}
             <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
-            <i class="hosts-group-icon" aria-hidden="true">${isOpen ? HOST_ICONS.folderOpen : HOST_ICONS.folder}</i>
+            <i class="hosts-group-icon" aria-hidden="true">${ICONS.folderClosed}</i>
             <div class="hosts-group-label">${esc(child.name)}</div>
             <span class="section-count">${child.totalCount}</span>
             <span class="row-actions">
@@ -1067,7 +1065,7 @@ export function createHostsAndSftpController({
             <div class="hosts-tunnel-group">
               <div class="hosts-tunnel-host">
                 <span>${esc(h.label)}</span>
-                <span class="mono muted" style="font-size:10.5px">${rules.length} rule${rules.length > 1 ? 's' : ''}</span>
+                <span class="mono muted" style="font-size:11px">${rules.length} rule${rules.length > 1 ? 's' : ''}</span>
               </div>
               <div class="pf-tunnel-list">${rowsHtml}</div>
             </div>`);
@@ -1269,8 +1267,8 @@ export function createHostsAndSftpController({
         ? `
       <div class="hosts-subtabs" role="tablist" aria-label="Filter SSH view">
         <button type="button" role="tab" aria-selected="${activeSubtab === 'all'}" class="${activeSubtab === 'all' ? 'is-active' : ''}" data-hosts-subtab="all">All</button>
-        <button type="button" role="tab" aria-selected="${activeSubtab === 'hosts'}" class="${activeSubtab === 'hosts' ? 'is-active' : ''}" data-hosts-subtab="hosts">Hosts (${hostState.hosts.length})</button>
-        <button type="button" role="tab" aria-selected="${activeSubtab === 'tunnels'}" class="${activeSubtab === 'tunnels' ? 'is-active' : ''}" data-hosts-subtab="tunnels" title="${totalTunnelRules} port forwarding rule(s)">Tunnels${totalTunnelRules ? ` (${totalTunnelRules})` : ''}</button>
+        <button type="button" role="tab" aria-selected="${activeSubtab === 'hosts'}" class="${activeSubtab === 'hosts' ? 'is-active' : ''}" data-hosts-subtab="hosts">Hosts <span class="sk-count">${hostState.hosts.length}</span></button>
+        <button type="button" role="tab" aria-selected="${activeSubtab === 'tunnels'}" class="${activeSubtab === 'tunnels' ? 'is-active' : ''}" data-hosts-subtab="tunnels" title="${totalTunnelRules} port forwarding rule(s)">Tunnels${totalTunnelRules ? ` <span class="sk-count">${totalTunnelRules}</span>` : ''}</button>
         <button type="button" role="tab" aria-selected="${activeSubtab === 'snippets'}" class="${activeSubtab === 'snippets' ? 'is-active' : ''}" data-hosts-subtab="snippets">Snippets</button>
       </div>`
         : '';
@@ -3065,7 +3063,7 @@ export function createHostsAndSftpController({
         ? `
         <div class="sftp-queue-drawer scroller">
           <div class="sftp-queue-head">
-            <span>Transfer Queue & History (${list.length})</span>
+            <span>Transfer Queue & History <span class="sk-count">${list.length}</span></span>
             <button type="button" class="btn-sm secondary" data-sftp-clear-xfers="1">${HOST_ICONS.clearAll} Clear Finished</button>
           </div>
           ${list

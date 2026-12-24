@@ -1183,16 +1183,30 @@ export function createSshTabController({
           tab.ssh.activePaneId = pane.id;
           updatePaneClasses(tab);
         }
-        openContextMenu(
-          e,
-          buildTerminalContextMenuItems({
+        openContextMenu(e, [
+          ...buildTerminalContextMenuItems({
             term,
             onPaste: (txt) => {
               if (pane.alive) writeToPane(pane, txt);
             },
             showToast,
           }),
-        );
+          ...(pane.sessionId
+            ? [
+                { sep: true },
+                {
+                  label: 'Copy Sidekick ID',
+                  onClick: async () => {
+                    const ok = await copyTextReliable(pane.sessionId);
+                    showToast(
+                      ok ? `Copied Sidekick ID: ${pane.sessionId}` : 'Could not copy to clipboard',
+                      ok ? 'success' : 'error',
+                    );
+                  },
+                },
+              ]
+            : []),
+        ]);
       };
     }
 
@@ -1520,7 +1534,7 @@ export function createSshTabController({
       <div class="ssh-wb-tunnels-wrap">
         <div class="ssh-wb-tunnels-list">
           <div class="ssh-wb-section-hdr">
-            <span>Port Forwarding Rules (${tunnels.length})</span>
+            <span>Port Forwarding Rules <span class="sk-count">${tunnels.length}</span></span>
             ${host.id && host.source === 'local' ? `<button type="button" class="btn-sm secondary" data-wb-edit-host>Edit Rules…</button>` : ''}
           </div>
           ${rulesHtml}
@@ -1697,7 +1711,7 @@ export function createSshTabController({
           </div>`,
           )
           .join('')
-      : '<div class="muted" style="font-size:11.5px">No snippets saved yet.</div>';
+      : '<div class="muted" style="font-size:11px">No snippets saved yet.</div>';
 
     const tunnelsHtml = tunnels.length
       ? tunnels
@@ -1711,7 +1725,7 @@ export function createSshTabController({
               </div>`;
           })
           .join('')
-      : '<div class="muted" style="font-size:11.5px">No port forward rules.</div>';
+      : '<div class="muted" style="font-size:11px">No port forward rules.</div>';
 
     railEl.innerHTML = `
       <div class="ssh-rail-head">
@@ -1832,7 +1846,7 @@ export function createSshTabController({
       <div class="ssh-wb-seg" role="tablist" aria-label="SSH Workbench Mode">
         <button type="button" role="tab" aria-selected="${ssh.wbMode === 'terminal'}" class="${ssh.wbMode === 'terminal' ? 'is-active' : ''}" data-ssh-wb-mode="terminal">Terminal</button>
         ${canSftp ? `<button type="button" role="tab" aria-selected="${ssh.wbMode === 'sftp'}" class="${ssh.wbMode === 'sftp' ? 'is-active' : ''}" data-ssh-wb-mode="sftp">SFTP</button>` : ''}
-        <button type="button" role="tab" aria-selected="${ssh.wbMode === 'tunnels'}" class="${ssh.wbMode === 'tunnels' ? 'is-active' : ''}" data-ssh-wb-mode="tunnels">Tunnels (${tunnels.length})</button>
+        <button type="button" role="tab" aria-selected="${ssh.wbMode === 'tunnels'}" class="${ssh.wbMode === 'tunnels' ? 'is-active' : ''}" data-ssh-wb-mode="tunnels">Tunnels <span class="sk-count">${tunnels.length}</span></button>
         <button type="button" role="tab" aria-selected="${ssh.wbMode === 'config'}" class="${ssh.wbMode === 'config' ? 'is-active' : ''}" data-ssh-wb-mode="config">Config</button>
       </div>
       <div class="ssh-wb-hdr-right">

@@ -862,8 +862,8 @@ test('VPN 2-Tier Workbench supports inline peek, segmented modes, peer inspector
     ctrl.renderVpnTabBody(activeTab, viewerEl);
 
     // Sidebar groups Active vs Profiles & toggles inline peek without opening tab
-    assert.ok(sidebarEl.innerHTML.includes('Active &amp; Alerts (1)'));
-    assert.ok(sidebarEl.innerHTML.includes('Profiles (1)'));
+    assert.ok(sidebarEl.innerHTML.includes('Active &amp; Alerts <span class="sk-count">1</span>'));
+    assert.ok(sidebarEl.innerHTML.includes('Profiles <span class="sk-count">1</span>'));
     sidebarEl.querySelector('[data-vpn-peek-row="wg_1"]').click();
     assert.equal(openedTabs.length, 0);
     assert.ok(sidebarEl.querySelector('.vpn-peek-drawer').textContent.includes('vpn1.example:51820'));

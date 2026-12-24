@@ -80,7 +80,7 @@
   --sk-activity-active: #1f242d;
   --sk-font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   --sk-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  --sk-code-font-size: 13.5px;
+  --sk-code-font-size: 13px;
   --sk-code-line-height: 21.6px;
   --sk-tab-size: 2;
   --sk-activity-fg: #fafafa;
@@ -961,7 +961,7 @@ textarea {
   border-right: 1px solid var(--sk-border);
   color: var(--sk-text-muted);
   background: var(--sk-tabbar-bg);
-  font-size: 13.5px;
+  font-size: 13px;
   white-space: nowrap;
   position: relative;
   flex-shrink: 0;
@@ -1062,7 +1062,7 @@ textarea {
   gap: 4px;
   height: 24px;
   padding: 0 8px;
-  border-radius: 3px;
+  border-radius: 4px;
   font-size: 12px;
   color: var(--sk-text);
   background: transparent;
@@ -1192,7 +1192,7 @@ textarea {
   max-width: 420px;
   background: var(--sk-widget-bg);
   border: 1px solid var(--sk-border);
-  border-radius: 8px;
+  border-radius: 6px;
   padding: 20px;
   display: flex;
   flex-direction: column;
@@ -1267,7 +1267,7 @@ textarea {
   width: 100%;
   height: 34px;
   padding: 0 14px;
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--sk-badge-bg);
   color: var(--sk-badge-fg);
   font-size: 13px;
@@ -1293,7 +1293,7 @@ textarea {
   width: 100%;
   height: 34px;
   padding: 0 14px;
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-border-strong);
   color: var(--sk-text);
@@ -1313,7 +1313,7 @@ textarea {
 
 .empty-ws-heading {
   margin: 22px 0 8px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--sk-text);
 }
@@ -1354,7 +1354,7 @@ textarea {
 }
 
 .empty-ws-path {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   max-width: 100%;
   overflow: hidden;
@@ -1385,7 +1385,7 @@ textarea {
 
 .explorer-no-folder-text {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.5;
   color: var(--sk-text-muted);
 }
@@ -1395,10 +1395,10 @@ textarea {
   height: 28px;
   min-height: 28px;
   padding: 0 12px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-badge-bg);
   color: var(--sk-badge-fg);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
@@ -1416,7 +1416,7 @@ textarea {
   flex-direction: column;
   gap: 0;
   margin-top: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   border: 1px solid var(--sk-border);
   border-radius: 6px;
   background: var(--sk-editor-bg);
@@ -1627,7 +1627,7 @@ textarea {
   padding: 0 10px;
   background: var(--sk-sidebar-bg);
   border-top: 1px solid var(--sk-border);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.03em;
   text-transform: uppercase;
@@ -1658,7 +1658,7 @@ textarea {
   padding: 0 6px;
   height: 18px;
   line-height: 18px;
-  border-radius: 9px;
+  border-radius: 6px;
   background: var(--sk-selected);
   color: var(--sk-text);
   flex-shrink: 0;
@@ -1775,7 +1775,7 @@ textarea {
 }
 
 .git-code {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   margin-left: auto;
   padding-left: 6px;
@@ -1820,7 +1820,7 @@ textarea {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-icon);
 }
 
@@ -1862,7 +1862,7 @@ textarea {
   justify-content: center;
   width: 22px;
   height: 16px;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-icon);
   position: relative;
 }
@@ -1903,7 +1903,7 @@ textarea {
   align-items: center;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-input-border);
-  border-radius: 3px;
+  border-radius: 4px;
   padding: 0 3px 0 8px;
   height: 28px;
   gap: 1px;
@@ -1934,8 +1934,8 @@ textarea {
   min-width: 22px;
   height: 22px;
   padding: 0 3px;
-  border-radius: 3px;
-  font-size: 11.5px;
+  border-radius: 4px;
+  font-size: 11px;
   font-family: var(--sk-font-mono);
   color: var(--sk-text-muted);
   user-select: none;
@@ -2092,7 +2092,7 @@ textarea {
   justify-content: center;
   width: 20px;
   height: 20px;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-icon);
   flex-shrink: 0;
 }
@@ -2112,7 +2112,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text);
   flex-shrink: 0;
 }
@@ -2126,7 +2126,7 @@ textarea {
 .btn-sm {
   height: 24px;
   padding: 0 10px;
-  border-radius: 3px;
+  border-radius: 4px;
   font-size: 12px;
   font-weight: 500;
   display: inline-flex;
@@ -2185,7 +2185,7 @@ textarea {
   text-align: left;
   padding: 2px 4px;
   margin-left: -4px;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-text);
 }
 
@@ -2196,11 +2196,11 @@ textarea {
 
 .git-meta-pill {
   margin-left: auto;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   font-family: var(--sk-font-mono);
   padding: 1px 6px;
-  border-radius: 3px;
+  border-radius: 4px;
   flex-shrink: 0;
 }
 
@@ -2222,7 +2222,7 @@ textarea {
   display: flex;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-input-border);
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
 .scm-msg-wrap:focus-within {
@@ -2263,7 +2263,7 @@ textarea {
 
 .scm-msg-input::-webkit-scrollbar-thumb {
   background: transparent;
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
 .scm-msg-input:hover::-webkit-scrollbar-thumb,
@@ -2281,7 +2281,7 @@ textarea {
   right: 3px;
   width: 24px;
   height: 24px;
-  border-radius: 3px;
+  border-radius: 4px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2367,7 +2367,7 @@ textarea {
   padding: 5px 7px;
   background: var(--sk-bg);
   border: 1px solid var(--sk-input-border);
-  border-radius: 3px;
+  border-radius: 4px;
   outline: none;
   resize: vertical;
   font-size: 12px;
@@ -2409,8 +2409,8 @@ textarea {
   padding: 0 10px;
   background: var(--sk-badge-bg);
   color: var(--sk-badge-fg);
-  border-radius: 3px 0 0 3px;
-  font-size: 12.5px;
+  border-radius: 4px 0 0 4px;
+  font-size: 12px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
@@ -2419,7 +2419,7 @@ textarea {
 }
 
 .scm-primary-btn.full-radius {
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
 .scm-primary-btn:hover:not(:disabled) {
@@ -2438,7 +2438,7 @@ textarea {
   margin-left: 1px;
   background: var(--sk-badge-bg);
   color: var(--sk-badge-fg);
-  border-radius: 0 5px 5px 0;
+  border-radius: 0 4px 4px 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2470,7 +2470,7 @@ textarea {
   gap: 10px;
   width: 100%;
   padding: 5px 12px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text);
   text-align: left;
   white-space: nowrap;
@@ -2561,7 +2561,7 @@ textarea {
   max-width: 128px;
   height: 20px;
   padding: 0 4px;
-  border-radius: 3px;
+  border-radius: 4px;
   border: 1px solid var(--sk-border-strong);
   background: var(--sk-input-bg, var(--sk-bg));
   color: var(--sk-text);
@@ -2592,7 +2592,7 @@ textarea {
   width: 100%;
   height: 26px;
   padding: 0 10px 0 14px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text);
   text-align: left;
   white-space: nowrap;
@@ -2657,7 +2657,7 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-family: var(--sk-font-mono);
   padding: 0 6px;
   height: 18px;
@@ -2696,7 +2696,7 @@ textarea {
 
 .sidebar-empty {
   padding: 16px 12px;
-  font-size: 13.5px;
+  font-size: 13px;
   color: var(--sk-text-muted);
   line-height: 1.5;
 }
@@ -2771,7 +2771,7 @@ textarea {
   min-width: 17px;
   height: 17px;
   padding: 0 4px;
-  border-radius: 9px;
+  border-radius: 6px;
   background: var(--sk-badge-bg);
   color: var(--sk-badge-fg);
   font-size: 11px;
@@ -2799,7 +2799,7 @@ textarea {
   align-items: center;
   justify-content: space-between;
   padding: 0 10px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text-muted);
   flex-shrink: 0;
   user-select: none;
@@ -2882,7 +2882,7 @@ textarea {
   flex-direction: column;
   background: var(--sk-sidebar-bg);
   border: 1px solid var(--sk-border-strong);
-  border-radius: 5px;
+  border-radius: 4px;
   box-shadow: 0 8px 24px var(--sk-widget-shadow);
   overflow: hidden;
   opacity: 1;
@@ -2944,7 +2944,7 @@ textarea {
   gap: 8px;
   width: 100%;
   padding: 7px 12px;
-  font-size: 13.5px;
+  font-size: 13px;
   color: var(--sk-text);
   text-align: left;
 }
@@ -3087,7 +3087,7 @@ textarea {
 .toast-action {
   height: 22px;
   padding: 0 8px;
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
 .toast-message {
@@ -3453,7 +3453,7 @@ textarea {
   gap: 5px;
   height: 24px;
   padding: 0 7px;
-  border-radius: 3px;
+  border-radius: 4px;
   font-size: 12px;
   color: var(--sk-text-muted);
   white-space: nowrap;
@@ -3573,7 +3573,7 @@ textarea {
   width: 100%;
   height: 26px;
   padding: 0 6px 0 8px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text);
   text-align: left;
   white-space: nowrap;
@@ -3655,13 +3655,13 @@ textarea {
 }
 
 .term-tree-title {
-  font-size: 12.5px;
+  font-size: 12px;
   color: inherit;
   flex-shrink: 0;
 }
 
 .term-tree-sub {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3744,7 +3744,7 @@ textarea {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--sk-text-bright);
 }
@@ -3758,7 +3758,7 @@ textarea {
 
 .host-card-meta,
 .snippet-card-cmd {
-  font-size: 11.5px;
+  font-size: 11px;
   font-family: var(--sk-font-mono);
   color: var(--sk-text-muted);
   overflow: hidden;
@@ -3772,7 +3772,7 @@ textarea {
   line-height: 15px;
   color: var(--sk-text-muted);
   border: 1px solid var(--sk-border-strong);
-  border-radius: 3px;
+  border-radius: 4px;
   padding: 0 4px;
   flex-shrink: 0;
 }
@@ -3832,12 +3832,16 @@ textarea {
 
 /* ---- SSH Hosts Sidebar View ---- */
 .hosts-controls {
-  padding: 8px;
+  padding: 6px 8px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   border-bottom: 1px solid var(--sk-border);
   flex-shrink: 0;
+}
+
+.hosts-controls:has(.hosts-subtabs) {
+  padding-bottom: 0;
 }
 
 .hosts-quick-row {
@@ -3857,40 +3861,50 @@ textarea {
 }
 
 .hosts-subtabs {
-  display: grid;
-  grid-template-columns: 36px 1fr 1.15fr 1fr;
+  display: flex;
+  align-items: stretch;
   gap: 2px;
-  padding: 2px;
-  background: var(--sk-editor-bg);
-  border: 1px solid var(--sk-border);
-  border-radius: 5px;
+  margin: 0 -8px;
+  padding: 0 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.hosts-subtabs::-webkit-scrollbar {
+  display: none;
 }
 
 .hosts-subtabs > button {
-  height: 24px;
-  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 8px;
   border: none;
-  border-radius: 3px;
+  border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--sk-text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   font-variant-numeric: tabular-nums;
 }
 
 .hosts-subtabs > button:hover {
   color: var(--sk-text-bright);
-  background: var(--sk-hover);
 }
 
 .hosts-subtabs > button.is-active {
-  background: var(--sk-hover);
   color: var(--sk-text-bright);
-  font-weight: 600;
+  border-bottom-color: var(--sk-focus);
+}
+
+.hosts-subtabs > button:focus-visible {
+  outline: 1.5px solid var(--sk-focus);
+  outline-offset: -1.5px;
 }
 
 .hosts-tunnel-group {
@@ -3933,7 +3947,7 @@ textarea {
 }
 
 .hosts-field label {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
 }
 
@@ -3948,9 +3962,9 @@ textarea {
   width: 100%;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-input-border);
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-text-bright);
-  font-size: 12.5px;
+  font-size: 12px;
   padding: 5px 8px;
 }
 
@@ -4095,7 +4109,7 @@ textarea {
 }
 
 .sftp-pane-label {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -4111,12 +4125,12 @@ textarea {
   max-width: 240px;
   height: 24px;
   padding: 0 6px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--sk-text);
   background: var(--sk-editor-bg);
   border: 1px solid var(--sk-border);
-  border-radius: 3px;
+  border-radius: 4px;
   text-overflow: ellipsis;
 }
 
@@ -4136,7 +4150,7 @@ textarea {
   padding: 0 4px;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 3px;
+  border-radius: 4px;
   overflow-x: auto;
   scrollbar-width: none;
   font-size: 12px;
@@ -4156,7 +4170,7 @@ textarea {
   align-items: center;
   gap: 4px;
   padding: 2px 5px;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-text);
   white-space: nowrap;
   flex-shrink: 0;
@@ -4235,7 +4249,7 @@ textarea {
   gap: 4px;
   padding: 2px 6px;
   border: 1px solid var(--sk-border);
-  border-radius: 3px;
+  border-radius: 4px;
   font-size: 11px;
   color: var(--sk-text-muted);
 }
@@ -4247,7 +4261,7 @@ textarea {
   gap: 3px;
   cursor: pointer;
   color: var(--sk-text);
-  font-size: 11.5px;
+  font-size: 11px;
   user-select: none;
 }
 
@@ -4383,7 +4397,7 @@ textarea {
 .sftp-table tbody tr.sftp-row {
   display: table-row;
   min-height: 28px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text);
   user-select: none;
 }
@@ -4422,7 +4436,7 @@ textarea {
 }
 
 .sftp-link-badge {
-  font-size: 10.5px;
+  font-size: 11px;
   font-family: var(--sk-font-mono);
   color: var(--sk-text-muted);
   overflow: hidden;
@@ -4474,7 +4488,7 @@ textarea {
 .sftp-col-size,
 .sftp-col-date {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   text-align: right;
   white-space: nowrap;
@@ -4514,7 +4528,7 @@ textarea {
   width: 110px;
   height: 6px;
   background: var(--sk-border-strong);
-  border-radius: 3px;
+  border-radius: 4px;
   overflow: hidden;
   flex-shrink: 0;
 }
@@ -4542,7 +4556,7 @@ textarea {
   flex-shrink: 0;
   height: 20px;
   padding: 0 7px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-badge-bg);
   color: var(--sk-badge-fg);
   font-weight: 500;
@@ -4645,7 +4659,7 @@ textarea {
 }
 
 .vpn-empty-title {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--sk-text-bright);
 }
@@ -4668,7 +4682,7 @@ textarea {
   width: 100%;
   height: 32px;
   padding: 0 10px 0 12px;
-  font-size: 13.5px;
+  font-size: 13px;
   color: var(--sk-text);
   text-align: left;
   white-space: nowrap;
@@ -4696,8 +4710,8 @@ textarea {
   padding: 5px 7px;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-border);
-  border-radius: 3px;
-  font-size: 12.5px;
+  border-radius: 4px;
+  font-size: 12px;
 }
 
 .viewer-body.vpn-mode {
@@ -4751,7 +4765,7 @@ textarea {
 
 .vpn-sidebar-group {
   padding: 7px 10px 4px 12px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -4765,9 +4779,9 @@ textarea {
   align-items: center;
   height: 16px;
   padding: 0 5px;
-  border-radius: 3px;
+  border-radius: 4px;
   font-family: var(--sk-font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.03em;
   font-variant-numeric: tabular-nums;
@@ -4831,13 +4845,13 @@ textarea {
 .vpn-stale-banner {
   margin: 8px;
   padding: 8px 10px;
-  border-radius: 5px;
+  border-radius: 4px;
   border: 1px solid color-mix(in srgb, var(--sk-git-modified) 45%, var(--sk-border));
   background: color-mix(in srgb, var(--sk-git-modified) 8%, var(--sk-editor-bg));
   display: flex;
   flex-direction: column;
   gap: 5px;
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.4;
   color: var(--sk-text);
   flex-shrink: 0;
@@ -4869,7 +4883,7 @@ textarea {
   font-family: var(--sk-font-mono);
   font-size: 11px;
   padding: 1px 4px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-border-strong);
 }
@@ -4904,28 +4918,26 @@ textarea {
 }
 
 .vpn-segmented {
-  background: var(--sk-editor-bg);
-  border: 1px solid var(--sk-border);
-  border-radius: 5px;
-  padding: 2px;
+  display: flex;
   gap: 2px;
 }
 
-.vpn-segmented .btn-sm {
-  height: 24px;
+.vpn-tab {
+  height: 28px;
   padding: 0 10px;
-  border: none;
-  font-size: 11.5px;
-}
-
-.vpn-segmented .btn-sm.secondary {
-  background: transparent;
+  border-bottom: 2px solid transparent;
   color: var(--sk-text-muted);
+  font-size: 12px;
+  font-weight: 500;
 }
 
-.vpn-segmented .btn-sm.secondary:hover:not(:disabled) {
-  background: var(--sk-hover);
+.vpn-tab:hover:not(:disabled) {
+  color: var(--sk-text);
+}
+
+.vpn-tab.is-active {
   color: var(--sk-text-bright);
+  border-bottom-color: var(--sk-focus);
 }
 
 .vpn-wb-actions {
@@ -4970,7 +4982,7 @@ textarea {
 .vpn-ctx-meta {
   margin-left: auto;
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--sk-text-muted);
 }
@@ -4990,7 +5002,7 @@ textarea {
   flex-wrap: wrap;
   gap: 8px;
   padding: 8px 10px;
-  border-radius: 5px;
+  border-radius: 4px;
   border: 1px solid var(--sk-border-strong);
   background: var(--sk-sidebar-bg);
   font-size: 12px;
@@ -5087,7 +5099,7 @@ textarea {
   gap: 10px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--sk-border);
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 .vpn-spec-row:last-child {
@@ -5161,7 +5173,7 @@ textarea {
   transform: translateY(-50%);
   width: 3px;
   height: 14px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: var(--sk-focus);
 }
 
@@ -5174,7 +5186,7 @@ textarea {
 
 .vpn-peer-title {
   font-weight: 600;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text-bright);
 }
 
@@ -5214,7 +5226,7 @@ textarea {
 
 .vpn-route-row.is-head {
   background: var(--sk-editor-bg);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -5223,7 +5235,7 @@ textarea {
 
 .vpn-route-cidr {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-link-fg);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5232,7 +5244,7 @@ textarea {
 
 .vpn-route-target {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5301,14 +5313,14 @@ textarea {
   padding: 9px 10px;
   background: var(--sk-widget-bg);
   border: 1px solid var(--sk-border);
-  border-radius: 5px;
+  border-radius: 4px;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .vpn-guard-label {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -5324,7 +5336,7 @@ textarea {
 }
 
 .vpn-guard-note {
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.45;
   color: var(--sk-text-muted);
 }
@@ -5334,7 +5346,7 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
 }
 
@@ -5427,7 +5439,7 @@ textarea {
   border-radius: 4px;
   color: var(--sk-text-bright);
   font-family: var(--sk-font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -5446,7 +5458,7 @@ textarea {
   }
   .vpn-wb-actions .btn-sm {
     padding: 0 7px;
-    font-size: 11.5px;
+    font-size: 11px;
   }
   .vpn-ctx-bar {
     padding: 5px 10px;
@@ -5491,7 +5503,7 @@ textarea {
   }
   .vpn-spec-key {
     grid-column: 1 / -1;
-    font-size: 11.5px;
+    font-size: 11px;
   }
   .vpn-editor-meta-grid {
     grid-template-columns: 1fr;
@@ -5540,7 +5552,7 @@ textarea {
   border-bottom: 1px solid var(--sk-border);
   background: var(--sk-editor-bg);
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -5649,7 +5661,7 @@ textarea {
 
 .api-method-tag {
   font-family: var(--sk-font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   min-width: 34px;
   flex-shrink: 0;
@@ -5687,7 +5699,7 @@ textarea {
 .viewer-body.api-mode .btn-sm {
   height: 26px;
   padding: 0 10px;
-  border-radius: 5px;
+  border-radius: 4px;
   font-size: 12px;
   font-weight: 500;
   gap: 5px;
@@ -5757,7 +5769,7 @@ textarea {
 
 .api-toolbar-meta {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--sk-text-muted);
 }
@@ -5827,7 +5839,7 @@ textarea {
   flex-shrink: 0;
   margin-right: 5px;
   padding: 1px 6px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: color-mix(in srgb, var(--sk-git-modified) 16%, transparent);
   color: var(--sk-git-modified);
   font-family: var(--sk-font-mono);
@@ -5879,7 +5891,7 @@ textarea {
 
 .api-url-input-wrap input {
   font-family: var(--sk-font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 .api-req-section {
@@ -5992,10 +6004,10 @@ textarea {
   padding: 8px 10px;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-input-border);
-  border-radius: 5px;
+  border-radius: 4px;
   color: var(--sk-text-bright);
   font-family: var(--sk-font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -6071,7 +6083,7 @@ textarea {
   margin: 0;
   padding: 10px 12px;
   font-family: var(--sk-font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.55;
   white-space: pre;
   color: var(--sk-text);
@@ -6110,7 +6122,7 @@ textarea {
 
 .ws-filter-wrap input {
   height: 22px;
-  font-size: 11.5px;
+  font-size: 11px;
   padding: 0 6px;
 }
 
@@ -6258,13 +6270,13 @@ textarea {
 .sk-tooltip-shortcut {
   margin-left: 6px;
   color: var(--sk-text-muted);
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
 .palette-row-action {
   margin-left: auto;
   padding: 2px 7px;
-  border-radius: 3px;
+  border-radius: 4px;
   font-size: 11px;
   font-weight: 500;
   color: var(--sk-text-bright);
@@ -6334,9 +6346,9 @@ textarea {
 }
 
 .sk-dropzone-kind {
-  font-size: 10.5px;
+  font-size: 11px;
   padding: 1px 5px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-selected);
   color: var(--sk-text-muted);
   margin: 0 2px;
@@ -6396,7 +6408,7 @@ textarea {
   gap: 4px;
   height: 22px;
   padding: 0 5px 0 7px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-border-strong);
   font-size: 12px;
@@ -6418,7 +6430,7 @@ textarea {
   justify-content: center;
   width: 16px;
   height: 16px;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-text-muted);
   font-size: 13px;
   line-height: 1;
@@ -6430,10 +6442,10 @@ textarea {
 }
 
 .sk-ctx-clear {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   padding: 2px 6px;
-  border-radius: 3px;
+  border-radius: 4px;
   flex-shrink: 0;
 }
 
@@ -6483,10 +6495,10 @@ textarea {
   padding: 0 8px;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-input-border);
-  border-radius: 5px;
+  border-radius: 4px;
   color: var(--sk-text-bright);
   font-family: var(--sk-font-sans);
-  font-size: 12.5px;
+  font-size: 12px;
   outline: none;
   transition: border-color 140ms ease;
 }
@@ -6562,8 +6574,8 @@ textarea {
 
 .db-form-test-status {
   padding: 6px 8px;
-  border-radius: 5px;
-  font-size: 11.5px;
+  border-radius: 4px;
+  font-size: 11px;
   line-height: 1.4;
   word-break: break-word;
 }
@@ -6627,7 +6639,7 @@ textarea {
 
 .db-empty-state code {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
 .db-conn-list {
@@ -6656,7 +6668,7 @@ textarea {
   transform: translateY(-50%);
   width: 2.5px;
   height: 16px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: transparent;
 }
 
@@ -6699,7 +6711,7 @@ textarea {
 .db-conn-main:focus-visible {
   outline: 1px solid var(--sk-focus);
   outline-offset: -1px;
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
 .db-dot {
@@ -6768,7 +6780,7 @@ textarea {
   height: 24px;
   padding: 0 7px;
   border: 1px solid var(--sk-input-border);
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-input-bg);
   color: var(--sk-text);
   font-size: 12px;
@@ -6843,7 +6855,11 @@ textarea {
 .db-pin-dot {
   color: var(--sk-warning-fg);
   margin-right: 4px;
-  font-size: 10px;
+}
+
+.db-pin-dot .codicon {
+  font-size: 11px;
+  vertical-align: -1px;
 }
 
 .db-col-peek {
@@ -6876,7 +6892,7 @@ textarea {
 .db-col-peek-k {
   width: 18px;
   font-family: var(--sk-font-sans);
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 700;
   color: var(--sk-text-muted);
   flex-shrink: 0;
@@ -6902,20 +6918,20 @@ textarea {
 
 .db-col-peek-more {
   color: var(--sk-text-muted);
-  font-size: 10.5px;
+  font-size: 11px;
   padding-left: 24px;
 }
 
 .db-table-row {
   padding-left: 24px;
   height: 26px;
-  font-size: 12.5px;
+  font-size: 12px;
   cursor: pointer;
 }
 
 .db-row-hint {
   font-family: var(--sk-font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   margin-left: auto;
   flex-shrink: 0;
@@ -6963,7 +6979,7 @@ textarea {
   height: 26px;
   padding: 0 10px;
   border: 1px solid transparent;
-  border-radius: 5px;
+  border-radius: 4px;
   font-size: 12px;
   font-weight: 500;
   gap: 5px;
@@ -7028,7 +7044,7 @@ textarea {
   height: 26px;
   padding: 0 22px 0 8px;
   border: 1px solid var(--sk-dropdown-border);
-  border-radius: 5px;
+  border-radius: 4px;
   background-color: var(--sk-dropdown-bg);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='%23999' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.5 6.5L8 10l3.5-3.5'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
@@ -7082,10 +7098,8 @@ textarea {
   align-items: center;
   gap: 6px;
   padding: 0 10px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--sk-text-muted);
 }
 
@@ -7100,13 +7114,14 @@ textarea {
 .db-viewtab.is-active::after {
   content: '';
   position: absolute;
-  left: 10px;
-  right: 10px;
+  left: 0;
+  right: 0;
   bottom: 0;
   height: 2px;
-  background: var(--sk-tab-active-border);
+  background: var(--sk-focus);
 }
 
+.sk-count,
 .db-count {
   min-width: 18px;
   height: 16px;
@@ -7114,7 +7129,7 @@ textarea {
   border-radius: 999px;
   background: var(--sk-count-badge-bg);
   color: var(--sk-count-badge-fg);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 16px;
   letter-spacing: 0;
@@ -7137,7 +7152,7 @@ textarea {
   width: 22px;
   height: 22px;
   padding: 0;
-  border-radius: 5px;
+  border-radius: 4px;
   color: var(--sk-icon-active);
   flex-shrink: 0;
 }
@@ -7179,10 +7194,10 @@ textarea {
   min-width: 14px;
   height: 14px;
   padding: 0 3px;
-  border-radius: 7px;
+  border-radius: 6px;
   background: var(--sk-badge-bg);
   color: var(--sk-badge-fg);
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 600;
   line-height: 14px;
   text-align: center;
@@ -7316,7 +7331,7 @@ textarea {
 
 .db-filter-chip code {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-bright);
 }
 
@@ -7326,7 +7341,7 @@ textarea {
   justify-content: center;
   width: 18px;
   height: 18px;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-icon);
   cursor: pointer;
 }
@@ -7454,10 +7469,10 @@ textarea {
 .db-null-chip {
   display: inline-block;
   padding: 0 5px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: color-mix(in srgb, var(--sk-text-muted) 12%, transparent);
   color: var(--sk-text-muted);
-  font-size: 10.5px;
+  font-size: 11px;
   font-style: italic;
   line-height: 17px;
 }
@@ -7465,8 +7480,8 @@ textarea {
 .db-bool-chip {
   display: inline-block;
   padding: 0 5px;
-  border-radius: 3px;
-  font-size: 10.5px;
+  border-radius: 4px;
+  font-size: 11px;
   line-height: 17px;
   font-weight: 600;
 }
@@ -7504,8 +7519,8 @@ textarea {
   justify-content: center;
   padding: 0 4px;
   height: 16px;
-  border-radius: 3px;
-  font-size: 10.5px;
+  border-radius: 4px;
+  font-size: 11px;
   color: var(--sk-focus);
   background: color-mix(in srgb, var(--sk-focus) 12%, transparent);
   cursor: pointer;
@@ -7536,7 +7551,7 @@ textarea {
 }
 
 .db-ctx-meta {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -7729,7 +7744,7 @@ thead .db-rownum-col {
   color: var(--sk-text-bright);
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-input-border);
-  border-radius: 5px;
+  border-radius: 4px;
   outline: none;
 }
 
@@ -7756,7 +7771,7 @@ thead .db-rownum-col {
 }
 
 .db-inspector-hint {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   white-space: nowrap;
 }
@@ -7962,7 +7977,7 @@ select.db-field-input {
   min-width: 20px;
   padding: 0 4px;
   border: 1px solid transparent;
-  border-radius: 3px;
+  border-radius: 4px;
   font-family: var(--sk-font-sans);
   font-size: 10px;
   font-weight: 600;
@@ -8106,7 +8121,7 @@ select.db-field-input {
   justify-content: center;
   width: 18px;
   height: 18px;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-icon);
 }
 
@@ -8170,7 +8185,7 @@ select.db-field-input {
 
 .db-redis-ns-row {
   height: 25px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text);
   cursor: pointer;
 }
@@ -8185,11 +8200,11 @@ select.db-field-input {
   min-width: 18px;
   height: 15px;
   line-height: 15px;
-  border-radius: 8px;
+  border-radius: 6px;
   background: var(--sk-button-secondary-bg);
   color: var(--sk-text-muted);
   font-family: var(--sk-font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   text-align: center;
   flex-shrink: 0;
 }
@@ -8206,9 +8221,9 @@ select.db-field-input {
   height: 16px;
   min-width: 36px;
   padding: 0 5px;
-  border-radius: 3px;
+  border-radius: 4px;
   font-family: var(--sk-font-mono);
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.04em;
   line-height: 1;
@@ -8279,7 +8294,7 @@ select.db-field-input {
 .db-redis-title-group .db-redis-type {
   height: 20px;
   padding: 0 7px;
-  font-size: 10.5px;
+  font-size: 11px;
 }
 
 .db-redis-keyname {
@@ -8306,10 +8321,10 @@ select.db-field-input {
   gap: 4px;
   height: 22px;
   padding: 0 8px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-button-secondary-bg);
   border: 1px solid var(--sk-border);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   white-space: nowrap;
 }
@@ -8365,7 +8380,7 @@ select.db-field-input {
 .db-redis-seg {
   display: inline-flex;
   border: 1px solid var(--sk-border-strong);
-  border-radius: 3px;
+  border-radius: 4px;
   overflow: hidden;
   background: var(--sk-sidebar-bg);
 }
@@ -8373,7 +8388,7 @@ select.db-field-input {
 .db-redis-seg-btn {
   height: 22px;
   padding: 0 8px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   border-right: 1px solid var(--sk-border);
 }
@@ -8460,7 +8475,7 @@ select.db-field-input {
   padding: 0 4px;
   border-radius: 2px;
   font-family: var(--sk-font-sans);
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 600;
   line-height: 15px;
   vertical-align: middle;
@@ -8509,7 +8524,7 @@ select.db-field-input {
 
 .db-redis-detail-key {
   padding: 6px 8px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-editor-bg);
   border: 1px solid var(--sk-border);
   font-family: var(--sk-font-mono);
@@ -8521,7 +8536,7 @@ select.db-field-input {
 .db-redis-detail-pre {
   margin: 0 14px 12px;
   padding: 10px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-editor-bg);
   border: 1px solid var(--sk-border);
   font-family: var(--sk-font-mono);
@@ -8544,7 +8559,7 @@ select.db-field-input {
 .db-redis-preset {
   height: 22px;
   padding: 0 7px;
-  border-radius: 3px;
+  border-radius: 4px;
   border: 1px solid var(--sk-border-strong);
   background: var(--sk-sidebar-bg);
   color: var(--sk-text);
@@ -8598,7 +8613,7 @@ select.db-field-input {
 .db-redis-cli-ok {
   display: inline-block;
   padding: 2px 8px;
-  border-radius: 3px;
+  border-radius: 4px;
   font-weight: 600;
   color: var(--sk-git-added);
   background: color-mix(in srgb, var(--sk-git-added) 14%, transparent);
@@ -8739,7 +8754,7 @@ select.db-field-input {
   border-left: none;
   border-right: none;
   border-top: none;
-  font-size: 11.5px;
+  font-size: 11px;
   padding: 4px 12px;
 }
 
@@ -8768,7 +8783,7 @@ select.db-field-input {
 .db-mon-db-pill {
   display: inline-block;
   padding: 0 5px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-button-secondary-bg);
   color: var(--sk-text);
   font-size: 11px;
@@ -8777,7 +8792,7 @@ select.db-field-input {
 
 .db-mon-cmd {
   font-weight: 700;
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
 .db-mon-cmd.is-write {
@@ -8812,7 +8827,7 @@ select.db-field-input {
 
 .db-mon-client {
   color: var(--sk-text-muted) !important;
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
 .db-cell-inspector.is-expanded {
@@ -8848,7 +8863,7 @@ select.db-field-input {
 
 .db-mon-full-label {
   flex: 0 0 56px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
 }
 
@@ -8950,7 +8965,7 @@ select.db-field-input {
   background: var(--sk-sidebar-bg);
   border-bottom: 1px solid var(--sk-border-strong);
   font-family: var(--sk-font-sans);
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text-bright);
   flex-shrink: 0;
 }
@@ -9082,8 +9097,8 @@ select.db-field-input {
   background: var(--sk-input-bg);
   color: var(--sk-text-bright);
   border: 1px solid var(--sk-input-border);
-  border-radius: 5px;
-  font-size: 12.5px;
+  border-radius: 4px;
+  font-size: 12px;
 }
 
 .svc-filter-input:focus-visible {
@@ -9124,7 +9139,7 @@ select.db-field-input {
 }
 
 .svc-row-sub {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   font-family: var(--sk-font-mono);
   overflow: hidden;
@@ -9144,7 +9159,7 @@ select.db-field-input {
 
 .svc-port-badge {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--sk-diff-hunk-fg);
@@ -9265,8 +9280,8 @@ select.db-field-input {
 }
 
 .svc-empty {
-  padding: 10px 12px;
-  font-size: 12.5px;
+  padding: 12px 16px;
+  font-size: 12px;
   line-height: 1.5;
   color: var(--sk-text-muted);
 }
@@ -9278,9 +9293,9 @@ select.db-field-input {
 
 .svc-empty code {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   padding: 1px 4px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-border);
   color: var(--sk-text);
@@ -9289,11 +9304,11 @@ select.db-field-input {
 .svc-confirm {
   margin: 0 10px 8px;
   padding: 8px 10px;
-  background: var(--sk-input-bg);
-  border: 1px solid var(--sk-git-deleted);
-  border-radius: 6px;
+  background: var(--sk-widget-bg);
+  border: 1px solid var(--sk-error-border);
+  border-radius: 4px;
   font-size: 12px;
-  color: var(--sk-text-bright);
+  color: var(--sk-text);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -9332,7 +9347,7 @@ select.db-field-input {
   display: inline-flex;
   background: var(--sk-editor-bg);
   border: 1px solid var(--sk-border);
-  border-radius: 5px;
+  border-radius: 4px;
   padding: 2px;
   gap: 2px;
 }
@@ -9343,7 +9358,7 @@ select.db-field-input {
   height: 22px;
   padding: 0 6px;
   border: 0;
-  border-radius: 3px;
+  border-radius: 4px;
   background: transparent;
   color: var(--sk-text-muted);
   font-size: 11px;
@@ -9396,7 +9411,7 @@ select.db-field-input {
   transform: translateY(-50%);
   width: 3px;
   height: 14px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: transparent;
 }
 
@@ -9421,12 +9436,12 @@ select.db-field-input {
   align-items: center;
   height: 18px;
   padding: 0 6px;
-  border-radius: 3px;
+  border-radius: 4px;
   border: 1px solid color-mix(in srgb, var(--sk-focus) 38%, var(--sk-border));
   background: color-mix(in srgb, var(--sk-focus) 14%, transparent);
   color: var(--sk-diff-hunk-fg);
   font-family: var(--sk-font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
@@ -9488,7 +9503,7 @@ select.db-field-input {
 .svc-wb-seg .api-seg-btn {
   height: 24px;
   padding: 0 11px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
 }
 
@@ -9506,7 +9521,7 @@ select.db-field-input {
   background: var(--sk-input-bg);
   color: var(--sk-text-bright);
   border: 1px solid var(--sk-input-border);
-  border-radius: 5px;
+  border-radius: 4px;
   font-size: 12px;
 }
 
@@ -9517,7 +9532,7 @@ select.db-field-input {
 
 .svc-wb-meta {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--sk-text-muted);
 }
@@ -9696,7 +9711,7 @@ select.db-field-input {
 }
 
 .svc-wb-title {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--sk-text-bright);
   white-space: nowrap;
@@ -9709,7 +9724,7 @@ select.db-field-input {
 .svc-wb-cell-meta,
 .svc-wb-mono {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--sk-text-muted);
   white-space: nowrap;
@@ -9781,7 +9796,7 @@ select.db-field-input {
 
 .svc-muted {
   color: var(--sk-text-muted);
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
 /* Interactive Runtime Topology Map */
@@ -9819,7 +9834,7 @@ select.db-field-input {
 
 .svc-map-col-label {
   position: absolute;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -9921,7 +9936,7 @@ select.db-field-input {
   height: 22px;
   padding: 0 9px;
   font-family: var(--sk-font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   border-bottom: 1px solid var(--sk-border);
 }
 
@@ -9981,7 +9996,7 @@ select.db-field-input {
 }
 
 .svc-insp-empty {
-  padding: 16px 12px;
+  padding: 12px 16px;
   font-size: 12px;
   line-height: 1.5;
   color: var(--sk-text-muted);
@@ -10012,7 +10027,7 @@ select.db-field-input {
 }
 
 .svc-insp-field label {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -10025,7 +10040,7 @@ select.db-field-input {
   border: 1px solid var(--sk-border);
   border-radius: 4px;
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.45;
   color: var(--sk-text-bright);
   word-break: break-word;
@@ -10048,20 +10063,20 @@ select.db-field-input {
   padding: 18px 20px;
   background: var(--sk-sidebar-bg);
   border: 1px solid var(--sk-border);
-  border-radius: 8px;
+  border-radius: 6px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
 .ops-empty-title {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--sk-text-bright);
 }
 
 .ops-empty-copy {
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.5;
   color: var(--sk-text-muted);
 }
@@ -10354,7 +10369,7 @@ select.db-field-input {
   align-items: center;
   justify-content: center;
   color: #6b6b6b;
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 .rich-pdf-zoom {
@@ -10428,7 +10443,7 @@ select.db-field-input {
 }
 
 .rich-media-fallback {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text-muted);
   text-align: center;
 }
@@ -10511,7 +10526,7 @@ select.db-field-input {
   padding: 1px 5px;
   background: var(--sk-sidebar-bg);
   border: 1px solid var(--sk-border);
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
 .md-doc pre.md-pre {
@@ -10522,7 +10537,7 @@ select.db-field-input {
   border-radius: 4px;
   overflow-x: auto;
   font-family: var(--sk-font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -10600,7 +10615,7 @@ select.db-field-input {
 }
 
 .preview-note {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text-muted);
   margin-bottom: 8px;
 }
@@ -10630,11 +10645,11 @@ select.db-field-input {
 
 .ssh-wb-hdr {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: space-between;
   gap: 8px;
   min-height: 36px;
-  padding: 4px 10px;
+  padding: 0 10px 0 4px;
   background: var(--sk-tabbar-bg);
   border-bottom: 1px solid var(--sk-border);
   flex-shrink: 0;
@@ -10643,23 +10658,22 @@ select.db-field-input {
 
 .ssh-wb-seg {
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
   gap: 2px;
-  padding: 2px;
-  background: var(--sk-editor-bg);
-  border: 1px solid var(--sk-border);
-  border-radius: 5px;
   flex-shrink: 0;
 }
 
 .ssh-wb-seg > button {
-  height: 24px;
-  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 0 10px;
   border: none;
-  border-radius: 3px;
+  border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--sk-text-muted);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -10668,13 +10682,11 @@ select.db-field-input {
 
 .ssh-wb-seg > button:hover {
   color: var(--sk-text-bright);
-  background: var(--sk-hover);
 }
 
 .ssh-wb-seg > button.is-active {
-  background: var(--sk-badge-bg);
-  color: var(--sk-badge-fg);
-  font-weight: 600;
+  color: var(--sk-text-bright);
+  border-bottom-color: var(--sk-focus);
 }
 
 .ssh-wb-hdr-right {
@@ -10682,6 +10694,7 @@ select.db-field-input {
   align-items: center;
   gap: 6px;
   margin-left: auto;
+  padding: 4px 0;
   flex-shrink: 0;
 }
 
@@ -10896,7 +10909,7 @@ select.db-field-input {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -10910,7 +10923,7 @@ select.db-field-input {
   padding: 6px 8px;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-border);
-  border-radius: 5px;
+  border-radius: 4px;
   cursor: pointer;
 }
 
@@ -10938,7 +10951,7 @@ select.db-field-input {
 
 .ssh-rail-snip-main code {
   font-family: var(--sk-font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -10953,7 +10966,7 @@ select.db-field-input {
   padding: 6px 8px;
   background: var(--sk-editor-bg);
   border: 1px solid var(--sk-border);
-  border-radius: 5px;
+  border-radius: 4px;
   font-size: 11px;
 }
 
@@ -11007,7 +11020,7 @@ select.db-field-input {
   padding: 8px 10px;
   background: var(--sk-sidebar-bg);
   border: 1px solid var(--sk-border);
-  border-radius: 5px;
+  border-radius: 4px;
 }
 
 .ssh-tun-info {
@@ -11016,7 +11029,7 @@ select.db-field-input {
 }
 
 .ssh-tun-title {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--sk-text-bright);
 }
@@ -11090,7 +11103,7 @@ select.db-field-input {
   padding: 4px 9px;
   border-bottom: 1px solid var(--sk-border);
   font-family: var(--sk-font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
 }
 
@@ -11179,7 +11192,7 @@ select.db-field-input {
   z-index: 6;
   width: 22px;
   height: 22px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-sidebar-bg);
   border: 1px solid var(--sk-border-strong);
   color: var(--sk-text-muted);
@@ -11223,7 +11236,7 @@ select.db-field-input {
   padding: 6px 12px;
   background: var(--sk-sidebar-bg);
   border-bottom: 1px solid var(--sk-border-strong);
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text);
   flex-shrink: 0;
   flex-wrap: wrap;
@@ -11301,7 +11314,7 @@ select.db-field-input {
 
 .ssh-host-addr {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -11404,7 +11417,7 @@ select.db-field-input {
 }
 
 .ssh-status-label {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text-muted);
 }
 
@@ -11538,7 +11551,7 @@ select.db-field-input {
 
 .ssh-popup-sub {
   font-family: var(--sk-font-sans);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -11546,10 +11559,10 @@ select.db-field-input {
 }
 
 .ssh-popup-hint {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   border: 1px solid var(--sk-border-strong);
-  border-radius: 3px;
+  border-radius: 4px;
   padding: 0 4px;
   flex-shrink: 0;
 }
@@ -11572,7 +11585,7 @@ select.db-field-input {
   height: 26px;
   padding: 0 8px;
   border: 1px solid var(--sk-input-border);
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-input-bg);
   color: var(--sk-text-bright);
   font-size: 12px;
@@ -11600,7 +11613,7 @@ select.db-field-input {
   width: 160px;
   padding: 0 6px;
   border: 1px solid var(--sk-focus);
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-input-bg);
   color: var(--sk-text-bright);
   font-size: 12px;
@@ -11609,7 +11622,7 @@ select.db-field-input {
 /* ---- Settings View ---- */
 .viewer-body.settings-mode {
   font-family: var(--sk-font-sans);
-  font-size: 13.5px;
+  font-size: 13px;
   line-height: 1.45;
   overflow-y: auto;
   container-type: inline-size; /* the category nav folds into a top strip in a narrow side panel */
@@ -11695,7 +11708,7 @@ select.db-field-input {
   justify-content: space-between;
   gap: 8px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 4px;
   background: transparent;
   color: var(--sk-text-muted);
   font: inherit;
@@ -11723,7 +11736,7 @@ select.db-field-input {
   transform: translateY(-50%);
   width: 3px;
   height: 12px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: var(--sk-focus);
 }
 
@@ -11746,7 +11759,7 @@ select.db-field-input {
   border-radius: 999px;
   background: var(--sk-count-badge-bg);
   color: var(--sk-count-badge-fg);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
@@ -11843,7 +11856,7 @@ select.db-field-input {
 
 .settings-section-title {
   margin: 0 0 8px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -11911,7 +11924,7 @@ select.db-field-input {
   border-radius: 4px;
   background: var(--sk-input-bg);
   color: var(--sk-text-bright);
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 @container (max-width: 480px) {
@@ -11931,7 +11944,7 @@ select.db-field-input {
 
 .settings-row-hint {
   margin-top: 2px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -11945,7 +11958,7 @@ select.db-field-input {
   align-items: center;
   gap: 6px;
   border: 1px solid var(--sk-input-border);
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--sk-input-bg);
 }
 
@@ -11967,7 +11980,7 @@ select.db-field-input {
   background: transparent;
   color: var(--sk-text-bright);
   font: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   text-align: right;
   font-variant-numeric: tabular-nums;
   appearance: textfield;
@@ -11987,7 +12000,7 @@ select.db-field-input {
 
 .settings-number-unit {
   flex-shrink: 0;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
 }
 
@@ -12021,7 +12034,7 @@ select.db-field-input {
 .settings-toggle-track {
   width: 34px;
   height: 18px;
-  border-radius: 9px;
+  border-radius: 6px;
   background: var(--sk-input-border);
   position: relative;
   transition: background-color 140ms ease;
@@ -12067,7 +12080,7 @@ select.db-field-input {
 .settings-term-preview {
   width: 100%;
   padding: 10px 12px;
-  border-radius: 5px;
+  border-radius: 4px;
   border: 1px solid var(--sk-border-strong);
   font-family: var(--sk-font-mono);
   line-height: 1.45;
@@ -12202,7 +12215,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 
 .hosts-hint {
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.45;
   color: var(--sk-text-muted);
 }
@@ -12225,7 +12238,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 
 .hosts-advanced {
   border: 1px solid var(--sk-border);
-  border-radius: 3px;
+  border-radius: 4px;
   padding: 4px 8px;
 }
 
@@ -12244,7 +12257,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 
 .hosts-subtitle {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--sk-text-bright);
   margin-top: 2px;
@@ -12298,7 +12311,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 
 .pf-tunnel-desc {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -12362,7 +12375,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--sk-text);
 }
@@ -12491,7 +12504,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   gap: 4px;
   min-height: 22px;
   font-size: 12px;
-  border-radius: 3px;
+  border-radius: 4px;
   cursor: grab;
 }
 
@@ -12558,7 +12571,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 
 .scm-plan-hunknote {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
 }
 
@@ -12569,7 +12582,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   justify-content: center;
   width: 22px;
   height: 20px;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-text-muted);
 }
 
@@ -12602,7 +12615,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 
 .scm-plan-hunk {
   border: 1px solid var(--sk-border);
-  border-radius: 3px;
+  border-radius: 4px;
   /* flex children otherwise size to their longest diff line */
   min-width: 0;
 }
@@ -12663,7 +12676,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 
 .scm-plan-hunks > .scm-plan-diff {
   border: 1px solid var(--sk-border);
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
 .scm-plan-empty {
@@ -12672,7 +12685,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   padding: 6px 0;
   text-align: center;
   border: 1px dashed var(--sk-border);
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
 .scm-plan-group.drop-active {
@@ -12773,7 +12786,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   color: var(--sk-text-muted);
   background: var(--sk-widget-bg);
   border: 1px solid var(--sk-widget-border);
-  border-radius: 3px;
+  border-radius: 4px;
 }
 .db-toolbar-title {
   padding-left: 10px;
@@ -12794,7 +12807,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   padding: 0 2px;
   font: inherit;
   color: var(--sk-text-bright);
-  border-radius: 3px;
+  border-radius: 4px;
 }
 .db-redis-db-btn:hover {
   background: var(--sk-toolbar-hover);
@@ -12809,7 +12822,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 4px 8px;
+  padding: 2px 8px 0;
   border-bottom: 1px solid var(--sk-border);
   overflow-x: auto;
   flex-shrink: 0;
@@ -12818,20 +12831,20 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
+  height: 26px;
   padding: 0 8px;
   font-size: 12px;
+  font-weight: 500;
   color: var(--sk-text-muted);
   white-space: nowrap;
-  border-radius: 3px;
+  border-bottom: 2px solid transparent;
 }
 .db-subtab:hover {
-  color: var(--sk-text-bright);
-  background: var(--sk-toolbar-hover);
+  color: var(--sk-text);
 }
 .db-subtab.is-active {
   color: var(--sk-text-bright);
-  background: var(--sk-toolbar-active);
+  border-bottom-color: var(--sk-focus);
 }
 .db-subtab.is-error {
   color: var(--sk-error-fg);
@@ -13129,7 +13142,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   gap: 8px;
   height: 26px;
   padding: 0 10px 0 0 !important;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--sk-text-bright);
 }
@@ -13291,6 +13304,9 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   color: var(--sk-text-muted);
   text-align: center;
 }
+.mg-toggle .codicon {
+  font-size: 12px;
+}
 .mg-k {
   color: var(--sk-syn-key, #9cdcfe);
 }
@@ -13413,7 +13429,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   font-family: var(--sk-font-mono);
   font-size: 11px;
   border: 1px solid var(--sk-widget-border);
-  border-radius: 9px;
+  border-radius: 6px;
 }
 .mg-stage-chip.is-warn,
 .mg-warn {
@@ -13488,7 +13504,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   padding: 0 6px;
   font-size: 11px;
   border: 1px solid currentColor;
-  border-radius: 9px;
+  border-radius: 6px;
 }
 .mg-presence {
   display: inline-block;
@@ -13497,7 +13513,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   margin-right: 6px;
   vertical-align: middle;
   background: var(--sk-widget-border);
-  border-radius: 3px;
+  border-radius: 4px;
   overflow: hidden;
 }
 .mg-presence > span {
@@ -13531,7 +13547,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   text-align: left;
   background: var(--sk-widget-bg);
   border: 1px solid var(--sk-widget-border);
-  border-radius: 3px;
+  border-radius: 4px;
 }
 .mg-example:hover {
   border-color: var(--sk-focus);
@@ -13573,7 +13589,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 .sys-bar {
   height: 6px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-border-strong, #3c3c3c);
   overflow: hidden;
 }
@@ -13581,7 +13597,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   display: block;
   height: 100%;
   width: 0;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-focus, #3b82f6);
   transition: width 0.4s ease;
 }
@@ -13913,10 +13929,10 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   height: 20px;
   padding: 0 9px;
   border: 1px solid var(--sk-input-border);
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-hover);
   color: var(--sk-text);
-  font-size: 11.5px;
+  font-size: 11px;
   cursor: pointer;
 }
 .api-file-pick:hover {
@@ -14183,9 +14199,9 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 
 .db-erd-node-schema {
   font-family: var(--sk-font-mono);
-  font-size: 9.5px;
+  font-size: 10px;
   padding: 1px 4px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-count-badge-bg);
   color: var(--sk-text-muted);
   flex-shrink: 0;
@@ -14250,7 +14266,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .db-erd-key {
   width: 22px;
   font-family: var(--sk-font-sans);
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.03em;
   text-align: left;
@@ -14550,7 +14566,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   padding: 5px 6px;
   border-radius: 4px;
   text-align: left;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text);
   cursor: pointer;
 }
@@ -14561,7 +14577,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 
 .db-erd-insp-empty {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--sk-text-muted);
 }
 
@@ -14576,7 +14592,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   align-items: center;
   gap: 6px;
   padding: 3px 4px;
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
 .db-erd-insp-cname {
@@ -14590,7 +14606,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 
 .db-erd-insp-ctype {
   color: var(--sk-text-muted);
-  font-size: 10.5px;
+  font-size: 11px;
   flex-shrink: 0;
 }
 
@@ -14690,7 +14706,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   transform: translateY(-50%);
   width: 3px;
   height: 12px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: var(--sk-focus);
 }
 
@@ -14737,7 +14753,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   flex: 1 1 190px;
   padding: 0 9px;
   border: 1px solid var(--sk-input-border);
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--sk-input-bg);
   color: var(--sk-text-bright);
   font-size: 12px;
@@ -14807,7 +14823,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   height: 18px;
   padding: 0;
   border: none;
-  border-radius: 3px;
+  border-radius: 4px;
   background: transparent;
   color: var(--sk-text-muted);
   cursor: pointer;
@@ -14841,7 +14857,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
 }
 
@@ -14875,7 +14891,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   border-radius: 4px;
   padding: 6px 8px;
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.45;
   color: var(--sk-text);
   overflow-x: auto;
@@ -14966,7 +14982,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--sk-border-strong);
-  border-radius: 5px;
+  border-radius: 4px;
   overflow: hidden;
   background: var(--sk-input-bg);
   flex-shrink: 0;
@@ -14978,7 +14994,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   gap: 4px;
   height: 24px;
   padding: 0 8px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--sk-text-muted);
   border-right: 1px solid var(--sk-border);
@@ -15009,7 +15025,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   font-family: var(--sk-font-mono);
   font-size: 11px;
   padding: 1px 6px;
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
 .api-json-lint.ok {
@@ -15028,7 +15044,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   display: flex;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-input-border);
-  border-radius: 5px;
+  border-radius: 4px;
   overflow: hidden;
 }
 
@@ -15043,7 +15059,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   min-width: 34px;
   text-align: right;
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
   color: var(--sk-line-number);
@@ -15067,7 +15083,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   gap: 8px;
   padding: 9px 11px;
   border: 1px solid var(--sk-border);
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--sk-sidebar-bg);
 }
 
@@ -15077,7 +15093,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 
 .api-auth-inherit-title {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--sk-text-bright);
 }
@@ -15134,7 +15150,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .api-code-lines {
   padding: 6px 0;
   font-family: var(--sk-font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.55;
 }
 
@@ -15192,7 +15208,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   border: 0;
   background: transparent;
   color: var(--sk-text-bright);
-  font-size: 11.5px;
+  font-size: 11px;
   outline: none;
 }
 
@@ -15289,7 +15305,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   min-height: 0;
   padding: 10px 12px;
   border: 1px solid var(--sk-border);
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--sk-sidebar-bg);
 }
 
@@ -15374,7 +15390,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   border-radius: 4px;
   text-align: left;
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   cursor: pointer;
 }
 
@@ -15400,7 +15416,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .api-insp-code {
   margin: 0;
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.5;
   color: var(--sk-text);
   white-space: pre-wrap;
@@ -15416,7 +15432,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 .api-insp-mono {
   display: block;
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-bright);
   word-break: break-all;
 }
@@ -15467,7 +15483,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   gap: 8px;
   width: 100%;
   padding: 3px 4px;
-  border-radius: 3px;
+  border-radius: 4px;
   text-align: left;
   cursor: pointer;
 }
@@ -15477,7 +15493,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 }
 
 .api-run-fail-detail {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   padding-left: 14px;
 }
@@ -15493,7 +15509,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 
 .api-runner-item {
   border: 1px solid var(--sk-border);
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--sk-sidebar-bg);
   overflow: hidden;
 }
@@ -15537,7 +15553,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
   align-items: center;
   gap: 8px;
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   flex-shrink: 0;
 }
@@ -15551,7 +15567,7 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 
 .api-runner-fail {
   font-family: var(--sk-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-git-deleted);
 }
 

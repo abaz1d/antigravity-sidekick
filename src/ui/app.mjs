@@ -8609,7 +8609,8 @@ async function boot() {
       clearTimeout(vpnTimer);
       const onVpnView = state.activeView === 'vpn' && !state.sidebarCollapsed;
       vpnTimer = setTimeout(async () => {
-        if (document.visibilityState === 'visible') {
+        // With no profiles there is no state to watch: only poll while the VPN view is open
+        if (document.visibilityState === 'visible' && (onVpnView || vpnCtrl.needsStatusPolling())) {
           await vpnCtrl.refresh({ silent: true, ensureMenuBar: onVpnView });
         }
         scheduleVpnRefresh();

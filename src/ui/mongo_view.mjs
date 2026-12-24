@@ -535,7 +535,7 @@ export function createMongoView(deps) {
         const isEmpty = nest && (kind === 'array' ? !v.length : !Object.keys(v).length);
         return `
           <div class="mg-field" style="--mg-depth:${depth}">
-            ${nest && !isEmpty ? `<button type="button" class="mg-toggle" data-mg-toggle="${esc(key)}" aria-expanded="${open}" aria-label="${open ? 'Collapse' : 'Expand'} ${esc(k)}">${open ? '▾' : '▸'}</button>` : '<span class="mg-toggle-sp"></span>'}
+            ${nest && !isEmpty ? `<button type="button" class="mg-toggle" data-mg-toggle="${esc(key)}" aria-expanded="${open}" aria-label="${open ? 'Collapse' : 'Expand'} ${esc(k)}">${codicon(open ? 'chevron-down' : 'chevron-right')}</button>` : '<span class="mg-toggle-sp"></span>'}
             <span class="mg-k ${Array.isArray(obj) ? 'mg-idx' : ''}">${esc(k)}</span><span class="mg-colon">:</span>
             ${isEmpty ? `<span class="mg-v mg-t-${kind}">${kind === 'array' ? '[]' : '{}'}</span>` : valueHtml(v)}
           </div>
@@ -980,7 +980,7 @@ export function createMongoView(deps) {
           <span class="db-confirm-icon">${codicon('warning')}</span>
           <span class="db-confirm-text">Delete ${n} document${n === 1 ? '' : 's'} from <code>${esc(db.table)}</code>?<span class="db-confirm-sub">${esc(db.confirmDelete.ids.slice(0, 3).map(idKey).join(', '))}${n > 3 ? ` and ${n - 3} more` : ''}. This cannot be undone.</span></span>
           <span class="db-confirm-actions">
-            <button type="button" class="btn-sm primary" id="btnMgConfirmDel" ${db.confirmDelete.busy ? 'disabled' : ''}>${db.confirmDelete.busy ? 'Deleting…' : 'Delete'}</button>
+            <button type="button" class="btn-sm danger" id="btnMgConfirmDel" ${db.confirmDelete.busy ? 'disabled' : ''}>${db.confirmDelete.busy ? 'Deleting…' : 'Delete'}</button>
             <button type="button" class="btn-sm secondary" id="btnMgCancelDel">Cancel</button>
           </span>
         </div>`;

@@ -3032,7 +3032,7 @@ export function createApiController({
             <div class="status-muted" style="font-size:12px">${esc(effAuth)}</div>
           </div>
           <div class="api-insp-sec">
-            <div class="db-erd-insp-sec-title">Inherited Headers (${inheritedHeaders.length})</div>
+            <div class="db-erd-insp-sec-title">Inherited Headers <span class="sk-count">${inheritedHeaders.length}</span></div>
             ${
               inheritedHeaders.length === 0
                 ? '<div class="db-erd-insp-empty">None from parent collection or folder.</div>'
@@ -3073,7 +3073,7 @@ export function createApiController({
         });
         inspBody = `
           <div class="api-insp-sec">
-            <div class="db-erd-insp-sec-title">Used in Request (${usedVars.length})</div>
+            <div class="db-erd-insp-sec-title">Used in Request <span class="sk-count">${usedVars.length}</span></div>
             ${usedRows.length ? usedRows.join('') : '<div class="db-erd-insp-empty">No {{VAR}} placeholders referenced in this request.</div>'}
           </div>
           <div class="api-insp-sec">
@@ -3087,7 +3087,7 @@ export function createApiController({
             apiState.runtimeVars.length > 0
               ? `<div class="api-insp-sec">
                    <div class="db-erd-insp-sec-title" style="display:flex;align-items:center;justify-content:space-between">
-                     <span>Captured (${apiState.runtimeVars.length})</span>
+                     <span>Captured <span class="sk-count">${apiState.runtimeVars.length}</span></span>
                      <button type="button" class="action-chip" id="btnApiInspRuntimeClear">Clear</button>
                    </div>
                    ${apiState.runtimeVars.map((v) => `<div class="api-env-var-row"><span class="api-env-key">{{${esc(v.key)}}}</span><span class="api-env-val sk-sensitive">${esc(v.value)}</span></div>`).join('')}

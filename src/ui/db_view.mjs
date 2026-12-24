@@ -1,6 +1,8 @@
 import { esc } from '../highlight.mjs';
 import { ci } from './codicons.mjs';
+import { folderIconFor } from './file_icons.mjs';
 import { MONACO_SCROLLBAR } from './scrollbar_size.mjs';
+import { hasRuntimePayload } from './runtime_payload.mjs';
 import { currentThemeKey, currentThemeKind, getEditorRuntime, loadEditorRuntime, VSCODE_EDITOR_FONT } from './monaco_host.mjs';
 import {
   analyzeSqlStatements,
@@ -3607,19 +3609,19 @@ export function createDbController({
           </div>
           <div class="db-row-form-body scroller">
             <div class="db-erd-insp-actions">
-              <button type="button" class="btn-sm primary" id="btnDbErdInspOpenData">Open Data ↗</button>
+              <button type="button" class="btn-sm primary" id="btnDbErdInspOpenData">Open Data ${codicon('link-external')}</button>
               <button type="button" class="btn-sm secondary" id="btnDbErdInspSql">SELECT *</button>
             </div>
             <div class="db-erd-insp-sec">
-              <div class="db-erd-insp-sec-title">Outgoing Foreign Keys (${outgoing.length})</div>
+              <div class="db-erd-insp-sec-title">Outgoing Foreign Keys <span class="sk-count">${outgoing.length}</span></div>
               ${outHtml}
             </div>
             <div class="db-erd-insp-sec">
-              <div class="db-erd-insp-sec-title">Referenced By (${incoming.length})</div>
+              <div class="db-erd-insp-sec-title">Referenced By <span class="sk-count">${incoming.length}</span></div>
               ${inHtml}
             </div>
             <div class="db-erd-insp-sec">
-              <div class="db-erd-insp-sec-title">Columns (${selEnt.columns.length})</div>
+              <div class="db-erd-insp-sec-title">Columns <span class="sk-count">${selEnt.columns.length}</span></div>
               <div class="db-erd-insp-cols">${colsHtml}</div>
             </div>
           </div>
@@ -4152,13 +4154,13 @@ export function createDbController({
         <div class="db-table-row-wrap">
           <button type="button" class="tree-row db-table-row ${indent ? 'db-tree-indent ' : ''}${sel}" data-db-open-table="${esc(c.id)}" ${database ? `data-db-database="${esc(database)}"` : ''} data-db-schema="${esc(t.schema || 'public')}" data-db-table="${esc(t.name)}" data-db-kind="${esc(t.type || 'table')}" title="${esc(database ? `${database}.${display}` : display)}">
             <span class="tree-icon">${t.type === 'view' ? DB_ICONS.view : DB_ICONS.table}</span>
-            <span class="tree-name">${isPinned ? '<span class="db-pin-dot" title="Pinned">★</span>' : ''}${esc(display)}</span>
+            <span class="tree-name">${isPinned ? `<span class="db-pin-dot" title="Pinned">${codicon('pinned')}</span>` : ''}${esc(display)}</span>
             ${hint}
           </button>
           ${
             canPeek
               ? `<div class="db-table-row-acts">
-                  <button type="button" class="row-action-btn db-row-pin-btn ${isPinned ? 'is-active' : ''}" data-db-pin="${esc(key)}" title="${isPinned ? 'Unpin table' : 'Pin table to top'}" aria-label="${isPinned ? 'Unpin' : 'Pin'} ${esc(t.name)}" aria-pressed="${isPinned}">★</button>
+                  <button type="button" class="row-action-btn db-row-pin-btn ${isPinned ? 'is-active' : ''}" data-db-pin="${esc(key)}" title="${isPinned ? 'Unpin table' : 'Pin table to top'}" aria-label="${isPinned ? 'Unpin' : 'Pin'} ${esc(t.name)}" aria-pressed="${isPinned}">${codicon('pinned')}</button>
                   <button type="button" class="row-action-btn db-row-peek-btn ${isPeeked ? 'is-active' : ''}" data-db-peek="${esc(key)}" data-db-conn="${esc(c.id)}" ${database ? `data-db-database="${esc(database)}"` : ''} data-db-schema="${esc(t.schema || 'public')}" data-db-table="${esc(t.name)}" title="${isPeeked ? 'Hide columns' : 'Peek columns'}" aria-label="Peek columns of ${esc(t.name)}" aria-expanded="${isPeeked}">${isPeeked ? ICONS.chevronDown : ICONS.chevronRight}</button>
                 </div>`
               : ''

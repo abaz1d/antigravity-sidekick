@@ -3,7 +3,7 @@ import { arrayBufferToBase64 } from './hosts_sftp.mjs';
 import { ci } from './codicons.mjs';
 
 const VPN_ICONS = {
-  importFile: ci('cloud-download'),
+  importFile: ci('sign-in'),
   importMac: ci('device-desktop'),
   settings: ci('settings-gear'),
   play: ci('play'),
@@ -817,9 +817,9 @@ export function createVpnController({
 
       if (activeGroup.length > 0 && restGroup.length > 0) {
         listHtml = `
-          <div class="vpn-sidebar-group">Active &amp; Alerts (${activeGroup.length})</div>
+          <div class="vpn-sidebar-group">Active &amp; Alerts <span class="sk-count">${activeGroup.length}</span></div>
           ${activeGroup.map(renderTunnelRowHtml).join('')}
-          <div class="vpn-sidebar-group">Profiles (${restGroup.length})</div>
+          <div class="vpn-sidebar-group">Profiles <span class="sk-count">${restGroup.length}</span></div>
           ${restGroup.map(renderTunnelRowHtml).join('')}
         `;
       } else {
@@ -1174,10 +1174,10 @@ export function createVpnController({
     return `
       <div class="vpn-workbench">
         <div class="vpn-wb-tier1">
-          <div class="db-segmented vpn-segmented" role="tablist" aria-label="VPN editor mode">
-            <button type="button" class="btn-sm secondary" disabled>Overview</button>
-            <button type="button" class="btn-sm secondary" disabled>Routing &amp; DNS</button>
-            <button type="button" class="btn-sm primary" aria-selected="true">Config (${isOpenVpn ? '.ovpn' : '.conf'})</button>
+          <div class="vpn-segmented" role="tablist" aria-label="VPN editor mode">
+            <button type="button" class="vpn-tab" disabled>Overview</button>
+            <button type="button" class="vpn-tab" disabled>Routing &amp; DNS</button>
+            <button type="button" class="vpn-tab is-active" aria-selected="true">Config (${isOpenVpn ? '.ovpn' : '.conf'})</button>
           </div>
           <div class="vpn-wb-actions">
             <span class="host-meta-tag">${isNew ? 'New Profile' : 'Editing'}</span>
@@ -1255,7 +1255,7 @@ export function createVpnController({
         ? `
         <section class="vpn-panel">
           <div class="vpn-panel-head">
-            <span>Peers (${peers.length})</span>
+            <span>Peers <span class="sk-count">${peers.length}</span></span>
             <span class="vpn-panel-hint">Select peer to inspect routes &amp; keys</span>
           </div>
           <div class="vpn-peer-list">
@@ -1319,7 +1319,7 @@ export function createVpnController({
     return `
       <section class="vpn-panel">
         <div class="vpn-panel-head">
-          <span>${tunnel.protocol === 'openvpn' ? 'Remote Gateways' : 'Allowed IPs &amp; Split-Tunnel Routes'} (${routeInfo.cidrs.length})</span>
+          <span>${tunnel.protocol === 'openvpn' ? 'Remote Gateways' : 'Allowed IPs &amp; Split-Tunnel Routes'} <span class="sk-count">${routeInfo.cidrs.length}</span></span>
           <span class="vpn-route-tag is-${routeInfo.mode}">${routeInfo.label}</span>
         </div>
         <div class="vpn-route-table">
@@ -1703,10 +1703,10 @@ export function createVpnController({
     body.innerHTML = `
       <div class="vpn-workbench">
         <div class="vpn-wb-tier1">
-          <div class="db-segmented vpn-segmented" role="tablist" aria-label="VPN view mode">
-            <button type="button" class="btn-sm ${mode === 'overview' ? 'primary' : 'secondary'}" data-vpn-tab-mode="overview" role="tab" aria-selected="${mode === 'overview'}">Overview</button>
-            <button type="button" class="btn-sm ${mode === 'routes' ? 'primary' : 'secondary'}" data-vpn-tab-mode="routes" role="tab" aria-selected="${mode === 'routes'}">Routing &amp; DNS</button>
-            <button type="button" class="btn-sm ${mode === 'config' ? 'primary' : 'secondary'}" data-vpn-tab-mode="config" role="tab" aria-selected="${mode === 'config'}">Config (${exportExt})</button>
+          <div class="vpn-segmented" role="tablist" aria-label="VPN view mode">
+            <button type="button" class="vpn-tab ${mode === 'overview' ? 'is-active' : ''}" data-vpn-tab-mode="overview" role="tab" aria-selected="${mode === 'overview'}">Overview</button>
+            <button type="button" class="vpn-tab ${mode === 'routes' ? 'is-active' : ''}" data-vpn-tab-mode="routes" role="tab" aria-selected="${mode === 'routes'}">Routing &amp; DNS</button>
+            <button type="button" class="vpn-tab ${mode === 'config' ? 'is-active' : ''}" data-vpn-tab-mode="config" role="tab" aria-selected="${mode === 'config'}">Config (${exportExt})</button>
           </div>
           <div class="vpn-wb-actions">
             <button type="button" class="btn-sm ${st === 'connected' ? 'danger' : 'primary'}" id="wgBtnToggle" ${isBusy || !vpnState.supported ? 'disabled' : ''}>${esc(toggleBtnLabel)}</button>
@@ -1824,6 +1824,7 @@ export function createVpnController({
 
   return {
     getState: () => vpnState,
+    needsStatusPolling: () => !vpnState.loaded || Boolean(vpnState.error) || vpnState.tunnels.length > 0,
     refresh,
     toggleTunnel,
     toggleMenuBarIcon,
