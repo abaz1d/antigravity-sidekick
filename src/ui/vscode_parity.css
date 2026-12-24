@@ -177,7 +177,7 @@ textarea:focus-visible,
   height: 14px;
   padding: 0 4px;
   border-radius: 999px;
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 600;
   line-height: 14px;
   font-variant-numeric: tabular-nums;
@@ -223,7 +223,7 @@ textarea:focus-visible,
   width: 24px;
   height: 24px;
   padding: 3px;
-  border-radius: 5px;
+  border-radius: 4px;
   color: var(--sk-icon);
   transition: background-color 140ms ease, color 140ms ease, scale 90ms ease-out;
 }
@@ -289,7 +289,7 @@ textarea:focus-visible,
   border-radius: 999px;
   background: var(--sk-count-badge-bg);
   color: var(--sk-count-badge-fg);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 17px;
   text-align: center;
@@ -301,7 +301,7 @@ textarea:focus-visible,
   width: 24px;
   height: 24px;
   padding: 4px;
-  border-radius: 5px;
+  border-radius: 4px;
   color: var(--sk-icon);
 }
 
@@ -312,7 +312,7 @@ textarea:focus-visible,
 
 .sidebar-empty {
   padding: 12px 16px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sk-text-muted);
   line-height: 1.5;
 }
@@ -401,7 +401,7 @@ textarea:focus-visible,
   border-right: 1px solid var(--sk-border);
   background: var(--sk-tabbar-bg);
   color: var(--sk-tab-inactive-fg);
-  font-size: 12.5px;
+  font-size: 12px;
   transition: background-color 120ms ease, color 120ms ease;
 }
 
@@ -410,7 +410,7 @@ textarea:focus-visible,
   width: 3px;
   height: 12px;
   margin-right: 7px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: var(--sk-border-strong);
   flex-shrink: 0;
   transition: background-color 120ms ease;
@@ -472,7 +472,7 @@ textarea:focus-visible,
   height: 24px;
   margin: 0 3px;
   padding: 4px;
-  border-radius: 5px;
+  border-radius: 4px;
   color: var(--sk-icon);
   transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease, scale 90ms ease-out;
 }
@@ -507,7 +507,7 @@ textarea:focus-visible,
   height: 22px;
   padding: 3px;
   border: none;
-  border-radius: 5px;
+  border-radius: 4px;
   background: transparent;
   color: var(--sk-icon);
 }
@@ -529,7 +529,7 @@ textarea:focus-visible,
   height: 24px;
   padding: 0 9px;
   border: 1px solid var(--sk-border-strong);
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--sk-button-secondary-bg);
   color: var(--sk-button-secondary-fg);
   font-size: 12px;
@@ -585,7 +585,7 @@ textarea:focus-visible,
   height: 26px;
   padding: 0 10px;
   border: 1px solid transparent;
-  border-radius: 5px;
+  border-radius: 4px;
   font-size: 12px;
   font-weight: 500;
   gap: 5px;
@@ -641,10 +641,10 @@ textarea:focus-visible,
   height: 30px;
   min-height: 30px;
   border: 1px solid transparent;
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--sk-badge-bg);
   color: var(--sk-badge-fg);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 18px;
   transition: background-color 130ms ease, scale 90ms ease-out;
@@ -660,11 +660,11 @@ textarea:focus-visible,
 .scm-primary-btn {
   height: 28px;
   min-height: 28px;
-  border-radius: 5px 0 0 5px;
+  border-radius: 4px 0 0 4px;
 }
 
 .scm-primary-btn.full-radius {
-  border-radius: 5px;
+  border-radius: 4px;
 }
 
 .explorer-open-btn:hover,
@@ -678,7 +678,7 @@ textarea:focus-visible,
 .scm-split-chevron {
   height: 28px;
   margin-left: 1px;
-  border-radius: 0 5px 5px 0;
+  border-radius: 0 4px 4px 0;
   background: var(--sk-badge-bg);
 }
 
@@ -688,11 +688,11 @@ textarea:focus-visible,
 
 .empty-secondary-btn {
   height: 30px;
-  border-radius: 5px;
+  border-radius: 4px;
   border: 1px solid var(--sk-border-strong);
   background: var(--sk-button-secondary-bg);
   color: var(--sk-button-secondary-fg);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
 }
 
@@ -709,7 +709,7 @@ textarea:focus-visible,
   gap: 3px;
   background: var(--sk-input-bg);
   border: 1px solid var(--sk-input-border);
-  border-radius: 5px;
+  border-radius: 4px;
   transition: border-color 130ms ease;
 }
 
@@ -731,7 +731,7 @@ textarea::placeholder {
   height: 24px;
   padding: 1px;
   border: 1px solid transparent;
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--sk-icon);
   font-family: var(--sk-font-sans);
 }
@@ -795,7 +795,7 @@ select {
   padding: 4px 0;
   background: var(--sk-menu-bg);
   border: 1px solid var(--sk-menu-border);
-  border-radius: 5px;
+  border-radius: 4px;
   box-shadow: 0 2px 8px var(--sk-widget-shadow);
   opacity: 1;
   translate: 0 0;
@@ -820,7 +820,7 @@ select {
   height: 24px;
   margin: 0 4px;
   padding: 0 24px 0 24px;
-  border-radius: 3px;
+  border-radius: 4px;
   font-size: 13px;
   color: var(--sk-text);
 }
@@ -898,7 +898,7 @@ select {
   width: 20px;
   height: 20px;
   padding: 2px;
-  border-radius: 3px;
+  border-radius: 4px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -931,7 +931,7 @@ select {
 /* ---- Hover / tooltip (workbench-hover) ---------------------------------------- */
 .sk-tooltip {
   padding: 4px 8px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sk-hover-widget-bg);
   border: 1px solid var(--sk-hover-widget-border);
   color: var(--sk-text);
@@ -957,7 +957,7 @@ select {
   padding: 8px 0;
   background: var(--sk-quick-input-bg);
   border: 1px solid var(--sk-border-strong);
-  border-radius: 8px;
+  border-radius: 6px;
   box-shadow: 0 16px 40px var(--sk-widget-shadow);
 }
 
@@ -976,7 +976,7 @@ select {
 
 .palette-section-label {
   padding: 8px 8px 3px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -989,7 +989,7 @@ select {
   margin-bottom: 2px;
   padding: 4px 10px;
   gap: 8px;
-  border-radius: 5px;
+  border-radius: 4px;
   font-size: 13px;
   line-height: 20px;
   color: var(--sk-text);
@@ -1046,7 +1046,7 @@ select {
   background: var(--sk-statusbar-bg);
   border-top: 1px solid var(--sk-border);
   color: var(--sk-statusbar-fg);
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
 .status-group {
@@ -1070,7 +1070,7 @@ select {
   border-radius: 4px;
   line-height: 24px;
   color: var(--sk-statusbar-fg);
-  font-size: 11.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   transition: background-color 120ms ease, color 120ms ease;
 }
@@ -1168,7 +1168,7 @@ select {
   transform: translateY(-50%);
   width: 3px;
   height: 12px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: var(--sk-focus);
 }
 
@@ -1288,7 +1288,7 @@ select {
   max-width: 45%;
   height: 20px;
   padding: 0 4px;
-  border-radius: 3px;
+  border-radius: 4px;
   flex-shrink: 0;
   font-size: 12px;
   font-weight: 400;
@@ -1440,14 +1440,14 @@ select {
 :root[data-layout="focus"] .activity-btn {
   width: 28px;
   height: 28px;
-  border-radius: 5px;
+  border-radius: 4px;
 }
 
 :root[data-layout="compact"] .activity-btn .codicon,
 :root[data-layout="focus"] .activity-btn .codicon {
   width: 15px;
   height: 15px;
-  font-size: 15px;
+  font-size: 14px;
 }
 
 :root[data-layout="compact"] .activity-btn.active::after,
@@ -1470,7 +1470,7 @@ select {
   min-width: 13px;
   height: 13px;
   padding: 0 3px;
-  font-size: 9px;
+  font-size: 10px;
   line-height: 13px;
 }
 
@@ -1499,7 +1499,7 @@ select {
   flex: 0 1 220px;
   margin: 0 8px;
   padding: 0 9px;
-  border-radius: 5px;
+  border-radius: 4px;
   border: 1px solid var(--sk-border);
   background: var(--sk-input-bg);
   color: var(--sk-text-muted);
@@ -1537,7 +1537,7 @@ select {
 :root[data-layout="compact"] .top-quickopen-kbd,
 :root[data-layout="focus"] .top-quickopen-kbd {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1;
   color: var(--sk-text-muted);
   opacity: 0.75;
@@ -1828,7 +1828,7 @@ select {
   padding: 0 10px;
   border-top: 1px solid var(--sk-border);
   background: var(--sk-statusbar-bg);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sk-text-muted);
   flex-shrink: 0;
 }
@@ -1894,7 +1894,7 @@ select {
   width: 34px;
   text-align: left;
   font-family: var(--sk-font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   flex-shrink: 0;
 }
@@ -1931,7 +1931,7 @@ select {
 }
 
 .vpn-tunnel-row .tree-name {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--sk-text-bright);
   overflow: hidden;
@@ -1972,7 +1972,7 @@ select {
   transform: translateY(-50%);
   width: 3px;
   height: 14px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: var(--sk-git-added);
 }
 
@@ -1986,7 +1986,7 @@ select {
   transform: translateY(-50%);
   width: 3px;
   height: 14px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: var(--sk-git-deleted);
 }
 
@@ -2000,7 +2000,7 @@ select {
   transform: translateY(-50%);
   width: 3px;
   height: 14px;
-  border-radius: 1.5px;
+  border-radius: 2px;
   background: var(--sk-focus);
 }
 
@@ -2041,6 +2041,10 @@ select {
 
 .hosts-controls {
   padding: 6px 8px;
+}
+
+.hosts-controls:has(.hosts-subtabs) {
+  padding-bottom: 0;
 }
 
 .hosts-quick-row .btn-sm {
