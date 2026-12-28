@@ -1,6 +1,7 @@
 import { esc } from '../highlight.mjs';
 import { arrayBufferToBase64 } from './hosts_sftp.mjs';
 import { ci } from './codicons.mjs';
+import { targetsBehindRoutes } from './work_area.mjs';
 
 const VPN_ICONS = {
   importFile: ci('sign-in'),
@@ -26,6 +27,8 @@ export function createVpnController({
   openContextMenu,
   openVpnTabInWorkbench,
   closeVpnTabById,
+  getNetworkTargets = () => [],
+  openView,
   rerenderSidebar,
   rerenderViewer,
   rerenderChrome,
@@ -42,6 +45,7 @@ export function createVpnController({
     menuBar: { supported: true, visible: false },
     wgQuickAvailable: false,
     selectedTunnelId: null,
+    collapsedGroups: new Set(), // 'active' | 'rest'
     filter: '',
 
     // Workbench navigation & inspector state
@@ -711,8 +715,9 @@ export function createVpnController({
 
     return `
       <div class="vpn-tunnel-wrap">
-        <div class="vpn-tunnel-row ${isSelected ? 'selected' : ''} ${isConnected ? 'is-connected' : ''} ${failed ? 'is-failed' : ''}" data-vpn-select="${esc(t.id)}" title="${esc(t.name)} · ${esc(t.protocolLabel || tag)} (${esc(t.status)})${esc(toggleHint)}">
-          <span class="vpn-dot ${esc(st)}" aria-hidden="true"></span>
+        <div class="vpn-tunnel-row sk-row is-leaf is-tall has-icon ${isSelected ? 'selected' : ''} ${isConnected ? 'is-connected' : ''} ${failed ? 'is-failed' : ''}" data-vpn-select="${esc(t.id)}" title="${esc(t.name)} · ${esc(t.protocolLabel || tag)} (${esc(t.status)})${esc(toggleHint)}">
+          <span class="sk-slot vpn-dot ${esc(st)}" aria-hidden="true"></span>
+          <span class="sk-row-icon" aria-hidden="true">${ci('shield')}</span>
           <button type="button" class="vpn-tunnel-main">
             <span class="tree-name">${esc(t.name)}</span>
             ${
@@ -816,12 +821,20 @@ export function createVpnController({
       const activeGroup = shownTunnels.filter(isHighlighted);
       const restGroup = shownTunnels.filter((t) => !isHighlighted(t));
 
+      const groupHeader = (id, label, count) => {
+        const folded = vpnState.collapsedGroups.has(id);
+        return `<button type="button" class="section-header" data-vpn-group="${id}" aria-expanded="${!folded}">
+            <span class="tree-chevron">${folded ? VPN_ICONS.chevronRight : VPN_ICONS.chevronDown}</span>
+            <span>${label}</span>
+            <span class="section-count">${count}</span>
+          </button>`;
+      };
       if (activeGroup.length > 0 && restGroup.length > 0) {
         listHtml = `
-          <div class="vpn-sidebar-group">Active &amp; Alerts <span class="sk-count">${activeGroup.length}</span></div>
-          ${activeGroup.map(renderTunnelRowHtml).join('')}
-          <div class="vpn-sidebar-group">Profiles <span class="sk-count">${restGroup.length}</span></div>
-          ${restGroup.map(renderTunnelRowHtml).join('')}
+          ${groupHeader('active', 'Active &amp; Alerts', activeGroup.length)}
+          ${vpnState.collapsedGroups.has('active') ? '' : activeGroup.map(renderTunnelRowHtml).join('')}
+          ${groupHeader('rest', 'Profiles', restGroup.length)}
+          ${vpnState.collapsedGroups.has('rest') ? '' : restGroup.map(renderTunnelRowHtml).join('')}
         `;
       } else {
         listHtml = shownTunnels.map(renderTunnelRowHtml).join('');
@@ -989,6 +1002,13 @@ export function createVpnController({
         if (vpnState.supported) toggleTunnel(id, 'toggle');
       };
       listEl.onclick = (e) => {
+        const groupBtn = e.target.closest('[data-vpn-group]');
+        if (groupBtn) {
+          const id = groupBtn.dataset.vpnGroup;
+          if (!vpnState.collapsedGroups.delete(id)) vpnState.collapsedGroups.add(id);
+          rerenderSidebar();
+          return;
+        }
         const peekBtn = e.target.closest('[data-vpn-peek-row]');
         if (peekBtn) {
           e.stopPropagation();
@@ -1192,6 +1212,24 @@ export function createVpnController({
     `;
   }
 
+  /** Saved servers and databases whose address is inside this tunnel's routes. */
+  function renderNeedsPanelHtml(tunnel) {
+    if (tunnel.protocol !== 'wireguard') return '';
+    const found = targetsBehindRoutes(getNetworkTargets(), classifyRouting(tunnel).cidrs.map((c) => c.cidr));
+    if (!found.length) return '';
+    return `
+      <section class="vpn-panel">
+        <div class="vpn-panel-head"><span>Needs This VPN <span class="sk-count">${found.length}</span></span></div>
+        ${found
+          .map(
+            (t) => `<button type="button" class="vpn-need-row" data-vpn-need="${esc(t.view)}">
+              ${ci(t.icon)}<span class="vpn-need-name">${esc(t.name)}</span><span class="vpn-need-addr sk-sensitive">${esc(t.address)}</span>
+            </button>`,
+          )
+          .join('')}
+      </section>`;
+  }
+
   function renderOverviewMainHtml(tunnel, selectedPeerIdx) {
     let ifacePanelHtml = '';
     if (tunnel.hasConf && tunnel.protocol === 'openvpn' && tunnel.openvpn) {
@@ -1286,7 +1324,7 @@ export function createVpnController({
       `
         : '';
 
-    return `${ifacePanelHtml}${peersPanelHtml}`;
+    return `${ifacePanelHtml}${renderNeedsPanelHtml(tunnel)}${peersPanelHtml}`;
   }
 
   function renderRoutesMainHtml(tunnel) {
@@ -1736,6 +1774,9 @@ export function createVpnController({
     `;
 
     document.getElementById('wgBtnToggle').onclick = () => toggleTunnel(tunnel.id, 'toggle');
+    body.querySelectorAll?.('[data-vpn-need]').forEach((btn) => {
+      btn.onclick = () => openView?.(btn.dataset.vpnNeed);
+    });
     const editBtn = document.getElementById('wgBtnEdit');
     if (editBtn) editBtn.onclick = () => openEditTunnelEditor(tunnel.id);
     const confEditBtn = document.getElementById('wgBtnConfEdit') || document.getElementById('wgBtnConfStartEdit');

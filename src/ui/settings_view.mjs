@@ -10,6 +10,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   theme: 'auto',
   workbenchLayout: 'classic',
   sidebarMode: 'auto',
+  followView: true,
   sidebarSide: 'right',
   terminalPosition: 'bottom',
   privacyMode: true,
@@ -576,6 +577,12 @@ export const SETTINGS_SCHEMA = [
         options: SIDEBAR_MODE_CHOICES,
       },
       {
+        key: 'followView',
+        label: 'Editor Follows the Page',
+        description: 'Picking a page in the activity bar also shows its last open tab (Services opens its table). Off keeps the current tab.',
+        type: 'toggle',
+      },
+      {
         key: 'sidebarSide',
         label: 'Sidebar Position',
         description: 'Dock the primary sidebar and activity rail on the right or left edge of the workbench.',
@@ -639,7 +646,8 @@ export const SETTINGS_SCHEMA = [
       {
         key: 'explorerDensity',
         label: 'Row Density',
-        description: 'Comfortable is slightly roomier than VS Code; Compact matches its 22px rows.',
+        description:
+          'Applies to the lists on every page. Comfortable is slightly roomier than VS Code; Compact matches its 22px rows.',
         type: 'select',
         options: [
           { value: 'comfortable', label: 'Comfortable' },

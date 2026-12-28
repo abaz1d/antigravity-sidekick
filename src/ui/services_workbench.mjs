@@ -345,6 +345,118 @@ export function createServicesWorkbenchRenderer(ctx) {
     return wb.selected?.kind === kind && wb.selected?.id === id;
   }
 
+  // 130 / 137 / 143 = stopped by Ctrl+C, kill or `docker stop`, not a failure
+  const failedExit = (status) => {
+    const code = Number(/^Exited \((\d+)\)/.exec(String(status || ''))?.[1] || 0);
+    return code && ![130, 137, 143].includes(code) ? code : 0;
+  };
+
+  /** Everything that runs now (tasks, containers, other project ports) in one table; failed containers first. */
+  function renderRunningMode(wb) {
+    const { state } = ctx;
+    const q = (wb.filter || '').trim().toLowerCase();
+    const portPill = (url, port) => `<button type="button" class="svc-port-pill" data-svc-open-url="${esc(url)}" title="Open ${esc(url)}">:${esc(String(port))}</button>`;
+    const act = (attrs, title, icon, cls = '') => `<button type="button" class="row-action-btn ${cls}" ${attrs} title="${title}" aria-label="${title}">${icon}</button>`;
+    const rows = [];
+
+    for (const e of ctx.taskEntries()) {
+      const run = state.runs.get(e.key);
+      if (!run?.running) continue;
+      const key = esc(e.key);
+      rows.push({
+        order: 1,
+        kind: 'task',
+        id: e.key,
+        name: e.task.name,
+        tag: e.task.dir || (state.taskGroups.length > 1 ? e.wsName : ''),
+        type: 'Task',
+        ports: ctx.taskPorts(e.key).map((p) => [p.url, p.port]),
+        status: run.pids?.length ? `PID ${run.pids[0]}` : 'Running',
+        dot: 'running',
+        acts:
+          act(`data-svc-task-term="${key}"`, 'Show terminal', WB_ICONS.shell) +
+          act(`data-svc-task-restart="${key}"`, 'Restart', WB_ICONS.restart) +
+          act(`data-svc-task-stop="${key}"`, 'Stop', WB_ICONS.stop, 'danger'),
+      });
+    }
+
+    const containerPorts = new Set();
+    for (const c of state.containers) {
+      const hostPorts = parseDockerHostPorts(c.ports);
+      if (c.running) for (const p of hostPorts) containerPorts.add(p);
+      const mine = ctx.isProjectContainer(c);
+      if (!c.running && !mine) continue;
+      const failed = !c.running && failedExit(c.status);
+      const id = esc(c.id);
+      rows.push({
+        order: failed ? 0 : c.running ? 1 : 2,
+        kind: 'container',
+        id: c.id,
+        name: c.name || c.id.slice(0, 12),
+        tag: '',
+        type: 'Docker',
+        ports: c.running ? hostPorts.map((p) => [`http://localhost:${p}`, p]) : [],
+        status: c.status,
+        dot: c.running ? 'running' : 'stopped',
+        failed,
+        acts:
+          act(`data-svc-docker-logs="${id}"`, 'Show logs', WB_ICONS.logs) +
+          (c.running
+            ? act(`data-svc-docker-exec="${id}"`, 'Open shell', WB_ICONS.shell) + act(`data-svc-docker-act="restart" data-svc-docker-id="${id}"`, 'Restart', WB_ICONS.restart)
+            : act(`data-svc-docker-act="start" data-svc-docker-id="${id}"`, 'Start', WB_ICONS.play)),
+      });
+    }
+
+    for (const p of state.ports) {
+      if (p.scope !== 'project' || p.docker || p.isSelf || containerPorts.has(p.port)) continue;
+      if (p.taskSlot && state.runs.get(p.taskSlot)?.running) continue;
+      rows.push({
+        order: 1,
+        kind: 'port',
+        id: `${p.port}:${p.pid}`,
+        name: p.command || 'process',
+        tag: '',
+        type: 'Process',
+        ports: [[p.url, p.port]],
+        status: p.pid > 0 ? `PID ${p.pid}` : '',
+        dot: 'running',
+        acts: p.pid > 1 ? act(`data-svc-wb-ask-kill="${esc(String(p.pid))}"`, 'End process', WB_ICONS.stop, 'danger') : '',
+      });
+    }
+
+    const shown = rows
+      .filter((r) => !q || [r.name, r.tag, r.type, r.status, ...r.ports.map(([, p]) => p)].some((x) => String(x || '').toLowerCase().includes(q)))
+      .sort((a, b) => a.order - b.order);
+    if (!shown.length) {
+      return `
+        <div class="ops-empty-card svc-wb-empty">
+          <div class="ops-empty-title">${q ? 'Nothing running matches this filter' : 'Nothing is running'}</div>
+          <div class="ops-empty-copy">Start a task from the sidebar, or open Stack to see everything this project can run.</div>
+          <div class="ops-empty-actions"><button type="button" class="btn-sm secondary" data-svc-wb-mode="stack">Open Stack</button></div>
+        </div>`;
+    }
+    return `
+      <div class="svc-wb-scroll scroller svc-run">
+        <div class="svc-run-head" aria-hidden="true"><span>Name</span><span>Type</span><span>Port</span><span>Status</span><span></span></div>
+        ${shown
+          .map(
+            (r) => `
+          <div class="svc-wb-row is-run ${r.failed ? 'is-failed' : ''} ${isSelected(wb, r.kind, r.id) ? 'is-selected' : ''}" data-svc-wb-select="${r.kind}" data-svc-wb-id="${esc(r.id)}">
+            <div class="svc-wb-cell-name">
+              <span class="svc-state-dot ${r.dot}"></span>
+              <span class="svc-wb-title">${esc(r.name)}</span>
+              ${r.tag ? `<span class="host-meta-tag">${esc(r.tag)}</span>` : ''}
+            </div>
+            <span class="svc-run-type">${r.type}</span>
+            <div class="svc-wb-cell-ports">${r.ports.map(([url, port]) => portPill(url, port)).join('')}</div>
+            <span class="svc-run-status" title="${esc(r.status || '')}">${esc(r.status || '')}</span>
+            <div class="svc-wb-cell-acts">${r.acts}</div>
+          </div>`,
+          )
+          .join('')}
+      </div>`;
+  }
+
   function renderStackMode(wb) {
     const { state } = ctx;
     const q = (wb.filter || '').trim().toLowerCase();
@@ -1029,12 +1141,13 @@ export function createServicesWorkbenchRenderer(ctx) {
         : '';
 
     const stageHtml =
-      wb.mode === 'map' ? renderMapMode(wb) : wb.mode === 'ports' ? renderPortsMode(wb) : renderStackMode(wb);
+      wb.mode === 'map' ? renderMapMode(wb) : wb.mode === 'ports' ? renderPortsMode(wb) : wb.mode === 'stack' ? renderStackMode(wb) : renderRunningMode(wb);
 
     body.innerHTML = `
       <div class="svc-workbench ${wb.inspectorOpen ? 'has-inspector' : ''}">
         <div class="svc-wb-bar">
           <div class="ssh-wb-seg" role="tablist" aria-label="Services Workbench Mode">
+            <button type="button" role="tab" aria-selected="${wb.mode === 'running'}" class="${wb.mode === 'running' ? 'is-active' : ''}" data-svc-wb-mode="running">Running</button>
             <button type="button" role="tab" aria-selected="${wb.mode === 'stack'}" class="${wb.mode === 'stack' ? 'is-active' : ''}" data-svc-wb-mode="stack">Stack</button>
             <button type="button" role="tab" aria-selected="${wb.mode === 'map'}" class="${wb.mode === 'map' ? 'is-active' : ''}" data-svc-wb-mode="map">Map</button>
             <button type="button" role="tab" aria-selected="${wb.mode === 'ports'}" class="${wb.mode === 'ports' ? 'is-active' : ''}" data-svc-wb-mode="ports">Ports</button>

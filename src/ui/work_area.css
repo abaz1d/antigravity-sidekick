@@ -1,0 +1,223 @@
+/* Pages: one place for the environment, the Services "Running" table, Home, and the activity bar groups. */
+
+/* ---- Activity bar: code pages above the line, connections below ---- */
+.activity-sep {
+  width: 22px;
+  height: 1px;
+  margin: 5px 0;
+  background: var(--sk-border-strong);
+  flex-shrink: 0;
+}
+:root[data-layout="compact"] .activity-sep,
+:root[data-layout="focus"] .activity-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 5px;
+}
+
+/* ---- Environment of the open tab (server, database, API environment) ---- */
+.env-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 18px;
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sk-count-badge-fg);
+  background: var(--sk-count-badge-bg);
+}
+.env-chip.is-production {
+  color: #fff;
+  background: #b42318;
+}
+.env-chip.is-staging {
+  color: var(--sk-warning-fg);
+  background: color-mix(in srgb, var(--sk-warning-fg) 18%, transparent);
+}
+.breadcrumb-bar[data-env="production"],
+.viewer-body[data-env="production"] .api-toolbar {
+  background: color-mix(in srgb, var(--sk-error-border) 20%, var(--sk-editor-bg));
+  color: var(--sk-text);
+}
+.host-card-title .env-chip {
+  margin-left: 0;
+  height: 16px;
+  padding: 0 5px;
+}
+
+/* ---- Services: everything that runs, in one table ---- */
+.svc-run-head,
+.svc-wb-row.is-run {
+  grid-template-columns: minmax(110px, 1.4fr) 58px 72px minmax(80px, 1fr) 84px;
+}
+.svc-run-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: grid;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px 0 14px;
+  background: var(--sk-sidebar-bg);
+  border-bottom: 1px solid var(--sk-border);
+  font-size: 12px;
+  color: var(--sk-text-muted);
+}
+.svc-run-head > :first-child {
+  padding-left: 13px;
+}
+.svc-wb-row.is-run .svc-run-type,
+.svc-wb-row.is-run .svc-run-status {
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--sk-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.svc-wb-row.is-run.is-failed .svc-run-status {
+  color: var(--sk-error-fg);
+}
+.svc-wb-row.is-run.is-failed .svc-state-dot {
+  background: var(--sk-error-fg);
+}
+.svc-wb-row.is-run .svc-wb-cell-acts {
+  justify-content: flex-end;
+}
+@container svc-run (max-width: 460px) {
+  .svc-run-head {
+    display: none;
+  }
+  .svc-wb-row.is-run {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+  .svc-wb-row.is-run .svc-run-type,
+  .svc-wb-row.is-run .svc-run-status {
+    display: none;
+  }
+}
+.svc-run {
+  container: svc-run / inline-size;
+}
+
+/* ---- API: the address a request really goes to ---- */
+.api-resolved-url {
+  padding: 0 12px 7px;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--sk-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.api-resolved-url[hidden] {
+  display: none;
+}
+
+/* ---- VPN: what stops working without this tunnel ---- */
+.vpn-need-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-top: 1px solid var(--sk-border);
+  background: transparent;
+  color: var(--sk-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.vpn-need-row:hover {
+  background: var(--sk-hover);
+}
+.vpn-need-row:focus-visible,
+.pickup-row:focus-visible {
+  outline: 1px solid var(--sk-focus);
+  outline-offset: -1px;
+}
+.vpn-need-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vpn-need-addr {
+  margin-left: auto;
+  font-family: var(--sk-font-mono);
+  font-size: 12px;
+  color: var(--sk-text-muted);
+}
+
+/* ---- Home ---- */
+.empty-pickup-title {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sk-text-bright);
+}
+.empty-pickup[hidden] {
+  display: none;
+}
+/* Same box as the shortcuts below: one border around the rows, 12px on both sides */
+.pickup-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 7px 12px;
+  border: 1px solid var(--sk-border);
+  border-top-width: 0;
+  background: var(--sk-editor-bg);
+  color: var(--sk-text);
+  font: inherit;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+.pickup-row:first-of-type {
+  border-top-width: 1px;
+  border-top-left-radius: 6px;
+  border-top-right-radius: 6px;
+}
+.pickup-row:last-of-type {
+  border-bottom-left-radius: 6px;
+  border-bottom-right-radius: 6px;
+}
+.pickup-row:hover {
+  background: var(--sk-hover);
+}
+.pickup-row:hover .pickup-action {
+  text-decoration: underline;
+}
+.pickup-row > .codicon {
+  flex-shrink: 0;
+  color: var(--sk-icon);
+}
+.pickup-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.pickup-text > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pickup-name {
+  color: var(--sk-text-bright);
+}
+.pickup-sub {
+  font-size: 12px;
+  color: var(--sk-text-muted);
+}
+.pickup-action {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--sk-link-fg);
+}

@@ -87,6 +87,7 @@
                 </div>
               </div>
               <div id="emptyNoFolder" class="empty-no-folder" hidden></div>
+              <div id="emptyPickup" class="empty-pickup" hidden></div>
               <div id="emptyShortcuts" class="empty-shortcuts">
                 <div class="shortcut-row">
                   <span>New Untitled File</span>
@@ -196,22 +197,23 @@
           <span class="codicon codicon-source-control" aria-hidden="true"></span>
           <span id="gitBadge" class="activity-badge" hidden>0</span>
         </button>
-        <button type="button" class="activity-btn" data-view="vpn" title="VPN (⇧⌘U)" aria-label="VPN">
-          <span class="codicon codicon-shield" aria-hidden="true"></span>
-          <span id="vpnActivityDot" class="activity-vpn-dot" hidden aria-hidden="true"></span>
-        </button>
+        <div class="activity-sep" aria-hidden="true"></div>
         <button type="button" class="activity-btn" data-view="hosts" title="SSH Hosts & SFTP (⇧⌘K)" aria-label="SSH Hosts and SFTP">
           <span class="codicon codicon-remote-explorer" aria-hidden="true"></span>
-        </button>
-        <button type="button" class="activity-btn" data-view="api" title="API Client (⇧⌘I)" aria-label="API Client">
-          <span class="codicon codicon-flame" aria-hidden="true"></span>
         </button>
         <button type="button" class="activity-btn" data-view="db" title="Database Monitor (⇧⌘D)" aria-label="Database Monitor">
           <span class="codicon codicon-database" aria-hidden="true"></span>
         </button>
+        <button type="button" class="activity-btn" data-view="api" title="API Client (⇧⌘I)" aria-label="API Client">
+          <span class="codicon codicon-flame" aria-hidden="true"></span>
+        </button>
         <button type="button" class="activity-btn" data-view="services" title="Services, Ports & Tasks (⇧⌘Y)" aria-label="Services, Ports and Tasks">
           <span class="codicon codicon-server-process" aria-hidden="true"></span>
           <span id="servicesBadge" class="activity-badge" hidden>0</span>
+        </button>
+        <button type="button" class="activity-btn" data-view="vpn" title="VPN (⇧⌘U)" aria-label="VPN">
+          <span class="codicon codicon-shield" aria-hidden="true"></span>
+          <span id="vpnActivityDot" class="activity-vpn-dot" hidden aria-hidden="true"></span>
         </button>
 
         <div class="activity-spacer activity-spacer-top" aria-hidden="true"></div>

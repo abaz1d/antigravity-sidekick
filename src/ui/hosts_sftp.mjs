@@ -1,4 +1,5 @@
 import { esc } from '../highlight.mjs';
+import { ENV_LABEL, envForHost } from './work_area.mjs';
 import { copyTextReliable, formatHostSshConfig } from './terminal_copy.mjs';
 import { fileLimits, formatMb } from '../file_limits.mjs';
 import { ci } from './codicons.mjs';
@@ -61,7 +62,8 @@ const HOST_ICONS = {
   clearAll: ci('clear-all'),
   queue: ci('history'),
   importIcon: ci('sign-in'),
-  snippet: ci('symbol-snippet'),
+  snippet: ci('code'),
+  server: ci('server'),
   play: ci('play'),
   pasteCmd: ci('clippy'),
   copy: ci('copy'),
@@ -978,7 +980,7 @@ export function createHostsAndSftpController({
         isLiveSess || activeCount > 0 ? 'is-live' : isErrSess ? 'is-error' : isConnSess ? 'is-connecting' : '';
       const rowCls = [
         'host-card',
-        'hosts-nested-card sk-row is-leaf is-tall',
+        'hosts-nested-card sk-row is-leaf is-tall has-icon',
         tunnelsOpen ? 'has-tunnels' : '',
         activeCount > 0 ? 'has-live-tunnel' : '',
         isLiveSess ? 'is-live' : '',
@@ -986,16 +988,19 @@ export function createHostsAndSftpController({
       ]
         .filter(Boolean)
         .join(' ');
+      const hostEnv = envForHost(h);
       const tagsTitle = (h.tags || []).length ? ` · tags: ${(h.tags || []).join(', ')}` : '';
       return `
               <div class="${rowCls}" style="--depth:${depth}" data-host-id="${esc(h.id)}">
                 <span class="hosts-dot sk-slot ${dotCls}" aria-hidden="true"></span>
+                <span class="sk-row-icon" aria-hidden="true">${HOST_ICONS.server}</span>
                 <button type="button" class="host-card-main" data-host-ssh="${esc(h.id)}" title="Open ${esc(PROTOCOL_LABELS[h.protocol || 'ssh'])} Terminal: ${esc(target)}${esc(tagsTitle)}">
                   <span class="host-card-text">
                     <span class="host-card-title">
                       <span class="host-card-name">${esc(h.label)}</span>
+                      ${hostEnv ? `<span class="env-chip is-${hostEnv}">${ENV_LABEL[hostEnv]}</span>` : ''}
                       ${proto ? `<span class="host-meta-tag">${esc(proto)}</span>` : ''}
-                      ${activeCount ? `<span class="host-meta-tag is-on">${activeCount} tunnel${activeCount > 1 ? 's' : ''}</span>` : tag ? `<span class="host-meta-tag">${esc(tag)}</span>` : ''}
+                      ${activeCount ? `<span class="host-meta-tag is-on">${activeCount} tunnel${activeCount > 1 ? 's' : ''}</span>` : tag && !(hostEnv && envForHost({ tags: [tag] })) ? `<span class="host-meta-tag">${esc(tag)}</span>` : ''}
                       ${!activeCount && rules.length && !inRecent ? `<span class="host-meta-tag" title="${rules.length} port forwarding rule(s)">${rules.length} fwd</span>` : ''}
                     </span>
                     <span class="host-card-meta sk-sensitive">${esc(target)}${h.proxyJump ? ` via ${esc(h.proxyJump)}` : ''}${h.lastUsedAt ? ` · ${esc(formatRelativeTime(h.lastUsedAt))}` : ''}</span>
@@ -1160,7 +1165,8 @@ export function createHostsAndSftpController({
     const renderSnippetCard = (sn, depth = 0) => {
       const preview = sn.command.split('\n')[0];
       return `
-            <div class="snippet-card hosts-nested-card sk-row is-leaf is-tall" style="--depth:${depth}" data-snip-id="${esc(sn.id)}">
+            <div class="snippet-card hosts-nested-card sk-row is-leaf is-tall has-icon" style="--depth:${depth}" data-snip-id="${esc(sn.id)}">
+              <span class="sk-row-icon" aria-hidden="true">${HOST_ICONS.snippet}</span>
               <button type="button" class="snippet-card-main" data-snip-run="${esc(sn.id)}" title="Run snippet in active terminal">
                 <span class="host-card-title">
                   <span>${esc(sn.title)}</span>

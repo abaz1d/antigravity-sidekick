@@ -754,6 +754,11 @@ test('services_workbench: topology graph connects tasks, compose containers, and
   await ctrl.refresh();
   const wbBody = { innerHTML: '', ownerDocument: { activeElement: null }, querySelector: () => null };
   ctrl.renderWorkbenchBody({ kind: 'services' }, wbBody);
+  assert.equal((wbBody.innerHTML.match(/svc-wb-row is-run/g) || []).length, 2, 'the task and the container; their ports are not repeated as rows');
+  assert.ok(wbBody.innerHTML.includes(':5173') && wbBody.innerHTML.includes('pg-dev'));
+
+  ctrl.getState().workbench.mode = 'stack';
+  ctrl.renderWorkbenchBody({ kind: 'services' }, wbBody);
   assert.ok(wbBody.innerHTML.includes('Pinned &amp; Active Stack'));
   assert.ok(wbBody.innerHTML.includes('Service Inspector') || wbBody.innerHTML.includes('Inspector'));
   assert.ok(wbBody.innerHTML.includes('pnpm run dev'));

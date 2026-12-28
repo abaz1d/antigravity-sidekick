@@ -4,12 +4,18 @@ import { esc } from '../highlight.mjs';
 import { resolveXtermTheme } from './settings_view.mjs';
 import { formatHostSshConfig } from './terminal_copy.mjs';
 import {
+  buildOscOpenCommand,
   buildTerminalContextMenuItems,
   copyFromTerminal,
   copyTextReliable,
   createTerminalFindController,
+  formatRemoteOpenError,
+  isSftpConnError,
   isTerminalCopyShortcut,
   isTerminalFindShortcut,
+  parseNanoFileCommand,
+  parseSkeditCommand,
+  parseSkeditOsc,
 } from './terminal_copy.mjs';
 import { vscodeXtermOptions } from './terminal_drawer.mjs';
 import { ci } from './codicons.mjs';
@@ -114,6 +120,7 @@ export function createSshTabController({
   getHostById,
   openEditHost,
   openSftpForHost,
+  openRemoteFile,
   openSshTabInWorkbench,
   closeWorkbenchTab,
   getAllSshTabs,
@@ -392,6 +399,19 @@ export function createSshTabController({
     const seen = new Set();
     const candidates = [];
 
+    const nanoCmd = parseNanoFileCommand(pane.cmdBuf);
+    if (nanoCmd && !nanoCmd.isSudo) {
+      const base = nanoCmd.target.split('/').filter(Boolean).pop() || nanoCmd.target;
+      candidates.push({
+        kind: 'open_editor',
+        target: nanoCmd.target,
+        line: nanoCmd.line,
+        label: `Open ${base} in Sidekick Editor`,
+        sub: nanoCmd.line ? `Edit via SFTP · line ${nanoCmd.line}` : 'Edit via SFTP in Monaco',
+        rank: 100,
+      });
+    }
+
     const pushCandidate = (command, label, source, priority) => {
       const clean = String(command || '').trim();
       if (!clean || clean === query || seen.has(clean)) return;
@@ -455,6 +475,15 @@ export function createSshTabController({
     if (item.kind === 'add_sudo') {
       pane.sudoAddOpen = true;
       renderPopup(pane);
+      return;
+    }
+
+    if (item.kind === 'open_editor') {
+      if (pane.cmdBuf.trim()) recordHostHistory(hostKeyOf(pane.host), pane.cmdBuf);
+      pane.cmdBuf = '';
+      hidePopup(pane);
+      writeToPane(pane, `\x15${buildOscOpenCommand(item.target, { line: item.line })}\r`);
+      pane.term.focus();
       return;
     }
 
@@ -582,19 +611,22 @@ export function createSshTabController({
         ${pane.popupItems
           .map((item, idx) => {
             const active = idx === pane.popupIndex;
+            const isEd = item.kind === 'open_editor';
             const icon =
               item.kind === 'add_sudo'
                 ? SSH_ICONS.plus
                 : isPw
                   ? SSH_ICONS.key
-                  : SSH_ICONS.cmd;
-            const mainText = isPw ? item.label : item.command;
-            const subText = isPw
+                  : isEd
+                    ? SSH_ICONS.edit
+                    : SSH_ICONS.cmd;
+            const mainText = isPw || isEd ? item.label : item.command;
+            const subText = isPw || isEd
               ? item.sub
               : item.label && item.label !== item.command
                 ? `${item.source} · ${item.label}`
                 : item.source;
-            const hint = active ? (isPw ? '↵' : 'Tab') : '';
+            const hint = active ? (isPw ? '↵' : isEd ? (pane.popupNavigated ? '↵' : '↓ ↵') : 'Tab') : '';
             return `
               <button type="button" class="ssh-popup-item ${active ? 'active' : ''}" role="option" aria-selected="${active}" data-pop-idx="${idx}">
                 <span class="ssh-popup-icon">${icon}</span>
@@ -894,7 +926,8 @@ export function createSshTabController({
         });
         if (typeof res.cursor === 'number') pane.cursor = res.cursor;
         if (res.data) {
-          pane.term.write(res.data);
+          if (!hadCursor) pane.replayingCount = (pane.replayingCount || 0) + 1;
+          pane.term.write(res.data, !hadCursor ? () => { pane.replayingCount = Math.max(0, (pane.replayingCount || 1) - 1); } : undefined);
           inspectOutputForPrompts(pane, res.data);
           idleTicks = 0;
         } else {
@@ -966,7 +999,12 @@ export function createSshTabController({
           if (msg.type === 'data' || msg.type === 'replay') {
             if (typeof msg.seq === 'number') pane.cursor = Math.max(pane.cursor, msg.seq);
             if (msg.data) {
-              pane.term.write(msg.data);
+              const isReplay = msg.type === 'replay';
+              if (isReplay) pane.replayingCount = (pane.replayingCount || 0) + 1;
+              pane.term.write(
+                msg.data,
+                isReplay ? () => { pane.replayingCount = Math.max(0, (pane.replayingCount || 1) - 1); } : undefined,
+              );
               inspectOutputForPrompts(pane, msg.data);
               if (msg.type === 'data') notePaneOutput(tab, pane, msg.data);
             }
@@ -1137,6 +1175,16 @@ export function createSshTabController({
     term.loadAddon(fitAddon);
     term.open(termHostEl);
 
+    if (term.parser?.registerOscHandler) {
+      term.parser.registerOscHandler(777, (data) => {
+        if (!pane.alive || pane.replayingCount > 0 || pane.sshState !== 'connected') return false;
+        const req = parseSkeditOsc(data);
+        if (!req) return false;
+        openRemotePathFromTerminal(tab, pane, req);
+        return true;
+      });
+    }
+
     const pane = {
       id,
       host: { ...host },
@@ -1163,6 +1211,7 @@ export function createSshTabController({
       disconnectBarEl: discBar,
       cmdBuf: '',
       tailBuf: '',
+      replayingCount: 0,
       passwordPromptActive: false,
       dismissedPromptLine: '',
       lastPromptLine: '',
@@ -1235,7 +1284,25 @@ export function createSshTabController({
         copyFromTerminal(term, showToast, { selectionOnly: true });
         return false;
       }
-      if (!pane.popupMode || pane.sudoAddOpen) return true;
+      if (!pane.popupMode || pane.sudoAddOpen) {
+        if (
+          ev.key === 'Enter' &&
+          !pane.passwordPromptActive &&
+          pane.sshState === 'connected' &&
+          pane.term?.buffer?.active?.type !== 'alternate'
+        ) {
+          const sk = parseSkeditCommand(pane.cmdBuf);
+          if (sk && !sk.isSudo) {
+            ev.preventDefault();
+            recordHostHistory(hostKeyOf(pane.host), pane.cmdBuf);
+            pane.cmdBuf = '';
+            hidePopup(pane);
+            writeToPane(pane, `\x15${buildOscOpenCommand(sk.target, { line: sk.line })}\r`);
+            return false;
+          }
+        }
+        return true;
+      }
 
       if (ev.key === 'Escape') {
         ev.preventDefault();
@@ -1260,8 +1327,10 @@ export function createSshTabController({
         return false;
       }
       if (ev.key === 'Tab') {
-        ev.preventDefault();
         const item = pane.popupItems[pane.popupIndex];
+        // Let Tab pass through for native remote filename completion when showing the nano editor suggestion
+        if (item?.kind === 'open_editor' && !pane.popupNavigated) return true;
+        ev.preventDefault();
         if (item) acceptPopupItem(pane, item, { run: pane.popupMode === 'password' });
         return false;
       }
@@ -1270,6 +1339,20 @@ export function createSshTabController({
           ev.preventDefault();
           const item = pane.popupItems[pane.popupIndex];
           if (item) acceptPopupItem(pane, item, { run: true });
+          return false;
+        }
+        const sk =
+          !pane.passwordPromptActive &&
+          pane.sshState === 'connected' &&
+          pane.term?.buffer?.active?.type !== 'alternate'
+            ? parseSkeditCommand(pane.cmdBuf)
+            : null;
+        if (sk && !sk.isSudo) {
+          ev.preventDefault();
+          recordHostHistory(hostKeyOf(pane.host), pane.cmdBuf);
+          pane.cmdBuf = '';
+          hidePopup(pane);
+          writeToPane(pane, `\x15${buildOscOpenCommand(sk.target, { line: sk.line })}\r`);
           return false;
         }
         hidePopup(pane);
@@ -1454,9 +1537,135 @@ export function createSshTabController({
     if (!ssh.embeddedSftp) {
       const host = currentHost(tab) || ssh.host;
       ssh.embeddedSftp = createEmbeddedSftpTab(host);
-      connectEmbeddedSftpTab?.(ssh.embeddedSftp).catch(() => {});
+      const p = Promise.resolve(connectEmbeddedSftpTab?.(ssh.embeddedSftp))
+        .catch(() => {})
+        .finally(() => {
+          if (ssh.embeddedSftpPromise === p) ssh.embeddedSftpPromise = null;
+        });
+      ssh.embeddedSftpPromise = p;
     }
     return ssh.embeddedSftp;
+  }
+
+  async function connectEmbeddedSftpWithTracking(tab, emb) {
+    if (!tab.ssh.embeddedSftpPromise && !emb.sftp.panes?.right?.connecting) {
+      const p = Promise.resolve(connectEmbeddedSftpTab?.(emb))
+        .catch(() => {})
+        .finally(() => {
+          if (tab.ssh.embeddedSftpPromise === p) tab.ssh.embeddedSftpPromise = null;
+        });
+      tab.ssh.embeddedSftpPromise = p;
+    }
+    await tab.ssh.embeddedSftpPromise;
+    return emb.sftp.panes?.right?.connId || null;
+  }
+
+  async function openRemotePathFromTerminal(tab, pane, { remotePath, line = null, mode = 'edit' }) {
+    if (!openRemoteFile || !remotePath) return;
+    const host = currentHost(tab) || pane?.host || {};
+    const hostLabel = host.label || host.hostname || 'SFTP';
+    const fileName = remotePath.split('/').filter(Boolean).pop() || remotePath;
+    const emb = ensureEmbeddedSftp(tab);
+    if (!emb?.sftp) {
+      showToast?.('SFTP is unavailable for this host', 'error');
+      return;
+    }
+    let connId = emb.sftp.panes?.right?.connId || null;
+    if (!connId) {
+      showToast?.(`Connecting SFTP to open ${fileName}…`, 'info');
+      connId = await connectEmbeddedSftpWithTracking(tab, emb);
+    }
+    if (!connId) {
+      // No saved credentials or MFA required — surface the embedded SFTP pane so the user can authenticate
+      tab.ssh.wbMode = 'sftp';
+      renderWorkbench(tab);
+      showToast?.('Authenticate SFTP to edit remote files in Sidekick Editor', 'error');
+      return;
+    }
+
+    const openWithRetry = async (fn) => {
+      let res = await fn(connId);
+      if (!res?.ok && isSftpConnError(res?.error)) {
+        // SFTP session dropped while SSH stayed open — reconnect once and retry
+        emb.sftp.panes.right.connId = null;
+        connId = await connectEmbeddedSftpWithTracking(tab, emb);
+        if (!connId) {
+          tab.ssh.wbMode = 'sftp';
+          renderWorkbench(tab);
+          showToast?.('SFTP connection lost — authenticate again to edit remote files', 'error');
+          return null;
+        }
+        res = await fn(connId);
+      }
+      return res;
+    };
+
+    if (mode === 'missing') {
+      showToast?.(`File not found: ${fileName}`, {
+        type: 'warning',
+        duration: 8000,
+        action: {
+          label: 'Create & Open',
+          onClick: async () => {
+            const createRes = await openWithRetry(async (cid) => {
+              // Re-check first so we never wipe a file created after the terminal check
+              const existing = await openRemoteFile({
+                connId: cid,
+                remotePath,
+                hostLabel,
+                line,
+                dropTabOnError: true,
+              });
+              if (existing?.ok) return { ok: true, alreadyOpened: true };
+              if (!/no such file|enoent/i.test(String(existing?.error || ''))) return existing;
+              try {
+                await callTool('sidekick_sftp', {
+                  action: 'write_file',
+                  connId: cid,
+                  remotePath,
+                  content: '',
+                });
+                return { ok: true, alreadyOpened: false };
+              } catch (err) {
+                return { ok: false, error: err?.message || String(err) };
+              }
+            });
+            if (!createRes) return;
+            if (!createRes.ok) {
+              showToast?.(formatRemoteOpenError(remotePath, createRes.error), 'error');
+              return;
+            }
+            if (createRes.alreadyOpened) return;
+            const opened = await openRemoteFile({
+              connId,
+              remotePath,
+              hostLabel,
+              line,
+              dropTabOnError: true,
+            });
+            if (!opened?.ok) {
+              showToast?.(formatRemoteOpenError(remotePath, opened?.error), 'error');
+            }
+          },
+        },
+      });
+      return;
+    }
+
+    const res = await openWithRetry((cid) =>
+      openRemoteFile({ connId: cid, remotePath, hostLabel, line, dropTabOnError: true }),
+    );
+    if (!res) return;
+    if (!res.ok) {
+      showToast?.(formatRemoteOpenError(remotePath, res.error), 'error');
+      return;
+    }
+    if (mode === 'ro') {
+      showToast?.(`Opened ${fileName} (read-only: no write permission — save may require sudo nano)`, {
+        type: 'warning',
+        duration: 5000,
+      });
+    }
   }
 
   function updateWorkbenchCtx(tab) {

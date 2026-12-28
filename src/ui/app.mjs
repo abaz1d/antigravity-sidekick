@@ -12,6 +12,7 @@ import { createOutputLog } from './output_log.mjs';
 import { createTerminalMonitorController } from './terminal_monitor.mjs';
 import { createHostsAndSftpController } from './hosts_sftp.mjs';
 import { createVpnController } from './vpn_view.mjs';
+import { ENV_LABEL, envForHost, envFromText, pickTabForView, pickupItems } from './work_area.mjs';
 import { createApiController } from './api_view.mjs';
 import { createDbController } from './db_view.mjs';
 import { createSshTabController, getSshTabIndicator } from './ssh_tab.mjs';
@@ -790,6 +791,7 @@ const sshTabCtrl = createSshTabController({
     renderAll();
   },
   openSftpForHost: (host) => hostsCtrl.openSftpForHost(host),
+  openRemoteFile: (opts) => openRemoteFile(opts),
   openSshTabInWorkbench,
   closeWorkbenchTab: (key) => closeTabDirect(key),
   getAllSshTabs: () => state.tabs.filter((t) => t.kind === 'ssh'),
@@ -890,6 +892,17 @@ function closeVpnTabById(vpnId) {
   closeTab(`vpn:${vpnId}`);
 }
 
+// Hosts and connections load with their own page; the VPN page needs both to say what depends on a tunnel
+let networkTargetsRequested = false;
+function loadNetworkTargetsOnce() {
+  if (networkTargetsRequested) return;
+  networkTargetsRequested = true;
+  queueMicrotask(async () => {
+    await Promise.allSettled([hostsCtrl.loadHosts({ silent: true }), dbCtrl.refresh({ silent: true })]);
+    if (state.tabs.find((t) => t.key === state.activeTabKey)?.kind === 'vpn') renderViewer();
+  });
+}
+
 const vpnCtrl = createVpnController({
   callTool,
   ICONS,
@@ -897,6 +910,17 @@ const vpnCtrl = createVpnController({
   openContextMenu,
   openVpnTabInWorkbench,
   closeVpnTabById,
+  getNetworkTargets: () => {
+    loadNetworkTargetsOnce();
+    return [
+      ...hostsCtrl.getHosts().map((h) => ({ view: 'hosts', icon: 'remote-explorer', name: h.label || h.hostname, address: h.proxyJump ? '' : h.hostname })),
+      ...dbCtrl
+        .getState()
+        .connections.filter((c) => c.host && !c.sshHostId)
+        .map((c) => ({ view: 'db', icon: 'database', name: c.label || c.name || c.database || c.host, address: c.host })),
+    ];
+  },
+  openView: (view) => activateSidebarView(view, { follow: true }),
   rerenderSidebar: () => {
     if (state.activeView === 'vpn') renderSidebar();
   },
@@ -3510,10 +3534,12 @@ async function toggleDirectory(ws, relPath) {
  * Opens a file from an SFTP connection in the editor. The tab has no workspace; saving goes back
  * over SFTP (see codeEditorCtrl.saveTab) and refuses to overwrite a file changed on the server.
  */
-async function openRemoteFile({ connId, remotePath, hostLabel }) {
-  if (!connId || !remotePath) return;
+async function openRemoteFile({ connId, remotePath, hostLabel, line = null, dropTabOnError = false }) {
+  if (!connId || !remotePath) return { ok: false, error: 'Missing remote file reference' };
   const key = `remote:${connId}:${remotePath}`;
+  const prevActiveKey = state.activeTabKey;
   let tab = state.tabs.find((t) => t.key === key);
+  const hadTab = Boolean(tab);
   if (!tab) {
     tab = {
       key,
@@ -3524,7 +3550,7 @@ async function openRemoteFile({ connId, remotePath, hostLabel }) {
       name: remotePath.split('/').pop(),
       remote: { connId, remotePath, hostLabel: hostLabel || '' },
       data: null,
-      highlightLine: null,
+      highlightLine: line || null,
       selStart: null,
       selEnd: null,
       loading: true,
@@ -3532,15 +3558,27 @@ async function openRemoteFile({ connId, remotePath, hostLabel }) {
       stale: false,
     };
     state.tabs.push(tab);
+  } else if (line) {
+    tab.highlightLine = line;
   }
   state.activeTabKey = key;
   if (state.isNarrow) state.narrowMode = 'viewer';
   renderAll();
   if (!tab.data || tab.error) {
     await reloadTabData(tab);
+    if (tab.error && dropTabOnError && !hadTab) {
+      const idx = state.tabs.indexOf(tab);
+      if (idx !== -1) state.tabs.splice(idx, 1);
+      if (state.activeTabKey === key) state.activeTabKey = prevActiveKey;
+      renderAll();
+      return { ok: false, error: tab.error };
+    }
     renderViewer();
     renderStatusBar();
   }
+  if (tab.error) return { ok: false, error: tab.error, tab };
+  if (line) scrollToLine(line);
+  return { ok: true, tab };
 }
 
 async function openFileTab(
@@ -6186,7 +6224,25 @@ function renderTabs() {
   tabsBar.querySelector('.tab-item.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
+function envForTab(tab) {
+  if (tab.kind === 'ssh' || tab.kind === 'sftp') {
+    const own = tab.ssh?.host || Object.values(tab.sftp?.panes || {}).find((p) => p?.host)?.host;
+    return envForHost(hostsCtrl.getHosts().find((h) => h.id === own?.id) || own);
+  }
+  const connId = tab.db?.connId || tab.dbQuery?.connId;
+  if (connId) return dbCtrl.getState().connections.find((c) => c.id === connId)?.envTag || '';
+  if (tab.kind === 'api') return envFromText(apiCtrl.getActiveEnvName());
+  return '';
+}
+
+// These pages name themselves in their own toolbar, so the path row would only repeat it
+const NO_BREADCRUMB_KINDS = new Set(['services', 'settings', 'system', 'terminals', 'vpn', 'api']);
+
 function renderBreadcrumbs(activeTab) {
+  const env = envForTab(activeTab);
+  $('breadcrumbBar').hidden = NO_BREADCRUMB_KINDS.has(activeTab.kind);
+  $('breadcrumbBar').dataset.env = env;
+  $('viewerBody').dataset.env = env;
   const segments =
     activeTab.kind === 'settings'
       ? ['Sidekick', 'Settings']
@@ -6241,6 +6297,9 @@ function renderBreadcrumbs(activeTab) {
         : `<span class="crumb">${esc(seg)}</span><span class="crumb-sep">${ci('chevron-right')}</span>`,
     )
     .join('');
+  if (env) {
+    $('breadcrumbPath').insertAdjacentHTML('beforeend', `<span class="env-chip is-${esc(env)}">${esc(ENV_LABEL[env] || env)}</span>`);
+  }
 
   const actions = [];
   if (
@@ -6672,6 +6731,35 @@ function renderEmptyNoFolderPanel(container) {
   };
 }
 
+function renderEmptyPickup(container, isNoFolder) {
+  const { runs } = servicesCtrl.getState();
+  const items = isNoFolder
+    ? []
+    : pickupItems({
+        repos: getGitRepoRoots(),
+        runningTasks: [...runs.values()].filter((r) => r.running).map((r) => servicesCtrl.taskNameForSlot(r.slotKey) || r.process || 'task'),
+      });
+  container.hidden = !items.length;
+  const html = items.length
+    ? `<h2 class="empty-pickup-title">Pick up where you left off</h2>${items
+        .map(
+          (it) => `<button type="button" class="pickup-row" data-pickup-view="${esc(it.view)}">
+            ${ci(it.icon)}
+            <span class="pickup-text"><span class="pickup-name">${esc(it.title)}</span><span class="pickup-sub">${esc(it.sub)}</span></span>
+            <span class="pickup-action">${esc(it.action)}</span>
+          </button>`,
+        )
+        .join('')}`
+    : '';
+  if (container.dataset.html === html) return;
+  container.dataset.html = html;
+  container.innerHTML = html;
+  container.onclick = (e) => {
+    const row = e.target.closest('[data-pickup-view]');
+    if (row) activateSidebarView(row.dataset.pickupView, { follow: true });
+  };
+}
+
 const VIEWER_MODES = ['editor-mode', 'sftp-mode', 'ssh-mode', 'vpn-mode', 'api-mode', 'db-mode', 'svc-mode', 'settings-mode'];
 const VIEWER_MODE_BY_KIND = {
   settings: 'settings-mode',
@@ -6711,6 +6799,8 @@ function renderViewer() {
         : state.workspace || 'Loading workspace…';
   }
   if (emptyShortcuts) emptyShortcuts.hidden = isNoFolder;
+  const emptyPickup = $('emptyPickup');
+  if (emptyPickup && !state.tabs.length) renderEmptyPickup(emptyPickup, isNoFolder);
   if (emptyNoFolder) {
     emptyNoFolder.hidden = !isNoFolder;
     if (isNoFolder) renderEmptyNoFolderPanel(emptyNoFolder);
@@ -7100,7 +7190,22 @@ function renderPickList() {
   };
 }
 
-function activateSidebarView(targetView, { toggleIfActive = false } = {}) {
+/** Show the page's own tab next to its sidebar, so a list never sits beside an unrelated file. */
+function followViewTab(view) {
+  if (state.isNarrow || isSidebarOverlay() || !settingsCtrl.getSettings().followView) return;
+  const key = pickTabForView(state.tabs, state.activeTabKey, view);
+  if (key) {
+    state.activeTabKey = key;
+  } else if (view === 'services') {
+    openServicesWorkbenchTab();
+  } else if (view === 'vpn') {
+    const { tunnels } = vpnCtrl.getState();
+    const tunnel = tunnels.find((t) => t.state === 'connected');
+    if (tunnel) openVpnTabInWorkbench(tunnel);
+  }
+}
+
+function activateSidebarView(targetView, { toggleIfActive = false, follow = false } = {}) {
   if (targetView === 'vpn') {
     const v = vpnCtrl.getState();
     if (v.loaded && !v.supported) return;
@@ -7129,6 +7234,7 @@ function activateSidebarView(targetView, { toggleIfActive = false } = {}) {
       state.narrowMode = 'sidebar';
       lastAppliedNarrowMode = 'sidebar';
     }
+    if (follow) followViewTab(targetView);
   }
   renderAll();
   if (state.activeView === 'vpn' && !state.sidebarCollapsed) {
@@ -7166,7 +7272,7 @@ function openCommandPalette(initialQuery = '') {
     canTogglePreview: Boolean(pk && !isMediaOnlyPreviewKind(pk)),
     isTextEditorTab,
     actions: {
-      showView: (view) => activateSidebarView(view),
+      showView: (view) => activateSidebarView(view, { follow: true }),
       toggleSidebar: () => {
         const overlay = isSidebarOverlay();
         if (state.isNarrow && !overlay) {
@@ -7724,7 +7830,7 @@ function wireEvents() {
   window.addEventListener('blur', () => closeContextMenu(), { signal: windowAbort.signal });
 
   document.querySelectorAll('.activity-btn[data-view]').forEach((btn) => {
-    btn.onclick = () => activateSidebarView(btn.dataset.view, { toggleIfActive: true });
+    btn.onclick = () => activateSidebarView(btn.dataset.view, { toggleIfActive: true, follow: true });
   });
 
   terminalCtrl.mount();
@@ -8114,6 +8220,12 @@ function wireEvents() {
     emptyEl.ondblclick = (e) => {
       if (e.target.closest('button, a, input, .empty-no-folder')) return;
       codeEditorCtrl.openUntitledTab();
+    };
+    // The dots behind the card light up around the pointer (see .empty-state)
+    emptyEl.onpointermove = (e) => {
+      const box = emptyEl.getBoundingClientRect();
+      emptyEl.style.setProperty('--sk-spot-x', `${Math.round(e.clientX - box.left)}px`);
+      emptyEl.style.setProperty('--sk-spot-y', `${Math.round(e.clientY - box.top)}px`);
     };
   }
 

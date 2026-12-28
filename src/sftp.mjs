@@ -88,6 +88,16 @@ export function parseModeString(mode) {
   return parseInt(clean, 8);
 }
 
+export function isSftpPermissionError(err) {
+  const msg = String(err?.message || err || '');
+  return err?.code === 3 || err?.code === 'EACCES' || err?.code === 'EPERM' || /permission denied|eacces|eperm/i.test(msg);
+}
+
+export function isSudoAuthError(err) {
+  const msg = String(err?.message || err || '');
+  return /a password is required|sorry, try again|incorrect password|authentication failure|no password was provided/i.test(msg);
+}
+
 function splitNameExt(fileName) {
   const m = ARCHIVE_EXT_RE.exec(fileName);
   if (m) return { stem: fileName.slice(0, -m[0].length), ext: m[0] };
@@ -377,6 +387,8 @@ export class SftpManager {
       this.connections.set(connId, {
         connId,
         client,
+        hostId: host?.id || '',
+        hasPassword: Boolean(host?.hasPassword),
         hostLabel: clean.label,
         hostname: clean.hostname,
         port: clean.port,
@@ -1080,8 +1092,9 @@ export class SftpManager {
    * Saves an edited remote file. When expectedMtime is given and the file changed on the server since
    * it was opened, nothing is written unless force is set.
    */
-  async writeRemoteFile({ connId, remotePath, content, expectedMtime, force = false }) {
-    const { client } = this._getConn(connId);
+  async writeRemoteFile({ connId, remotePath, content, expectedMtime, force = false, useSudo = false, sudoPassword = '' }) {
+    const entry = this._getConn(connId);
+    const { client } = entry;
     const clean = posix.normalize(remotePath || '');
     const data = Buffer.from(String(content ?? ''), 'utf-8');
     const editLimit = fileLimits.get().sftpEditBytes;
@@ -1098,10 +1111,46 @@ export class SftpManager {
         throw err;
       }
     }
-    await client.put(data, clean);
+    if (!useSudo) {
+      try {
+        await client.put(data, clean);
+      } catch (err) {
+        if (isSftpPermissionError(err)) {
+          const pErr = new Error(`Permission denied saving ${clean}`);
+          pErr.code = 'PERMISSION_DENIED';
+          throw pErr;
+        }
+        throw err;
+      }
+      const statAfter = () => client.stat(clean).catch(() => null);
+      const after = (await statAfter()) || (await statAfter());
+      return { ok: true, path: clean, size: data.length, mtime: Number(after?.modifyTime) || 0 };
+    }
+
+    const pw = sudoPassword || (entry.hasPassword && entry.hostId ? getHostPassword(entry.hostId) || '' : '');
+    const tmpPath = `/tmp/.sidekick_sudo_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    // Write to a 0600 temp file so secrets (like .env) aren't world-readable or leaked in argv
+    await client.put(data, tmpPath, { writeStreamOptions: { mode: 0o600 } });
+    try {
+      const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+      // `cat > "$2"` preserves the target file's existing owner, group, and permissions
+      const cmd = `sudo -S -p '' sh -c 'cat -- "$1" > "$2" && rm -f -- "$1"' _ ${sq(tmpPath)} ${sq(clean)}`;
+      await this._execRemote(connId, cmd, { stdin: `${pw}\n` });
+    } catch (err) {
+      if (isSudoAuthError(err)) {
+        const sErr = new Error(
+          pw ? 'Sudo password was rejected. Enter your sudo password to save.' : 'Sudo password required to save this file.',
+        );
+        sErr.code = 'SUDO_AUTH_REQUIRED';
+        throw sErr;
+      }
+      throw err;
+    } finally {
+      await client.delete(tmpPath).catch(() => {});
+    }
     const statAfter = () => client.stat(clean).catch(() => null);
     const after = (await statAfter()) || (await statAfter());
-    return { ok: true, path: clean, size: data.length, mtime: Number(after?.modifyTime) || 0 };
+    return { ok: true, path: clean, size: data.length, mtime: Number(after?.modifyTime) || 0, viaSudo: true };
   }
 
   getTransferProgress(transferId) {
@@ -1161,7 +1210,7 @@ export class SftpManager {
     return { ok: true, path: dst };
   }
 
-  _execRemote(connId, cmd) {
+  _execRemote(connId, cmd, { stdin = null } = {}) {
     const { client } = this._getConn(connId);
     const sshConn = client.client;
     if (!sshConn || typeof sshConn.exec !== 'function') {
@@ -1174,7 +1223,7 @@ export class SftpManager {
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        reject(new Error('Remote archive command timed out.'));
+        reject(new Error('Remote command timed out.'));
       }, 60_000);
       timer.unref?.();
       sshConn.exec(cmd, (err, stream) => {
@@ -1199,6 +1248,9 @@ export class SftpManager {
           if (code === 0) resolvePromise({ stdout, stderr });
           else reject(new Error((stderr || stdout || `Remote command exited with code ${code}`).trim()));
         });
+        if (stdin !== null) {
+          stream.end(stdin);
+        }
       });
     });
   }

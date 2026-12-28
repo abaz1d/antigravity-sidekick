@@ -3657,6 +3657,8 @@ export function createSidekickServer(
         content: z.string().optional(),
         expectedMtime: z.number().optional(),
         force: z.boolean().optional(),
+        useSudo: z.boolean().optional(),
+        sudoPassword: z.string().optional(),
         password: z.string().optional(),
         passphrase: z.string().optional(),
         path: z.string().optional(),
@@ -3842,10 +3844,18 @@ export function createSidekickServer(
               content: args.content ?? '',
               expectedMtime: args.expectedMtime,
               force: Boolean(args.force),
+              useSudo: Boolean(args.useSudo),
+              sudoPassword: args.sudoPassword || '',
             });
             return okResult(`Saved ${res.path}`, res);
           } catch (err) {
             if (err.code === 'REMOTE_CHANGED') return okResult(err.message, { ok: false, conflict: true, message: err.message });
+            if (err.code === 'PERMISSION_DENIED') {
+              return okResult(err.message, { ok: false, permissionDenied: true, message: err.message });
+            }
+            if (err.code === 'SUDO_AUTH_REQUIRED') {
+              return okResult(err.message, { ok: false, permissionDenied: true, needsSudoPassword: true, message: err.message });
+            }
             throw err;
           }
         }

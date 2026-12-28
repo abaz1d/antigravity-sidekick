@@ -536,7 +536,7 @@ export function createCodeEditorController({
     }
   }
 
-  async function saveRemoteTab(tab, { force = false } = {}) {
+  async function saveRemoteTab(tab, { force = false, useSudo = false, sudoPassword = '' } = {}) {
     try {
       const saved = tab.editContent;
       const res = await callTool('sidekick_sftp', {
@@ -546,11 +546,28 @@ export function createCodeEditorController({
         content: saved,
         expectedMtime: !force && tab.baseMtimeMs ? tab.baseMtimeMs : undefined,
         force,
+        useSudo: useSudo || undefined,
+        sudoPassword: sudoPassword || undefined,
       });
       if (res?.conflict) {
         tab.conflict = { message: res.message || 'The file changed on the server since you opened it.' };
+        tab.permissionDenied = null;
         renderEditorChrome(tab);
         showToast('Server conflict detected — choose Overwrite or Reload');
+        return false;
+      }
+      if (res?.permissionDenied) {
+        tab.permissionDenied = {
+          message: res.message || `Permission denied saving ${tab.name}`,
+          needsPassword: Boolean(res.needsSudoPassword),
+        };
+        renderEditorChrome(tab);
+        showToast(
+          res.needsSudoPassword
+            ? res.message || 'Sudo password required to save'
+            : `Permission denied — click "Save with Sudo" to save ${tab.name}`,
+          'warning',
+        );
         return false;
       }
       tab.savedContent = saved;
@@ -562,12 +579,17 @@ export function createCodeEditorController({
       tab.baseMtimeMs = tab.data.mtimeMs;
       tab.dirty = tab.editContent !== saved;
       tab.conflict = null;
+      tab.permissionDenied = null;
       tab.confirmClose = false;
       renderTabs();
       renderBreadcrumbs(tab);
       renderStatusBar();
       renderEditorChrome(tab);
-      showToast(`Saved ${tab.name} to ${tab.remote.hostLabel || 'server'}`);
+      showToast(
+        res.viaSudo
+          ? `Saved ${tab.name} to ${tab.remote.hostLabel || 'server'} (sudo)`
+          : `Saved ${tab.name} to ${tab.remote.hostLabel || 'server'}`,
+      );
       return true;
     } catch (err) {
       showToast(`Save failed: ${err.message}`);
@@ -1512,6 +1534,44 @@ export function createCodeEditorController({
       return;
     }
 
+    if (tab.permissionDenied && tab.remote) {
+      const needsPw = Boolean(tab.permissionDenied.needsPassword);
+      slot.innerHTML = `
+        <div class="sk-ed-banner warning">
+          <span>${needsPw ? esc(tab.permissionDenied.message || 'Sudo password required.') : `Permission denied saving <strong>${esc(tab.name)}</strong> as SSH user.`}</span>
+          <div class="sk-ed-banner-actions">
+            ${
+              needsPw
+                ? `<form id="skEdSudoForm" style="display:flex;gap:6px;align-items:center">
+                    <div class="input-wrap" style="width:150px"><input type="password" id="skEdSudoPw" placeholder="Sudo password" aria-label="Sudo password" autocomplete="current-password" required /></div>
+                    <button type="submit" class="btn-sm primary">Retry with Sudo</button>
+                  </form>`
+                : `<button type="button" class="btn-sm primary" id="skEdSaveSudo">Save with Sudo</button>`
+            }
+            <button type="button" class="btn-sm secondary" id="skEdSudoDismiss">Dismiss</button>
+          </div>
+        </div>
+      `;
+      document.getElementById('skEdSudoDismiss').onclick = () => {
+        tab.permissionDenied = null;
+        renderEditorChrome(tab);
+      };
+      if (needsPw) {
+        const inp = document.getElementById('skEdSudoPw');
+        inp?.focus();
+        document.getElementById('skEdSudoForm').onsubmit = (e) => {
+          e.preventDefault();
+          const pw = inp?.value || '';
+          if (inp) inp.value = '';
+          if (!pw) return;
+          saveRemoteTab(tab, { useSudo: true, sudoPassword: pw });
+        };
+      } else {
+        document.getElementById('skEdSaveSudo').onclick = () => saveRemoteTab(tab, { useSudo: true });
+      }
+      return;
+    }
+
     if (tab.conflict && tab.remote) {
       slot.innerHTML = `
         <div class="sk-ed-banner warning">
@@ -1532,6 +1592,7 @@ export function createCodeEditorController({
           });
           tab.dirty = false;
           tab.conflict = null;
+          tab.permissionDenied = null;
           tab.savedContent = undefined;
           renderViewer();
           showToast(`Reloaded ${tab.name} from the server`, 'success');

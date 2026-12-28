@@ -1,8 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, mkdirSync, symlinkSync, chmodSync, realpathSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createHostsAndSftpController } from '../src/ui/hosts_sftp.mjs';
+import { SftpManager, isSftpPermissionError, isSudoAuthError } from '../src/sftp.mjs';
+import {
+  buildOscOpenCommand,
+  formatRemoteOpenError,
+  isSftpConnError,
+  parseNanoFileCommand,
+  parseSkeditCommand,
+  parseSkeditOsc,
+} from '../src/ui/terminal_copy.mjs';
 
 const require = createRequire(import.meta.url);
 let JSDOM = null;
@@ -228,4 +240,216 @@ test('server.mjs registers test_connection action on sidekick_ssh_hosts and ssh_
   const cssSrc = readFileSync(new URL('../src/ui/styles.css', import.meta.url), 'utf-8');
   assert.match(cssSrc, /\.ssh-panes\.split-h\s*\{\s*flex-direction:\s*row;/);
   assert.match(cssSrc, /\.ssh-panes\.split-v\s*\{\s*flex-direction:\s*column;/);
+  assert.ok(sshTabSrc.includes('registerOscHandler(777'));
+  assert.ok(appSrc.includes('openRemoteFile: (opts) => openRemoteFile(opts)'));
+});
+
+test('nano & skedit helpers parse commands, build safe OSC 777 commands, and validate OSC payloads', () => {
+  assert.deepEqual(parseNanoFileCommand('nano .env'), { target: '.env', line: null, isSudo: false });
+  assert.deepEqual(parseNanoFileCommand('nano -w +42 "my config.yaml"'), {
+    target: 'my config.yaml',
+    line: 42,
+    isSudo: false,
+  });
+  assert.deepEqual(parseNanoFileCommand('sudo -u root nano /etc/nginx/nginx.conf'), {
+    target: '/etc/nginx/nginx.conf',
+    line: null,
+    isSudo: true,
+  });
+  assert.equal(parseNanoFileCommand('nano'), null);
+  assert.equal(parseNanoFileCommand('nano -w'), null);
+  assert.equal(parseNanoFileCommand('nano a.txt && ls'), null);
+  assert.equal(parseNanoFileCommand('nano "unclosed'), null);
+  assert.equal(parseNanoFileCommand('nano $(whoami)'), null);
+
+  assert.deepEqual(parseSkeditCommand('skedit ~/.ssh/config'), {
+    target: '~/.ssh/config',
+    line: null,
+    isSudo: false,
+  });
+  assert.deepEqual(parseSkeditCommand('skedit +12 app.mjs'), {
+    target: 'app.mjs',
+    line: 12,
+    isSudo: false,
+  });
+  assert.equal(parseSkeditCommand('skedit'), null);
+
+  const relCmd = buildOscOpenCommand("a'b.env", { line: 9 });
+  assert.match(relCmd, /__skp='a'\\''b\.env'/);
+  assert.match(relCmd, /\\033\]777;skedit;9;%s\\007/);
+  const homeCmd = buildOscOpenCommand('~/.env');
+  assert.match(homeCmd, /__skp="\$HOME\/"'\.env'/);
+
+  assert.deepEqual(parseSkeditOsc('skedit;/var/www/.env'), { remotePath: '/var/www/.env', line: null, mode: 'edit' });
+  assert.deepEqual(parseSkeditOsc('skedit;42;/var/www/a;b.js'), { remotePath: '/var/www/a;b.js', line: 42, mode: 'edit' });
+  assert.deepEqual(parseSkeditOsc('skedit;ro;/etc/hosts'), { remotePath: '/etc/hosts', line: null, mode: 'ro' });
+  assert.deepEqual(parseSkeditOsc('skedit;ro;12;/etc/hosts'), { remotePath: '/etc/hosts', line: 12, mode: 'ro' });
+  assert.deepEqual(parseSkeditOsc('skedit;missing;/tmp/new.txt'), { remotePath: '/tmp/new.txt', line: null, mode: 'missing' });
+  assert.equal(parseSkeditOsc('skedit;relative/path.env'), null);
+  assert.equal(parseSkeditOsc('skedit;/bad\npath'), null);
+  assert.equal(parseSkeditOsc('other;/var/www/.env'), null);
+
+  assert.match(formatRemoteOpenError('/etc/secret', 'Permission denied'), /try sudo nano/);
+  assert.match(formatRemoteOpenError('/tmp/nope.txt', 'No such file'), /File not found: nope\.txt/);
+  assert.match(formatRemoteOpenError('/tmp/dir', 'Only regular files can be opened'), /not a regular file/);
+  assert.equal(
+    formatRemoteOpenError('/tmp/big.log', 'File is larger than 5 MB; download it instead'),
+    'File is larger than 5 MB; download it instead',
+  );
+  assert.equal(isSftpConnError('Unknown connection id'), true);
+  assert.equal(isSftpConnError('Connection lost'), true);
+  assert.equal(isSftpConnError('Permission denied'), false);
+});
+
+test('buildOscOpenCommand handles real filesystem edge cases in POSIX sh', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'skedit-test-'));
+  const realDir = realpathSync(dir);
+  const runSh = (target, line = null) =>
+    execFileSync('/bin/sh', ['-c', buildOscOpenCommand(target, { line })], {
+      cwd: realDir,
+      encoding: 'utf-8',
+    });
+  try {
+    const rwFile = join(realDir, "a'b config.txt");
+    writeFileSync(rwFile, 'hello');
+    const rwOut = runSh("a'b config.txt", 7);
+    assert.equal(rwOut, `\x1b]777;skedit;7;${rwFile}\x07`);
+    assert.deepEqual(parseSkeditOsc(rwOut.slice(6, -1)), {
+      remotePath: rwFile,
+      line: 7,
+      mode: 'edit',
+    });
+
+    const roFile = join(realDir, 'readonly.conf');
+    writeFileSync(roFile, 'ro');
+    chmodSync(roFile, 0o444);
+    const roOut = runSh(roFile);
+    assert.deepEqual(parseSkeditOsc(roOut.slice(6, -1)), {
+      remotePath: roFile,
+      line: null,
+      mode: 'ro',
+    });
+
+    const missingOut = runSh('./new-file.env', 3);
+    assert.deepEqual(parseSkeditOsc(missingOut.slice(6, -1)), {
+      remotePath: join(realDir, 'new-file.env'),
+      line: 3,
+      mode: 'missing',
+    });
+
+    const noParentOut = runSh('nope-dir/file.txt');
+    assert.match(noParentOut, /parent directory does not exist/);
+
+    const subDir = join(realDir, 'folder');
+    mkdirSync(subDir);
+    assert.match(runSh('folder'), /is a directory/);
+
+    const brokenLink = join(realDir, 'broken');
+    symlinkSync(join(realDir, 'ghost-target'), brokenLink);
+    assert.match(runSh('broken'), /broken symlink/);
+
+    const validLink = join(realDir, 'valid-link');
+    symlinkSync(rwFile, validLink);
+    assert.equal(runSh('valid-link'), `\x1b]777;skedit;${rwFile}\x07`);
+
+    // Note: root ignores chmod 0o000, so only assert unreadable when non-root
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const noRead = join(realDir, 'secret.txt');
+      writeFileSync(noRead, 'topsecret');
+      chmodSync(noRead, 0o000);
+      assert.match(runSh(noRead), /permission denied/);
+      chmodSync(noRead, 0o600);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('writeRemoteFile classifies permission denied and supports safe sudo write fallback', async () => {
+  assert.equal(isSftpPermissionError({ code: 3, message: '_put: Write stream error: Permission denied /x/.env' }), true);
+  assert.equal(isSftpPermissionError(new Error('No such file')), false);
+  assert.equal(isSudoAuthError(new Error('Sorry, try again.')), true);
+  assert.equal(isSudoAuthError(new Error('user is not in the sudoers file')), false);
+
+  const mgr = new SftpManager();
+  const puts = [];
+  const deletes = [];
+  const execCalls = [];
+  let execFailMsg = '';
+  const fakeClient = {
+    stat: async () => ({ modifyTime: 1000, size: 5 }),
+    put: async (buf, rPath, opts) => {
+      puts.push({ content: buf.toString('utf-8'), rPath, opts });
+      if (rPath === '/var/www/api/.env') {
+        const e = new Error('_put: Write stream error: Permission denied /var/www/api/.env');
+        e.code = 3;
+        throw e;
+      }
+    },
+    delete: async (rPath) => {
+      deletes.push(rPath);
+    },
+    client: {
+      exec: (cmd, cb) => {
+        let stdinBuf = '';
+        const listeners = {};
+        const stream = {
+          on: (ev, fn) => { listeners[ev] = fn; },
+          stderr: { on: (ev, fn) => { listeners[`stderr:${ev}`] = fn; } },
+          end: (chunk) => {
+            stdinBuf += chunk || '';
+            execCalls.push({ cmd, stdinBuf });
+            if (execFailMsg) {
+              listeners['stderr:data']?.(Buffer.from(execFailMsg));
+              listeners.close?.(1);
+            } else {
+              listeners.close?.(0);
+            }
+          },
+        };
+        cb(null, stream);
+      },
+    },
+  };
+  mgr.connections.set('c1', { connId: 'c1', client: fakeClient, hostId: '', hasPassword: false, lastUsed: Date.now() });
+
+  await assert.rejects(
+    () => mgr.writeRemoteFile({ connId: 'c1', remotePath: '/var/www/api/.env', content: 'A=1' }),
+    (err) => err.code === 'PERMISSION_DENIED',
+  );
+
+  // Sudo write uploads to 0600 /tmp file, pipes password via stdin (never argv), and deletes temp file
+  const ok = await mgr.writeRemoteFile({
+    connId: 'c1',
+    remotePath: '/var/www/api/.env',
+    content: 'SECRET=123',
+    useSudo: true,
+    sudoPassword: 'pw!',
+  });
+  assert.equal(ok.viaSudo, true);
+  assert.equal(puts[1].opts?.writeStreamOptions?.mode, 0o600);
+  assert.equal(puts[1].content, 'SECRET=123');
+  assert.equal(execCalls[0].stdinBuf, 'pw!\n');
+  assert.ok(!execCalls[0].cmd.includes('pw!'));
+  assert.match(execCalls[0].cmd, /cat -- "\$1" > "\$2"/);
+  assert.equal(deletes[0], puts[1].rPath);
+
+  // Rejected sudo password raises SUDO_AUTH_REQUIRED and still removes temp file
+  execFailMsg = 'sudo: 1 incorrect password attempt';
+  await assert.rejects(
+    () => mgr.writeRemoteFile({
+      connId: 'c1',
+      remotePath: '/var/www/api/.env',
+      content: 'SECRET=456',
+      useSudo: true,
+      sudoPassword: 'wrong',
+    }),
+    (err) => err.code === 'SUDO_AUTH_REQUIRED',
+  );
+  assert.equal(deletes.length, 2);
+
+  // SFTP connect must preserve host.id and host.hasPassword (validateHostFields strips them)
+  const sftpSrc = readFileSync(new URL('../src/sftp.mjs', import.meta.url), 'utf-8');
+  assert.match(sftpSrc, /hostId:\s*host\?\.id \|\| ''/);
+  assert.match(sftpSrc, /hasPassword:\s*Boolean\(host\?\.hasPassword\)/);
 });

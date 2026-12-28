@@ -1,3 +1,4 @@
+import { ENV_LABEL } from './work_area.mjs';
 import { esc } from '../highlight.mjs';
 import { ci } from './codicons.mjs';
 import { folderIconFor } from './file_icons.mjs';
@@ -47,7 +48,7 @@ const DB_ICONS = {
   history: ci('history'),
 };
 
-const ENV_TAG_LABEL = { local: 'LOCAL', dev: 'DEV', staging: 'STAGING', production: 'PROD' };
+const ENV_TAG_LABEL = ENV_LABEL;
 
 const CODICON_NAMES = {
   add: 'add',
@@ -4393,13 +4394,13 @@ export function createDbController({
               <div class="db-conn-row ${isOpen ? 'expanded' : ''} ${c.connected ? 'is-connected' : ''} ${tState?.error ? 'is-error' : ''} ${c.envTag === 'production' ? 'is-production' : ''}" data-db-conn-row="${esc(c.id)}">
                 <button type="button" class="db-conn-main" data-db-toggle="${esc(c.id)}" aria-expanded="${isOpen}" title="${esc(shown.tooltip)}">
                   <span class="tree-chevron">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>
-                  <span class="db-dot ${statusClass}" aria-hidden="true"></span>
+                  <span class="sk-icon-badged" aria-hidden="true">${codicon('database')}<span class="db-dot ${statusClass}"></span></span>
                   <span class="db-conn-text">
                     <span class="db-conn-title">
                       <span class="tree-name">${esc(shown.title || c.label || c.name || c.database || c.host || 'Database')}</span>
                       <span class="host-meta-tag">${esc(driverTag)}</span>
                       ${sourceTag ? `<span class="host-meta-tag">${esc(sourceTag)}</span>` : ''}
-                      ${c.envTag ? `<span class="host-meta-tag db-env-tag is-${esc(c.envTag)}" title="Environment: ${esc(c.envTag)}">${esc(ENV_TAG_LABEL[c.envTag] || c.envTag)}</span>` : ''}
+                      ${c.envTag ? `<span class="env-chip db-env-tag is-${esc(c.envTag)}" title="Environment: ${esc(c.envTag)}">${esc(ENV_TAG_LABEL[c.envTag] || c.envTag)}</span>` : ''}
                       ${c.readOnly ? `<span class="db-ro-badge" title="Read-only: writes are blocked">${DB_ICONS.lock}</span>` : ''}
                     </span>
                     <span class="db-conn-sub sk-sensitive">${esc(shown.sub)}</span>
@@ -7676,7 +7677,7 @@ export function createDbController({
         <div class="db-toolbar-spacer"></div>
         <div class="db-actionbar" role="toolbar" aria-label="Result actions">
           ${conn?.readOnly ? `<span class="db-ro-badge" title="Read-only connection: only SELECT / SHOW / EXPLAIN run">${DB_ICONS.lock}</span>` : ''}
-          ${conn?.envTag ? `<span class="host-meta-tag db-env-tag is-${esc(conn.envTag)}">${esc(ENV_TAG_LABEL[conn.envTag] || conn.envTag)}</span>` : ''}
+          ${conn?.envTag ? `<span class="env-chip db-env-tag is-${esc(conn.envTag)}">${esc(ENV_TAG_LABEL[conn.envTag] || conn.envTag)}</span>` : ''}
           ${
             editTarget
               ? `<button type="button" class="btn-sm secondary db-btn-icon-text" id="btnDbEditInTableTop" title="Open ${esc(editTarget.table)} in the editable table view">${codicon('edit')}<span>Edit ${esc(editTarget.table)}</span></button>`

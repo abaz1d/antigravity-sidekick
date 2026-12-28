@@ -17,6 +17,10 @@ const SVC_ICONS = {
   hotReload: ci('flame'),
   hotRestart: ci('debug-rerun'),
   workbench: ci('symbol-structure'),
+  task: ci('terminal'),
+  port: ci('plug'),
+  container: ci('archive'),
+  compose: ci('collection'),
 };
 
 /** Tasks that accept Flutter's r / R keys while running. */
@@ -117,12 +121,12 @@ export function createServicesController({
     busyTasks: new Set(), // slot keys being started / stopped
     statusSig: '',
     workbench: {
-      mode: 'stack', // 'stack' | 'map' | 'ports'
+      mode: 'running', // 'running' | 'stack' | 'map' | 'ports'
       selected: null, // { kind: 'task'|'compose'|'container'|'port', id: string }
       isolate1Hop: true,
       projectOnlyMap: true,
       filter: '',
-      inspectorOpen: true,
+      inspectorOpen: false, // opens when a row is picked
       mapZoom: 1,
       mapPanX: 0,
       mapPanY: 0,
@@ -655,7 +659,8 @@ export function createServicesController({
     ].join('');
 
     return `
-      <div class="svc-row sk-row is-leaf svc-hover-acts ${compact ? 'svc-compact' : 'is-tall'} ${busy ? 'is-busy' : ''} ${running ? 'is-running' : ''}" data-svc-inspect="task" data-svc-inspect-id="${esc(key)}" style="--depth:${depth};--svc-acts:${12 + acts.length * 24}px" title="${compact ? `${esc(task.name)}\n` : ''}${esc(task.command)}${task.detail ? `\n${esc(task.detail)}` : ''}${task.dir ? `\n${esc(task.dir)}/` : ''}${compact ? `\n${esc(task.source)}` : ''}">
+      <div class="svc-row sk-row is-leaf has-icon svc-hover-acts ${compact ? 'svc-compact' : 'is-tall'} ${busy ? 'is-busy' : ''} ${running ? 'is-running' : ''}" data-svc-inspect="task" data-svc-inspect-id="${esc(key)}" style="--depth:${depth};--svc-acts:${12 + acts.length * 24}px" title="${compact ? `${esc(task.name)}\n` : ''}${esc(task.command)}${task.detail ? `\n${esc(task.detail)}` : ''}${task.dir ? `\n${esc(task.dir)}/` : ''}${compact ? `\n${esc(task.source)}` : ''}">
+        <span class="sk-row-icon" aria-hidden="true">${SVC_ICONS.task}</span>
         <div class="svc-row-main">
           ${dotState ? `<span class="svc-state-dot ${dotState}" aria-hidden="true"></span>` : ''}
           <span class="svc-row-title">${esc(task.name)}</span>
@@ -684,7 +689,8 @@ export function createServicesController({
       ),
     ];
     return `
-      <div class="svc-row sk-row is-leaf is-tall" data-svc-inspect="compose" data-svc-inspect-id="${esc(cf.id)}" ${rowStyle(acts.length)} title="${esc(cf.file)}">
+      <div class="svc-row sk-row is-leaf has-icon is-tall" data-svc-inspect="compose" data-svc-inspect-id="${esc(cf.id)}" ${rowStyle(acts.length)} title="${esc(cf.file)}">
+        <span class="sk-row-icon" aria-hidden="true">${SVC_ICONS.compose}</span>
         <div class="svc-row-main">
           <span class="svc-state-dot ${up ? 'running' : 'stopped'}" aria-hidden="true"></span>
           <span class="svc-row-title">${esc(cf.relPath)}</span>
@@ -844,7 +850,8 @@ export function createServicesController({
     const subText = p.pid > 0 ? `PID ${esc(String(p.pid))} · ${esc(p.address)}` : esc(p.address);
     const owner = taskNameForSlot(p.taskSlot);
     return `
-      <div class="svc-row sk-row is-leaf is-tall" data-svc-inspect="port" data-svc-inspect-id="${esc(`${p.port}:${p.pid}`)}">
+      <div class="svc-row sk-row is-leaf has-icon is-tall" data-svc-inspect="port" data-svc-inspect-id="${esc(`${p.port}:${p.pid}`)}">
+        <span class="sk-row-icon" aria-hidden="true">${SVC_ICONS.port}</span>
         <span class="svc-state-dot ${p.scope === 'project' ? 'running' : 'stopped'}" aria-hidden="true"></span>
         <div class="svc-row-main">
           <span class="svc-port-badge">:${esc(String(p.port))}</span>
@@ -941,7 +948,8 @@ export function createServicesController({
     const busy = svcState.busyDockerIds.has(c.id);
     const confirmingStop = svcState.confirmDockerStopId === c.id;
     return `
-      <div class="svc-row sk-row is-leaf is-tall ${nested ? 'svc-nested' : ''} ${busy ? 'is-busy' : ''}" data-svc-inspect="container" data-svc-inspect-id="${esc(c.id)}" ${rowStyle(c.running ? 4 : 2, nested ? 1 : 0)}>
+      <div class="svc-row sk-row is-leaf has-icon is-tall ${nested ? 'svc-nested' : ''} ${busy ? 'is-busy' : ''}" data-svc-inspect="container" data-svc-inspect-id="${esc(c.id)}" ${rowStyle(c.running ? 4 : 2, nested ? 1 : 0)}>
+        <span class="sk-row-icon" aria-hidden="true">${SVC_ICONS.container}</span>
         <div class="svc-row-main">
           <span class="svc-state-dot ${c.running ? 'running' : 'stopped'}" aria-hidden="true"></span>
           <span class="svc-row-title">${esc(c.name || c.id.slice(0, 12))}</span>
@@ -1010,7 +1018,8 @@ export function createServicesController({
         const compFolded = !q && svcState.collapsed.has(`compose:${cf.id}`);
         return `
           <div class="svc-compose-group">
-            <div class="svc-row sk-row is-leaf is-tall" data-svc-inspect="compose" data-svc-inspect-id="${esc(cf.id)}" ${rowStyle(5)} title="${esc(cf.file)}">
+            <div class="svc-row sk-row is-leaf has-icon is-tall" data-svc-inspect="compose" data-svc-inspect-id="${esc(cf.id)}" ${rowStyle(5)} title="${esc(cf.file)}">
+        <span class="sk-row-icon" aria-hidden="true">${SVC_ICONS.compose}</span>
               <div class="svc-row-main">
                 ${allKids.length ? `<button type="button" class="svc-fold-btn" data-svc-toggle="compose:${esc(cf.id)}" aria-expanded="${!compFolded}" title="Toggle Compose containers">${compFolded ? ICONS.chevronRight : ICONS.chevronDown}</button>` : '<span class="svc-state-dot stopped" aria-hidden="true"></span>'}
                 <span class="svc-row-title">${esc(cf.relPath)}</span>
@@ -1413,6 +1422,7 @@ export function createServicesController({
     renderSidebarBody,
     renderWorkbenchBody: workbenchRenderer.renderWorkbenchBody,
     getState: () => svcState,
+    taskNameForSlot,
     schedulePoll: () => schedulePoll(),
     getTaskPickItems,
     runTaskByKey,

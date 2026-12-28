@@ -695,7 +695,7 @@ export function createSearchController(deps) {
       } else {
         body = `${esc(lead)}<span class="search-hl">${esc(hitText)}</span>${esc(after)}`;
       }
-      return `<div class="search-row search-match-row${focused}" id="sr-${idx}" data-idx="${idx}" data-row-key="${esc(row.key)}" role="treeitem" aria-level="${row.depth + 1}" style="top:${idx * SEARCH_ROW_HEIGHT}px;padding-left:${pad + 16}px" title="${esc(`Ln ${m.line}, Col ${m.rawCol + 1}: ${m.text.trim()}`)}"><span class="search-match-text">${body}</span><span class="row-actions">${showReplace ? `<button type="button" class="row-action-btn" data-act="replace" title="Replace (${IS_MAC ? '⇧⌘1' : 'Ctrl+Shift+1'})" aria-label="Replace match">${ICONS.replace}</button>` : ''}<button type="button" class="row-action-btn" data-act="dismiss" title="Dismiss (Delete)" aria-label="Dismiss match">${ICONS.dismiss}</button></span></div>`;
+      return `<div class="search-row search-match-row${focused}" id="sr-${idx}" data-idx="${idx}" data-row-key="${esc(row.key)}" role="treeitem" aria-level="${row.depth + 1}" style="top:${idx * SEARCH_ROW_HEIGHT}px;padding-left:${pad + 28}px" title="${esc(`Ln ${m.line}, Col ${m.rawCol + 1}: ${m.text.trim()}`)}"><span class="search-match-text">${body}</span><span class="row-actions">${showReplace ? `<button type="button" class="row-action-btn" data-act="replace" title="Replace (${IS_MAC ? '⇧⌘1' : 'Ctrl+Shift+1'})" aria-label="Replace match">${ICONS.replace}</button>` : ''}<button type="button" class="row-action-btn" data-act="dismiss" title="Dismiss (Delete)" aria-label="Dismiss match">${ICONS.dismiss}</button></span></div>`;
     }
     const chevron = row.collapsed ? ICONS.chevronRight : ICONS.chevronDown;
     if (row.kind === 'folder') {

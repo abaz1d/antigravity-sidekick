@@ -507,3 +507,177 @@ export function buildTerminalContextMenuItems({ term, onPaste, showToast }) {
     },
   ];
 }
+
+const SHELL_CHAIN_RE = /[;|&\n`]|(\$\()/;
+
+function tokenizeSimpleShell(raw) {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  let inTok = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (quote === '"' && ch === '\\' && i + 1 < raw.length) {
+        cur += raw[++i];
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inTok = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < raw.length) {
+      cur += raw[++i];
+      inTok = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inTok) {
+        out.push(cur);
+        cur = '';
+        inTok = false;
+      }
+      continue;
+    }
+    if (SHELL_CHAIN_RE.test(ch) || (ch === '$' && raw[i + 1] === '(')) return null;
+    cur += ch;
+    inTok = true;
+  }
+  if (quote) return null;
+  if (inTok) out.push(cur);
+  return out;
+}
+
+function parseEditorCommand(raw, cmdName) {
+  const text = String(raw || '').trim();
+  if (!text || text.includes('\n')) return null;
+  const tokens = tokenizeSimpleShell(text);
+  if (!tokens || tokens.length < 2) return null;
+  let idx = 0;
+  let isSudo = false;
+  if (tokens[0] === 'sudo') {
+    isSudo = true;
+    idx = 1;
+    while (idx < tokens.length && tokens[idx].startsWith('-')) {
+      const f = tokens[idx++];
+      if ((f === '-u' || f === '-g' || f === '-C' || f === '-p') && idx < tokens.length) idx++;
+    }
+  }
+  if (tokens[idx] !== cmdName) return null;
+  let line = null;
+  let target = '';
+  for (let i = idx + 1; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (!t) continue;
+    if (/^\+(\d+)$/.test(t)) {
+      line = Number(t.slice(1)) || null;
+      continue;
+    }
+    if (t === '--') {
+      if (i + 1 < tokens.length) target = tokens[i + 1];
+      break;
+    }
+    if (t.startsWith('-') && t.length > 1) continue;
+    target = t;
+    break;
+  }
+  if (!target || target === '-') return null;
+  return { target, line, isSudo };
+}
+
+/** Extracts target file & optional +line from a typed `nano <file>` command. */
+export function parseNanoFileCommand(raw) {
+  return parseEditorCommand(raw, 'nano');
+}
+
+/** Extracts target file & optional +line from a typed `skedit <file>` command. */
+export function parseSkeditCommand(raw) {
+  return parseEditorCommand(raw, 'skedit');
+}
+
+/** Builds a POSIX one-liner that validates `target` on the remote shell and emits OSC 777. */
+export function buildOscOpenCommand(target, { line = null } = {}) {
+  const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+  let expr;
+  if (target === '~') expr = '"$HOME"';
+  else if (target.startsWith('~/')) expr = `"$HOME/"${sq(target.slice(2))}`;
+  else expr = sq(target);
+  const linePart = Number.isInteger(line) && line > 0 ? `${line};` : '';
+  const resolveReal = '$(realpath "$__skp" 2>/dev/null || readlink -f "$__skp" 2>/dev/null || printf \'%s\' "$__skp")';
+  const resolveDir = '$(realpath "$__skd" 2>/dev/null || readlink -f "$__skd" 2>/dev/null || printf \'%s\' "$__skd")';
+  return [
+    `__skp=${expr};`,
+    `case "$__skp" in /*) ;; *) __skp="$PWD/$__skp";; esac;`,
+    `if [ -L "$__skp" ] && [ ! -e "$__skp" ]; then printf 'skedit: %s: broken symlink\\n' "$__skp";`,
+    `elif [ -d "$__skp" ]; then printf 'skedit: %s: is a directory\\n' "$__skp";`,
+    `elif [ -e "$__skp" ] && [ ! -f "$__skp" ]; then printf 'skedit: %s: not a regular file\\n' "$__skp";`,
+    `elif [ ! -e "$__skp" ]; then`,
+    `__skd="$(dirname "$__skp")";`,
+    `if [ ! -d "$__skd" ]; then printf 'skedit: %s: parent directory does not exist\\n' "$__skp";`,
+    `elif [ ! -w "$__skd" ]; then printf 'skedit: %s: permission denied (try sudo nano)\\n' "$__skp";`,
+    `else __skr="${resolveDir}"; printf '\\033]777;skedit;missing;${linePart}%s/%s\\007' "\${__skr%/}" "$(basename "$__skp")"; fi;`,
+    `elif [ ! -r "$__skp" ]; then printf 'skedit: %s: permission denied (try sudo nano)\\n' "$__skp";`,
+    `else __skr="${resolveReal}";`,
+    `if [ ! -w "$__skr" ]; then printf '\\033]777;skedit;ro;${linePart}%s\\007' "$__skr";`,
+    `else printf '\\033]777;skedit;${linePart}%s\\007' "$__skr"; fi;`,
+    `fi`,
+  ].join(' ');
+}
+
+/**
+ * Parses an OSC 777 payload:
+ * - "skedit;/abs/path" or "skedit;42;/abs/path"
+ * - "skedit;ro;/abs/path" or "skedit;ro;42;/abs/path"
+ * - "skedit;missing;/abs/path" or "skedit;missing;42;/abs/path"
+ */
+export function parseSkeditOsc(data) {
+  const text = String(data ?? '');
+  if (!text.startsWith('skedit;') || /[\x00-\x1f\x7f]/.test(text)) return null;
+  const parts = text.split(';');
+  let idx = 1;
+  let mode = 'edit';
+  if (parts[idx] === 'ro' || parts[idx] === 'missing') {
+    mode = parts[idx++];
+  }
+  let line = null;
+  if (parts.length > idx + 1 && /^\d+$/.test(parts[idx])) {
+    const n = Number(parts[idx++]);
+    line = n > 0 ? n : null;
+  }
+  const remotePath = parts.slice(idx).join(';');
+  if (!remotePath || !remotePath.startsWith('/')) return null;
+  return { remotePath, line, mode };
+}
+
+/** Maps an SFTP read/write error into a clear, actionable message. */
+export function formatRemoteOpenError(remotePath, err) {
+  const name = String(remotePath || '').split('/').filter(Boolean).pop() || remotePath || 'file';
+  const msg = String(err?.message || err || 'Unknown error');
+  if (/permission denied|eacces|eperm/i.test(msg)) {
+    return `Cannot open ${name}: permission denied via SFTP (try sudo nano in terminal)`;
+  }
+  if (/no such file|enoent/i.test(msg)) {
+    return `File not found: ${name}`;
+  }
+  if (/only regular files|is a directory|eisdir/i.test(msg)) {
+    return `${name} is not a regular file`;
+  }
+  if (/larger than/i.test(msg)) {
+    return msg;
+  }
+  return `Could not open ${name}: ${msg}`;
+}
+
+/** True when an error indicates the underlying SFTP session dropped or closed. */
+export function isSftpConnError(err) {
+  const msg = String(err?.message || err || '');
+  return /not connected|unknown connection|connection (?:lost|closed)|sftp.*closed|no such connection|end called|econnreset/i.test(
+    msg,
+  );
+}

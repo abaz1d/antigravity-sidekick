@@ -598,6 +598,11 @@ export function createApiController({
         /\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g,
         (match, key) => vars.get(key)?.value ?? match,
       );
+      const resolvedEl = document.getElementById('apiResolvedUrl');
+      if (resolvedEl) {
+        resolvedEl.hidden = !urlInput.title || urlInput.title === envStripReq.url;
+        resolvedEl.lastElementChild.textContent = resolvedEl.hidden ? '' : urlInput.title;
+      }
     }
     const envBadge = document.getElementById('apiToolbarEnvSel');
     if (envBadge) envBadge.innerHTML = envOptionsHtml();
@@ -3138,6 +3143,7 @@ export function createApiController({
               : `<button type="button" id="btnApiSend" class="btn-sm primary" ${a.sending ? 'disabled' : ''}>${a.sending ? 'Sending…' : 'Send'}</button>`
           }
         </div>
+        <div id="apiResolvedUrl" class="api-resolved-url" hidden>Sends to <span class="sk-sensitive"></span></div>
         ${saveStripHtml}
         <div id="apiEnvStrip" class="api-env-strip" hidden></div>
 
@@ -3833,6 +3839,7 @@ export function createApiController({
   }
 
   return {
+    getActiveEnvName: () => activeEnvironment()?.name || '',
     loadCollections,
     hydrateApiTab,
     openNewRequestTab,

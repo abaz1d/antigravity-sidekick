@@ -1,19 +1,31 @@
 /* =====================================================================================================
-   Sidebar trees (API Client, Database, SSH Hosts, Services, Source Control)
+   Sidebar trees (API Client, Database, SSH Hosts, Services, VPN, Source Control)
 
    One grid for every tree, the same one the Explorer uses, so chevrons, icons and names line up across views:
 
      8px + depth × 8px │ 16px slot │ 6px │ 16px icon │ 6px │ name ………… count / actions │ 12px
+     (rows without a chevron use their parent's depth, joined to it by a 12px branch)
 
    - `.sk-row`          one tree row; set its level with the inline custom property `--depth` (0 = top level)
    - `.sk-row.is-leaf`  a row without a chevron: its content starts in the icon column, and a status dot
-                        (`.sk-slot`) may use the empty chevron slot
-   Indent guides are painted by ::after from --depth, so rows need no extra elements for them.
+                        (`.sk-slot`) sits on the icon's corner. A branch joins the icon to its parent's line
+   - `.has-icon`        with a `.sk-row-icon` child: the icon sits in the icon column and the text starts in
+                        the name column, exactly under / right of its folder's name. Every leaf row has one,
+                        except API requests, whose method label is the icon
+   - Gutters: inputs, tabs and buttons above a tree keep 12px on both sides. Two-line rows are 44px.
+     No lines between rows, only above section headers.
+   Guides and branches are painted by ::after from --depth, so rows need no extra elements for them.
    Loaded last (scripts/build.mjs).
    ===================================================================================================== */
 .sidebar-body {
   --sk-tree-indent: 8px;
   --sk-tree-row: 26px;
+  --sk-tree-gutter: 12px;
+}
+
+/* Settings → Explorer → Row Density applies to every tree */
+body[data-explorer-density='compact'] .sidebar-body {
+  --sk-tree-row: 22px;
 }
 
 .sidebar-body .sk-row {
@@ -26,14 +38,16 @@
   line-height: 18px;
 }
 
+/* A leaf hangs one short branch off its parent, so its icon and name share the parent's columns */
 .sidebar-body .sk-row.is-leaf {
+  --sk-tree-x: calc(8px + max(var(--depth, 0) - 1, 0) * var(--sk-tree-indent));
   padding-left: calc(var(--sk-tree-x) + 22px);
 }
 
 /* Two-line rows (hosts, snippets, ports, containers) */
 .sidebar-body .sk-row.is-tall {
   height: auto;
-  min-height: 42px;
+  min-height: 44px;
   padding-top: 4px;
   padding-bottom: 4px;
 }
@@ -51,22 +65,87 @@
   transition: opacity 0.1s linear;
 }
 
-.sidebar-body:hover .sk-row::after,
-body[data-indent-guides='always'] .sk-row::after {
-  opacity: 0.4;
+/* Explorer shows its guides on hover; these trees keep theirs, because the branches are part of the drawing */
+.sidebar-body .sk-row::after {
+  opacity: 0.9;
+}
+
+/* Branches: ├ from the parent's line to each leaf, └ on the last one of a group. A top-level leaf hangs off the
+   section header above it, so lists without a header (changed files, ungrouped VPN profiles) get none. */
+.sidebar-body .sk-row.is-leaf {
+  --sk-branch-x: calc(max(var(--depth, 0) - 1, 0) * var(--sk-tree-indent)); /* the parent's line, from 15px */
+  --sk-branch-y: 50%;
+  --sk-branch-end: 100%;
+}
+
+.sidebar-body .sk-row.is-leaf::after {
+  width: calc(12px + var(--sk-branch-x));
+  background:
+    linear-gradient(var(--sk-tree-guide) 0 0) var(--sk-branch-x) var(--sk-branch-y) / 100% 1px no-repeat,
+    linear-gradient(var(--sk-tree-guide) 0 0) var(--sk-branch-x) 0 / 1px var(--sk-branch-end) no-repeat,
+    repeating-linear-gradient(to right, var(--sk-tree-guide) 0 1px, transparent 1px var(--sk-tree-indent)) 0 0 /
+      var(--sk-branch-x) 100% no-repeat;
+}
+
+/* Depth is matched with and without a space: scripts that touch element.style rewrite `--depth:1` as `--depth: 1` */
+/* Last of its group: nothing, a folder, or a shallower leaf comes next */
+.sidebar-body .sk-row.is-leaf:not(:has(+ .sk-row.is-leaf)),
+.sidebar-body .sk-row.is-leaf:is([style*='--depth:1'], [style*='--depth: 1']):has(+ :is([style*='--depth:0'], [style*='--depth: 0'])),
+.sidebar-body .sk-row.is-leaf:is([style*='--depth:2'], [style*='--depth: 2']):has(+ :is(:is([style*='--depth:0'], [style*='--depth: 0']), :is([style*='--depth:1'], [style*='--depth: 1']))),
+.sidebar-body .sk-row.is-leaf:is([style*='--depth:3'], [style*='--depth: 3']):has(+ :is(:is([style*='--depth:0'], [style*='--depth: 0']), :is([style*='--depth:1'], [style*='--depth: 1']), :is([style*='--depth:2'], [style*='--depth: 2']))) {
+  --sk-branch-end: var(--sk-branch-y);
+}
+
+/* Database tables sit in a wrapper with their column list, so the wrapper knows which one is last */
+.sidebar-body .db-table-item:not(:last-child) .sk-row.is-leaf {
+  --sk-branch-end: 100%;
+}
+
+.sidebar-body .db-table-item:last-child .sk-row.is-leaf {
+  --sk-branch-end: var(--sk-branch-y);
+}
+
+/* No parent to hang off: requests outside any folder or section */
+.sidebar-body .api-req-row.sk-row:is([style*='--depth:0'], [style*='--depth: 0']):not(.section-header ~ *)::after,
+/* A row with its own chevron is a parent itself */
+.sidebar-body .sk-row.is-leaf:has(> .svc-fold-btn)::after {
+  display: none;
 }
 
 body[data-indent-guides='none'] .sidebar-body .sk-row::after {
   display: none;
 }
 
-/* A dot in the chevron slot, vertically centred on the row */
+.sidebar-body .sk-row.has-icon {
+  position: relative;
+  padding-left: calc(var(--sk-tree-x) + 44px);
+}
+
+.sidebar-body .sk-row > .sk-row-icon {
+  position: absolute;
+  left: calc(var(--sk-tree-x) + 22px);
+  top: 50%;
+  display: flex;
+  width: 16px;
+  height: 16px;
+  color: var(--sk-icon);
+  transform: translateY(-50%);
+}
+
+.sidebar-body .sk-row-icon .codicon,
+.sidebar-body .sk-icon-badged .codicon {
+  font-size: 16px;
+}
+
+/* State dot on the icon's top right corner; the chevron slot belongs to the branch */
 .sidebar-body .sk-row > .sk-slot,
 .sidebar-body .sk-row .svc-state-dot {
   position: absolute;
-  left: calc(var(--sk-tree-x) + 4.5px);
-  top: 50%;
-  transform: translateY(-50%);
+  z-index: 1;
+  left: calc(var(--sk-tree-x) + 33px);
+  top: calc(50% - 10px);
+  margin: 0;
+  box-shadow: 0 0 0 2px var(--sk-sidebar-bg);
 }
 
 .sidebar-body .sk-row .tree-chevron,
@@ -122,7 +201,12 @@ body[data-indent-guides='none'] .sidebar-body .sk-row::after {
 }
 
 /* ---- Database -------------------------------------------------------------------------------------- */
+.sidebar-body .db-conn-group {
+  border: 0;
+}
+
 .sidebar-body .db-conn-row {
+  min-height: 44px;
   padding: 0 12px 0 8px;
 }
 
@@ -135,8 +219,23 @@ body[data-indent-guides='none'] .sidebar-body .sk-row::after {
   margin-right: 6px;
 }
 
-.sidebar-body .db-conn-main > .db-dot {
-  margin: 0 9px 0 0;
+/* Connection icon with its state in the corner, like the Git mark on Explorer folders */
+.sidebar-body .sk-icon-badged {
+  position: relative;
+  align-self: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  color: var(--sk-icon);
+}
+
+.sidebar-body .sk-icon-badged .db-dot {
+  position: absolute;
+  right: -2px;
+  top: -2px;
+  margin: 0;
+  box-shadow: 0 0 0 2px var(--sk-sidebar-bg);
 }
 
 /* The dot already says connected / failed, and the chevron says expanded */
@@ -160,18 +259,42 @@ body[data-indent-guides='none'] .sidebar-body .sk-row::after {
   flex-shrink: 0;
 }
 
-/* No guide for the connection itself: its header already frames the group, and a line that close to the
-   sidebar edge reads as a stray third border. Guides start at the database / namespace level. */
+/* No line for the connection itself: that close to the sidebar edge it reads as a stray border.
+   Lines and branches start under a database / namespace. */
 .sidebar-body .db-conn-group .sk-row::after {
-  left: calc(15px + var(--sk-tree-indent));
-  width: calc((var(--depth, 1) - 1) * var(--sk-tree-indent));
+  clip-path: inset(0 0 0 var(--sk-tree-indent));
+}
+
+.sidebar-body .db-conn-group .sk-row.is-leaf:is([style*='--depth:1'], [style*='--depth: 1'])::after,
+.sidebar-body .db-conn-group .db-col-peek:is([style*='--depth:1'], [style*='--depth: 1'])::before {
+  display: none;
 }
 
 /* Column list under a table: PK mark in the table's icon column, names under the table's name */
 .sidebar-body .db-col-peek {
-  padding: 2px 12px 6px calc(30px + var(--depth, 1) * var(--sk-tree-indent));
+  padding: 2px 12px 6px calc(30px + (var(--depth, 1) - 1) * var(--sk-tree-indent));
   background: transparent;
   border: 0;
+}
+
+/* The branch line runs on past an open column list */
+.sidebar-body .db-table-item:not(:last-child) > .db-col-peek {
+  position: relative;
+}
+
+.sidebar-body .db-table-item:not(:last-child) > .db-col-peek::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(15px + (var(--depth, 1) - 1) * var(--sk-tree-indent));
+  width: 1px;
+  background: var(--sk-tree-guide);
+  opacity: 0.9;
+}
+
+body[data-indent-guides='none'] .sidebar-body .db-col-peek::before {
+  display: none;
 }
 
 .sidebar-body .db-col-peek-k {
@@ -184,7 +307,7 @@ body[data-indent-guides='none'] .sidebar-body .sk-row::after {
 
 .sidebar-body .db-tree-msg,
 .sidebar-body .db-tree-error {
-  padding: 4px 12px 8px calc(30px + var(--depth, 1) * var(--sk-tree-indent)) !important;
+  padding: 4px 12px 8px calc(30px + (var(--depth, 1) - 1) * var(--sk-tree-indent)) !important;
 }
 
 /* Redis types read as a column of labels, like HTTP methods in the API Client */
@@ -242,8 +365,16 @@ body[data-indent-guides='none'] .sidebar-body .sk-row::after {
   padding: 0 0 4px; /* rules line up under the host name */
 }
 
+.sidebar-body .hosts-nested-card.has-tunnels {
+  --sk-branch-y: 22px;
+}
+
 .sidebar-body .hosts-nested-card.has-tunnels > .sk-slot {
-  top: 21px;
+  top: 12px;
+}
+
+.sidebar-body .hosts-nested-card.has-tunnels > .sk-row-icon {
+  top: 22px;
 }
 
 /* ---- Services, ports & tasks ------------------------------------------------------------------------ */
@@ -335,4 +466,82 @@ body[data-indent-guides='none'] .sidebar-body .sk-row::after {
 
 .sidebar-body .scm-repos-pane.is-multi-repo .scm-commit-box {
   padding-left: 30px;
+}
+
+.sidebar-body .scm-repos-pane:not(.is-multi-repo) .scm-commit-box,
+.sidebar-body .scm-repos-pane:not(.is-multi-repo) .git-branch-bar {
+  padding-left: var(--sk-tree-gutter);
+}
+
+/* Changed files are a flat list without folders: no chevron slot, so the icon sits under the section's chevron and
+   the name under its title. The same goes for VPN profiles while they are not split into groups. */
+.sidebar-body .scm-repos-pane .sk-row.is-leaf,
+.sidebar-body #vpnTunnelList:not(:has(> .section-header)) .sk-row.is-leaf {
+  --sk-tree-x: calc(var(--depth, 0) * var(--sk-tree-indent) - 14px);
+}
+
+.sidebar-body .scm-repos-pane .sk-row.is-leaf::after,
+.sidebar-body #vpnTunnelList:not(:has(> .section-header)) .sk-row.is-leaf::after {
+  display: none;
+}
+
+/* ---- VPN ---------------------------------------------------------------------------------------------- */
+.sidebar-body .vpn-tunnel-row.sk-row {
+  padding-right: 12px;
+}
+
+.sidebar-body .vpn-tunnel-row .vpn-tunnel-main {
+  gap: 1px;
+}
+
+.sidebar-body .vpn-tunnel-row .tree-name {
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.sidebar-body .vpn-tunnel-row > .host-meta-tag {
+  margin-left: 8px;
+}
+
+.sidebar-body .vpn-tunnel-row .row-actions {
+  margin-left: 6px;
+}
+
+.sidebar-body .vpn-tunnel-row:not(.selected)::before {
+  content: none; /* the dot carries the state; the strip marks the selected row */
+}
+
+/* ---- Above the trees: one gutter for filters, selects and tabs ------------------------------------------- */
+.sidebar-body .ops-filter-bar,
+.sidebar-body .api-env-bar,
+.sidebar-body .svc-top-bar,
+.sidebar-body .hosts-controls,
+.sidebar-body .search-message,
+.sidebar-body .search-summary {
+  padding-left: var(--sk-tree-gutter);
+  padding-right: var(--sk-tree-gutter);
+}
+
+.sidebar-body .svc-filter-wrap {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.sidebar-body .search-controls {
+  padding-right: var(--sk-tree-gutter); /* its chevron already sits in the slot on the left */
+}
+
+/* Notes inside a section start under its title */
+.sidebar-body .svc-empty {
+  padding: 6px 12px 12px 30px;
+}
+
+.sidebar-body .db-conn-row,
+.sidebar-body .db-conn-row.expanded {
+  border-bottom: 0;
+}
+
+/* The view title above already draws a line */
+.sidebar-body #vpnTunnelList > .section-header:first-child {
+  border-top: 0;
 }

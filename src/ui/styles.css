@@ -1183,8 +1183,42 @@ textarea {
   user-select: none;
   color: var(--sk-text-muted);
   background-color: var(--sk-editor-bg);
-  background-image: radial-gradient(color-mix(in srgb, var(--sk-border-strong) 45%, transparent) 1px, transparent 1px);
-  background-size: 20px 20px;
+  /* Top to bottom: resting dots, a cover with a hole at the pointer, accent dots seen through the hole */
+  background-image:
+    radial-gradient(color-mix(in srgb, var(--sk-border-strong) 45%, transparent) 1px, transparent 1px),
+    radial-gradient(
+      circle at var(--sk-spot-x, 50%) var(--sk-spot-y, 50%),
+      color-mix(in srgb, var(--sk-editor-bg) calc(100% - var(--sk-spot)), transparent),
+      var(--sk-editor-bg) 150px
+    ),
+    radial-gradient(var(--sk-focus) 1.5px, transparent 2px);
+  background-size: 20px 20px, 100% 100%, 20px 20px;
+  /* Resting dots must not punch a grey centre into the lit ones */
+  background-blend-mode: lighten, normal, normal;
+  transition: --sk-spot 220ms ease-out;
+}
+
+:root[data-theme-mode='light'] .empty-state {
+  background-blend-mode: darken, normal, normal;
+}
+
+/* Registered so the glow can fade in and out */
+@property --sk-spot {
+  syntax: '<percentage>';
+  inherits: false;
+  initial-value: 0%;
+}
+
+@media (hover: hover) {
+  .empty-state:hover {
+    --sk-spot: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .empty-state {
+    transition: none;
+  }
 }
 
 .empty-studio-card {
@@ -4761,17 +4795,6 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-}
-
-.vpn-sidebar-group {
-  padding: 7px 10px 4px 12px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--sk-text-muted);
-  border-bottom: 1px solid var(--sk-border);
-  background: var(--sk-sidebar-bg);
 }
 
 .vpn-route-tag {
@@ -12589,21 +12612,6 @@ body.privacy-mode :not(input).sk-sensitive:not(:hover):not(:focus-within) *:not(
 /* =====================================================================================================
    Database manager: structure view, staged edits, query editor, history, Redis info, MongoDB views
    ===================================================================================================== */
-.db-env-tag.is-production {
-  color: #ffffff;
-  background: #dc2626;
-  border-color: #dc2626;
-}
-.db-env-tag.is-staging {
-  color: var(--sk-editor-bg);
-  background: var(--sk-warning-fg);
-  border-color: var(--sk-warning-fg);
-}
-.db-env-tag.is-dev,
-.db-env-tag.is-local {
-  color: var(--sk-git-added);
-  border-color: currentColor;
-}
 .db-conn-row.is-production {
   background: color-mix(in srgb, var(--sk-error-fg) 6%, transparent);
 }
