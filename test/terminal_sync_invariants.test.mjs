@@ -7,6 +7,26 @@ import test from 'node:test';
 import { realPath as realpathSync } from '../src/shared.mjs';
 import { TerminalManager } from '../src/terminal.mjs';
 
+// Fake PTY: this test verifies layout/sync invariants across 90 rapid ops, not real shells or ConPTY teardown.
+const fakePty = {
+  spawn() {
+    const exitListeners = [];
+    let dead = false;
+    return {
+      pid: 0,
+      onData() {},
+      onExit(fn) { exitListeners.push(fn); },
+      write() {},
+      resize() {},
+      kill() {
+        if (dead) return;
+        dead = true;
+        queueMicrotask(() => { for (const fn of exitListeners) fn({ exitCode: 0 }); });
+      },
+    };
+  },
+};
+
 let JSDOM = null;
 try {
   ({ JSDOM } = await import('jsdom'));
@@ -115,7 +135,7 @@ for (const rootsKind of ['single', 'multi']) for (const serverKind of ['current'
       : [base];
   const dir = dirs[0];
   const roots = dirs;
-  let tm = new TerminalManager();
+  let tm = new TerminalManager({ pty: fakePty });
   try {
     const esbuild = (await import('esbuild')).default;
     const bundled = await esbuild.build({
@@ -221,7 +241,7 @@ for (const rootsKind of ['single', 'multi']) for (const serverKind of ['current'
       if (op === 'pullOther' && published) await ctrl.syncWithServer({ workspaces: roots, restoreOpen: true, fromRemote: true, restoreLayout: published });
       if (op === 'restart') {
         await tm.disposeAll();
-        tm = new TerminalManager();
+        tm = new TerminalManager({ pty: fakePty });
         await ctrl.syncWithServer({ workspaces: roots });
         await sleep(10);
       }

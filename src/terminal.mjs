@@ -508,7 +508,8 @@ export function classifySshChunk(rawData) {
 }
 
 export class TerminalManager {
-  constructor() {
+  constructor({ pty = null } = {}) {
+    this.ptyOverride = pty;
     this.sessions = new Map();
     // slotKey -> sessionId: lets several Sidekick views of one project ask for "the terminal for this slot"
     // (layout restore, recovery after a restart) and get the same session instead of one each.
@@ -1072,7 +1073,7 @@ export class TerminalManager {
       }
     }
 
-    const [pty, wsInfo] = await Promise.all([loadPty(), this.ensureWsServer()]);
+    const [pty, wsInfo] = await Promise.all([this.ptyOverride || loadPty(), this.ensureWsServer()]);
     const size = sanitizeColsRows(cols, rows);
     const baseEnv = {
       ...process.env,
