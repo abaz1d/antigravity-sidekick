@@ -301,7 +301,7 @@ test('nano & skedit helpers parse commands, build safe OSC 777 commands, and val
   assert.equal(isSftpConnError('Permission denied'), false);
 });
 
-test('buildOscOpenCommand handles real filesystem edge cases in POSIX sh', () => {
+test('buildOscOpenCommand handles real filesystem edge cases in POSIX sh', { skip: process.platform === 'win32' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'skedit-test-'));
   const realDir = realpathSync(dir);
   const runSh = (target, line = null) =>

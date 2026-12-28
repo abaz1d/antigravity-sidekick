@@ -103,7 +103,7 @@ test('pre-commit hooks still run for every split commit', async () => {
   const { dir } = repo();
   try {
     const hook = join(dir, '.git', 'hooks', 'pre-commit');
-    writeFileSync(hook, `#!/bin/sh\necho ran >> "${join(dir, '.git', 'hook-log')}"\n`);
+    writeFileSync(hook, '#!/bin/sh\necho ran >> .git/hook-log\n');
     chmodSync(hook, 0o755);
     editLines(dir, [[1, 'A']]);
     writeFileSync(join(dir, 'README.md'), '# b\n');
